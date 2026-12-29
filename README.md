@@ -135,10 +135,20 @@ Full reproducible harness in [`benchmarks/`](benchmarks/) comparing **8 locally 
 | **`wire`** *(codenav)* | 228 | 0 (+150 CLI) | 378 | 13.43 ms | 10.58 MB | 0 ms / 0 KB | **3.79 MB** |
 | **`twgrep`** *(codenav)* | 352 | 0 (+150 CLI) | 502 | 3.42 ms | 3.94 MB | 0 ms / 0 KB | **2.00 MB** |
 | **`probe`** | 1,704 | 0 (+150 CLI) | 1,854 | 75.21 ms | 28.24 MB | 0 ms / 0 KB | 55.78 MB |
-| **`tilth`** *(MCP mode)* | 446 | 2,560 *(0 if CLI)* | 3,006 | 10.52 ms | 20.16 MB | 0 ms / 0 KB | 40.00 MB |
-| **`codegraph`** | 1,328 | **3,151** | **4,479** | 156.22 ms | 86.18 MB | 646 ms / 768 KB | 188.62 MB |
+| **`tilth`** *(CLI mode)* | 446 | 0 (+150 CLI) | 596 | 10.52 ms | 20.16 MB | 0 ms / 0 KB | 40.00 MB |
+| **`tilth`** *(MCP mode)* | 446 | 2,560 | 3,006 | 10.52 ms | 20.16 MB | 0 ms / 0 KB | 40.00 MB |
+| **`codegraph`** *(MCP)* | 1,328 | **3,151** | **4,479** | 156.22 ms | 86.18 MB | 646 ms / 768 KB | 188.62 MB |
 
 > **Profiled High-Star MCP Ecosystems:** `oraios/serena` (32.6k★) injects **6,370–11,402 tok/turn** (34–52 tools, requires JRE 21+ for Java); `jgravelle/jcodemunch-mcp` (2.9k★) injects **6,640–30,830 tok/turn** (17–91 tools). See [`benchmarks/results/summary.md`](benchmarks/results/summary.md) and [`benchmarks/competitors.json`](benchmarks/competitors.json) for full tables and methodology.
+
+### Methodology, Caveats & Fairness
+
+To keep this benchmark honest and non-misleading:
+1. **Synthetic polyglot fixture (not SWE-bench):** The 20 tasks run against our own 72-file, 6-language fixture (`benchmarks/fixtures/polyglot-commerce`) designed specifically to probe cross-boundary contracts, sibling feature parity, and JVM bytecode resolution alongside 5 standard navigation tasks. Treat these numbers as controlled micro-benchmarks, not universal multi-turn SWE-bench solve rates.
+2. **Single-shot CLI output, not multi-turn LLM solve rate:** Why do `ripgrep` and `tilth` show `87.7%` raw file recall on Cross-Boundary tasks yet `0/5` on `SemPass`? Because `SemPass` checks whether a single command classifies structured roles (`[SERVE]`/`[CALL]`/`[CONSUME]`) or explicitly flags missing sibling layers (`?`). An agent using raw `rg` + `Read` can still solve those tasks over multiple turns—it just pays more turns and distractor noise (`42%`–`44%`).
+3. **Specialists vs. generalists:** None of `wire`, `twgrep`, or `cw` replaces `rg`, `tilth`, or `CodeGraph` on general single-language navigation (`codegraph` and `tilth` both lead `Standard Nav` at `3/5` SemPass). `codenav` tools are intentionally narrow CLI companions for the exact gaps where generalists lose precision or pay heavy index/MCP overhead.
+4. **Fair CLI vs. MCP comparison:** `tilth` is shown in both CLI mode (`596` Turn-1 tokens, `0` MCP schema tax) and MCP mode (`3,006` Turn-1 tokens). Similarly, `codegraph` can be invoked via CLI to avoid its `3,151`-token MCP schema tax, though its index build (`646 ms` / `768 KB` here; `23 MB` on larger repos) and `156 ms` p50 remain.
+5. **Reproducible raw data & v0.1 baseline preserved:** Every run (1 cold + 5 warm, `/usr/bin/time -v` Peak RSS) is saved in [`benchmarks/results/raw_results.json`](benchmarks/results/raw_results.json), and our flawed initial prototype run (where `twgrep` scored `1/5` due to matching comments) is preserved in [`benchmarks/results/v0.1_baseline_summary.md`](benchmarks/results/v0.1_baseline_summary.md).
 
 ---
 
