@@ -4,7 +4,8 @@ use lognav::detect::{detect_format, is_binary_path, sniff_is_binary};
 use lognav::model::{DisplayRoot, Format, ParsedHandle};
 use lognav::signal::normalize_signature;
 use lognav::timestamp::{
-    extract_text_timestamp, normalize_epoch_int, parse_timestamp_str, parse_window, WindowSpec,
+    extract_text_timestamp, normalize_epoch_int, parse_timestamp_str, parse_window, TsKind,
+    WindowSpec,
 };
 use serde_json::Value;
 use std::fs::{self, File};
@@ -41,7 +42,10 @@ fn test_detect_format_and_binary_guards() {
     assert!(!is_binary_path("rows.json"));
 
     assert!(sniff_is_binary(b"abc\x00def", "unknown.dat"));
-    assert!(!sniff_is_binary(b"{\"ok\":true}\n\x00\x00", "corrupt.jsonl"));
+    assert!(!sniff_is_binary(
+        b"{\"ok\":true}\n\x00\x00",
+        "corrupt.jsonl"
+    ));
 }
 
 #[test]
@@ -64,7 +68,7 @@ fn test_timestamp_and_handle_and_window_parsers() {
     // ISO-8601 with Z and offset
     let (z_ms, z_yr) = parse_timestamp_str("2026-12-27T08:00:00.500Z").unwrap();
     let (off_ms, _) = parse_timestamp_str("2026-12-27T15:00:00.500+07:00").unwrap();
-    assert!(z_yr);
+    assert_eq!(z_yr, TsKind::Zoned);
     assert_eq!(z_ms, off_ms);
 
     // Handle parsing with colons in archive name
@@ -116,7 +120,8 @@ fn test_compression_ratio_bomb_guard_reports_partial() {
     {
         let f = File::create(&zip_path).unwrap();
         let mut zw = ZipWriter::new(f);
-        let opts = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+        let opts =
+            SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
         zw.start_file("huge.log", opts).unwrap();
         zw.write_all(payload.as_bytes()).unwrap();
         zw.finish().unwrap();
@@ -154,7 +159,12 @@ fn test_stdin_and_fields_and_since_until_and_show_around() {
         .stdout(Stdio::piped())
         .spawn()
         .unwrap();
-    child.stdin.take().unwrap().write_all(data.as_bytes()).unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(data.as_bytes())
+        .unwrap();
     let out = child.wait_with_output().unwrap();
     assert!(out.status.success());
     assert!(String::from_utf8(out.stdout).unwrap().contains("matches=1"));
@@ -195,8 +205,9 @@ fn test_stdin_and_fields_and_since_until_and_show_around() {
 #[test]
 fn test_ipv6_masking_vs_code_locations_and_compose_signatures_and_timestamps() {
     // 1. Rust panic `file.rs:142:9:` and Java/Python `:line:col:` MUST NOT become `<ipv6>`
-    let rust_sig =
-        normalize_signature("thread 'tokio-worker' panicked at src/handler.rs:142:9: unwrap failed");
+    let rust_sig = normalize_signature(
+        "thread 'tokio-worker' panicked at src/handler.rs:142:9: unwrap failed",
+    );
     assert!(
         !rust_sig.contains("<ipv6>"),
         "Rust panic location wrongly masked as <ipv6>: {rust_sig}"
@@ -217,7 +228,10 @@ fn test_ipv6_masking_vs_code_locations_and_compose_signatures_and_timestamps() {
 
     // Real IPv6 addresses MUST still be masked to `<ipv6>`
     let v6_full = normalize_signature("connect failed to 2001:0db8:85a3:0000:0000:8a2e:0370:7334");
-    assert!(v6_full.contains("<ipv6>"), "full ipv6 not masked: {v6_full}");
+    assert!(
+        v6_full.contains("<ipv6>"),
+        "full ipv6 not masked: {v6_full}"
+    );
     let v6_comp = normalize_signature("bind failed on fe80::1 and ::1");
     assert_eq!(
         v6_comp.matches("<ipv6>").count(),
@@ -240,25 +254,23 @@ fn test_ipv6_masking_vs_code_locations_and_compose_signatures_and_timestamps() {
     );
 
     // 3. Embedded ISO-8601 timestamps in first 96 chars (Docker Compose, Kubernetes, Spring)
-    let (ts1, hy1) = extract_text_timestamp(
-        "api-1  | 2026-12-29T10:18:28.640Z ERROR [main] app - boom",
-    )
-    .expect("should parse Docker Compose ISO-8601 timestamp");
-    assert!(hy1);
+    let (ts1, hy1) =
+        extract_text_timestamp("api-1  | 2026-12-29T10:18:28.640Z ERROR [main] app - boom")
+            .expect("should parse Docker Compose ISO-8601 timestamp");
+    assert_eq!(hy1, TsKind::Zoned);
     let (expected_ms, _) = parse_timestamp_str("2026-12-29T10:18:28.640Z").unwrap();
     assert_eq!(ts1, expected_ms);
 
-    let (ts2, hy2) = extract_text_timestamp(
-        "[pod/worker-abc123] 2026-12-29 17:18:28.640+07:00 WARN retrying",
-    )
-    .expect("should parse k8s ISO-8601 timestamp with offset");
-    assert!(hy2);
+    let (ts2, hy2) =
+        extract_text_timestamp("[pod/worker-abc123] 2026-12-29 17:18:28.640+07:00 WARN retrying")
+            .expect("should parse k8s ISO-8601 timestamp with offset");
+    assert_eq!(hy2, TsKind::Zoned);
     assert_eq!(ts2, expected_ms);
 
     // Multi-byte UTF-8 Thai text straddling byte 64 must never panic
     assert_eq!(
         extract_text_timestamp(
-            "| Google's cluster map for the public C5 App too: switch แผนที่ → แผนที่ Google |",
+            "| The city's road map for the public one App too: switch แผนที่ → แผนที่ Google |",
         ),
         None
     );

@@ -4,17 +4,24 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use aho_corasick::{AhoCorasickBuilder, MatchKind};
-use ignore::{WalkBuilder, WalkState};
+use ignore::{DirEntry, WalkBuilder, WalkState};
 
-use crate::slots::Hit;
-use crate::variants::{valid_boundaries, VariantPattern};
+use crate::slots::{feature_path, Hit};
+use crate::variants::{Match, Matcher, VariantPattern};
 
 pub const MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
 
 const ALLOWED_EXTS: &[&str] = &[
-    "java", "kt", "kts", "py", "ts", "tsx", "js", "jsx", "go", "rs", "sql", "yml", "yaml", "json",
-    "jsonc", "toml", "sh",
+    "java", "kt", "kts", "py", "ts", "tsx", "js", "jsx", "mts", "cts", "mjs", "cjs", "vue", "svelte",
+    "go", "rs", "rb", "php", "cs", "swift", "scala", "dart", "c", "cc", "cpp", "h", "hpp", "ex", "exs",
+    "sql", "prisma", "graphql", "gql", "proto", "yml", "yaml", "json", "jsonc", "toml", "sh",
+];
+
+/// Source types that are not searched. Files of these types that name a feature are counted, so
+/// that a `?` is not read as "nowhere in the repo".
+const NOTED_EXTS: &[&str] = &[
+    "xml", "html", "properties", "gradle", "groovy", "tf", "erb", "haml", "slim", "twig", "hbs", "ejs",
+    "lua", "pl", "r", "jl", "hs", "clj", "erl", "ml", "fs", "vb", "m", "mm", "zig", "nix",
 ];
 
 const SKIP_DIRS: &[&str] = &[
@@ -43,28 +50,47 @@ pub struct ScanResult {
     pub hits: Vec<Hit>,
     pub files_scanned: usize,
     pub skipped_files: usize,
+    /// Folders skipped by name, those named like a queried feature first. Tool folders
+    /// such as `.git` and `__pycache__` are left out.
+    pub skipped_dirs: Vec<String>,
+    /// Folders with a skipped name that were scanned because a queried feature has that name.
+    pub feature_dirs: Vec<String>,
+    /// Matches dropped because they were the language's own keyword (`return 1`).
+    pub keyword_uses: usize,
+    /// Files of an unsupported type that contain a feature name, by extension.
+    pub unsearched: BTreeMap<String, usize>,
     pub scan_ms: u64,
 }
 
-fn should_skip_dir(name: &str) -> bool {
-    SKIP_DIRS.contains(&name)
+/// `src/vendor` can be the source of a feature called Vendor.
+fn is_feature_dir(name: &str, matcher: &Matcher) -> bool {
+    matcher
+        .matches(name.as_bytes())
+        .iter()
+        .any(|m| m.start == 0 && m.end == name.len())
+}
+
+fn is_dependency_or_build_output(dir: &Path) -> bool {
+    ["modules.txt", "autoload.php", "CACHEDIR.TAG", "classes"]
+        .iter()
+        .any(|marker| dir.join(marker).exists())
 }
 
 fn should_skip_file(name: &str) -> bool {
     SKIP_FILES.contains(&name)
 }
 
-fn is_allowed_file(path: &Path) -> bool {
-    path.extension()
-        .and_then(|e| e.to_str())
-        .map(|ext| ALLOWED_EXTS.contains(&ext.to_ascii_lowercase().as_str()))
-        .unwrap_or(false)
+fn lower_ext(path: &Path) -> String {
+    let ext = path.extension().and_then(|e| e.to_str());
+    ext.unwrap_or("").to_ascii_lowercase()
 }
 
 struct SharedTotals {
     hits: Vec<Hit>,
     files_scanned: usize,
     skipped_files: usize,
+    keyword_uses: usize,
+    unsearched: BTreeMap<String, usize>,
 }
 
 struct WorkerState {
@@ -72,6 +98,8 @@ struct WorkerState {
     hits: Vec<Hit>,
     files_scanned: usize,
     skipped_files: usize,
+    keyword_uses: usize,
+    unsearched: BTreeMap<String, usize>,
     masked: Vec<u8>,
 }
 
@@ -81,6 +109,10 @@ impl Drop for WorkerState {
             totals.hits.append(&mut self.hits);
             totals.files_scanned += self.files_scanned;
             totals.skipped_files += self.skipped_files;
+            totals.keyword_uses += self.keyword_uses;
+            for (ext, n) in std::mem::take(&mut self.unsearched) {
+                *totals.unsearched.entry(ext).or_insert(0) += n;
+            }
         }
     }
 }
@@ -103,63 +135,62 @@ pub fn scan_repo(root: &Path, patterns: &[VariantPattern]) -> Result<ScanResult,
             hits: Vec::new(),
             files_scanned: 0,
             skipped_files: 0,
+            skipped_dirs: Vec::new(),
+            feature_dirs: Vec::new(),
+            keyword_uses: 0,
+            unsearched: BTreeMap::new(),
             scan_ms: 0,
         });
     }
 
-    // Deduplicate raw pattern strings so shared variants across features keep every owner.
-    let mut pattern_to_id: BTreeMap<&str, usize> = BTreeMap::new();
-    let mut raw_patterns: Vec<&str> = Vec::new();
-    let mut pattern_groups: Vec<Vec<VariantPattern>> = Vec::new();
-    for vp in patterns {
-        let id = *pattern_to_id.entry(vp.pattern.as_str()).or_insert_with(|| {
-            let next_id = raw_patterns.len();
-            raw_patterns.push(vp.pattern.as_str());
-            pattern_groups.push(Vec::new());
-            next_id
-        });
-        pattern_groups[id].push(vp.clone());
-    }
-
-    // MatchKind::Standard is required for find_overlapping_iter.
-    let ac = Arc::new(
-        AhoCorasickBuilder::new()
-            .match_kind(MatchKind::Standard)
-            .build(&raw_patterns)
-            .map_err(|e| format!("failed to build aho-corasick automaton: {e}"))?,
-    );
-    let pattern_groups = Arc::new(pattern_groups);
+    let matcher = Arc::new(Matcher::new(patterns)?);
     let root_arc = Arc::new(root.to_path_buf());
     let totals = Arc::new(Mutex::new(SharedTotals {
         hits: Vec::new(),
         files_scanned: 0,
         skipped_files: 0,
+        keyword_uses: 0,
+        unsearched: BTreeMap::new(),
     }));
+    let noted_dirs = Arc::new(Mutex::new(Vec::new()));
 
     let walker = WalkBuilder::new(root)
         .standard_filters(true)
         .hidden(false)
-        .filter_entry(|entry| {
-            if entry.depth() == 0 {
-                return true;
-            }
-            if entry.file_type().map(|ft| ft.is_dir()).unwrap_or(false) {
+        .filter_entry({
+            let matcher = Arc::clone(&matcher);
+            let root = Arc::clone(&root_arc);
+            let noted_dirs = Arc::clone(&noted_dirs);
+            move |entry| {
+                if entry.depth() == 0 || !entry.file_type().map(|ft| ft.is_dir()).unwrap_or(false) {
+                    return true;
+                }
                 let name = entry.file_name().to_str().unwrap_or("");
-                return !should_skip_dir(name);
+                if !SKIP_DIRS.contains(&name) {
+                    return true;
+                }
+                let is_feature = is_feature_dir(name, &matcher);
+                let scanned = is_feature && !is_dependency_or_build_output(entry.path());
+                if !name.starts_with(['.', '_']) {
+                    if let Ok(mut dirs) = noted_dirs.lock() {
+                        dirs.push((scanned, !is_feature, relative(entry.path(), &root)));
+                    }
+                }
+                scanned
             }
-            true
         })
         .build_parallel();
 
     walker.run(|| {
-        let ac = Arc::clone(&ac);
-        let pattern_groups = Arc::clone(&pattern_groups);
+        let matcher = Arc::clone(&matcher);
         let root_arc = Arc::clone(&root_arc);
         let mut state = WorkerState {
             totals: Arc::clone(&totals),
             hits: Vec::new(),
             files_scanned: 0,
             skipped_files: 0,
+            keyword_uses: 0,
+            unsearched: BTreeMap::new(),
             masked: Vec::new(),
         };
 
@@ -176,111 +207,32 @@ pub fn scan_repo(root: &Path, patterns: &[VariantPattern]) -> Result<ScanResult,
                 return WalkState::Continue;
             }
             let path = entry.path();
-            if !is_allowed_file(path) {
+            let ext = lower_ext(path);
+            if !ALLOWED_EXTS.contains(&ext.as_str()) {
+                let small = || entry.metadata().is_ok_and(|m| m.len() <= MAX_FILE_BYTES);
+                if NOTED_EXTS.contains(&ext.as_str())
+                    && small()
+                    && fs::read(path).is_ok_and(|c| !matcher.matches(&c).is_empty())
+                {
+                    *state.unsearched.entry(ext).or_insert(0) += 1;
+                }
                 return WalkState::Continue;
             }
 
-            let meta = match entry.metadata() {
-                Ok(m) => m,
-                Err(_) => {
-                    state.skipped_files += 1;
-                    return WalkState::Continue;
-                }
-            };
-            if meta.len() > MAX_FILE_BYTES {
-                state.skipped_files += 1;
-                return WalkState::Continue;
-            }
-
-            let content = match fs::read(path) {
-                Ok(bytes) => bytes,
-                Err(_) => {
-                    state.skipped_files += 1;
-                    return WalkState::Continue;
-                }
-            };
-            state.files_scanned += 1;
-
-            // Fast pre-check before copying/masking or splitting lines (masking only removes hits).
-            if ac.find(&content).is_none() {
-                return WalkState::Continue;
-            }
-
-            let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
-            let style = comment_style_for_ext(ext);
-            let search_buf: &[u8] = if style == CommentStyle::None {
-                &content
-            } else {
-                state.masked.clear();
-                state.masked.extend_from_slice(&content);
-                mask_comments(&mut state.masked, style);
-                if ac.find(&state.masked).is_none() {
-                    return WalkState::Continue;
-                }
-                &state.masked
-            };
-
-            let rel_path = path
-                .strip_prefix(root_arc.as_path())
-                .unwrap_or(path)
-                .to_string_lossy()
-                .replace('\\', "/");
-
-            for (idx, (raw_line, masked_line)) in content
-                .split(|&b| b == b'\n')
-                .zip(search_buf.split(|&b| b == b'\n'))
-                .enumerate()
-            {
-                let line_no = idx + 1;
-                let raw_trimmed = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
-                let masked_trimmed = masked_line.strip_suffix(b"\r").unwrap_or(masked_line);
-                // Keep the longest valid boundary match per feature on each line.
-                let mut best_by_feature: BTreeMap<&str, (usize, usize, &VariantPattern)> =
-                    BTreeMap::new();
-
-                for m in ac.find_overlapping_iter(masked_trimmed) {
-                    let m_start = m.start();
-                    let m_end = m.end();
-                    let m_len = m_end - m_start;
-                    for vp in &pattern_groups[m.pattern().as_usize()] {
-                        if !valid_boundaries(masked_trimmed, m_start, m_end, vp.kind) {
-                            continue;
-                        }
-                        let replace = match best_by_feature.get(vp.feature.as_str()) {
-                            None => true,
-                            Some(&(prev_start, prev_end, _)) => {
-                                let prev_len = prev_end - prev_start;
-                                m_len > prev_len || (m_len == prev_len && m_start < prev_start)
-                            }
-                        };
-                        if replace {
-                            best_by_feature.insert(vp.feature.as_str(), (m_start, m_end, vp));
-                        }
-                    }
-                }
-
-                if best_by_feature.is_empty() {
-                    continue;
-                }
-
-                let snippet = truncate_snippet(&String::from_utf8_lossy(raw_trimmed), 120);
-                let mut line_hits: Vec<(usize, &VariantPattern, usize)> = best_by_feature
-                    .into_values()
-                    .map(|(s, e, vp)| (s, vp, e))
-                    .collect();
-                line_hits.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.feature.cmp(&b.1.feature)));
-
-                for (m_start, vp, m_end) in line_hits {
-                    let matched_text =
-                        String::from_utf8_lossy(&raw_trimmed[m_start..m_end]).to_string();
-
+            let rel_path = relative(path, &root_arc);
+            let (_, owners) = feature_path(&rel_path, &matcher);
+            let first_hit = state.hits.len();
+            scan_content(&mut state, &entry, &rel_path, &ext, &matcher);
+            for m in owners {
+                if state.hits[first_hit..].iter().all(|h| h.feature != m.variant.feature) {
                     state.hits.push(Hit {
                         file: rel_path.clone(),
-                        line: line_no,
-                        feature: vp.feature.clone(),
-                        matched_text,
-                        pattern: vp.pattern.clone(),
-                        snippet: snippet.clone(),
+                        line: 1,
+                        feature: m.variant.feature.clone(),
+                        matched_text: rel_path[m.start..m.end].to_string(),
+                        pattern: m.variant.pattern.clone(),
+                        snippet: String::new(),
+                        path_match: true,
                     });
                 }
             }
@@ -300,12 +252,238 @@ pub fn scan_repo(root: &Path, patterns: &[VariantPattern]) -> Result<ScanResult,
             .then_with(|| a.feature.cmp(&b.feature))
     });
 
+    let mut noted_dirs = noted_dirs
+        .lock()
+        .map_err(|_| "scanner mutex poisoned".to_string())?;
+    noted_dirs.sort_by_key(|(_, other, dir)| (*other, dir.matches('/').count(), dir.clone()));
+    let (scanned, skipped): (Vec<_>, Vec<_>) = noted_dirs.drain(..).partition(|(scanned, ..)| *scanned);
+
     Ok(ScanResult {
         hits,
         files_scanned: totals.files_scanned,
         skipped_files: totals.skipped_files,
+        skipped_dirs: skipped.into_iter().map(|(.., dir)| dir).collect(),
+        feature_dirs: scanned.into_iter().map(|(.., dir)| dir).collect(),
+        keyword_uses: totals.keyword_uses,
+        unsearched: std::mem::take(&mut totals.unsearched),
         scan_ms: start.elapsed().as_millis() as u64,
     })
+}
+
+fn relative(path: &Path, root: &Path) -> String {
+    path.strip_prefix(root)
+        .unwrap_or(path)
+        .to_string_lossy()
+        .replace('\\', "/")
+}
+
+fn scan_content(
+    state: &mut WorkerState,
+    entry: &DirEntry,
+    rel_path: &str,
+    ext: &str,
+    matcher: &Matcher,
+) {
+    let path = entry.path();
+    let content = match entry.metadata() {
+        Ok(meta) if meta.len() <= MAX_FILE_BYTES => fs::read(path).ok(),
+        _ => None,
+    };
+    let Some(content) = content else {
+        state.skipped_files += 1;
+        return;
+    };
+    state.files_scanned += 1;
+
+    // Fast pre-check before copying/masking or splitting lines (masking only removes hits).
+    if !matcher.is_candidate(&content) {
+        return;
+    }
+
+    let style = comment_style_for_ext(ext);
+    let search_buf: &[u8] = if style == CommentStyle::None {
+        &content
+    } else {
+        state.masked.clear();
+        state.masked.extend_from_slice(&content);
+        mask_comments(&mut state.masked, style);
+        &state.masked
+    };
+
+    let mut mask = None;
+    for (idx, (raw_line, masked_line)) in content
+        .split(|&b| b == b'\n')
+        .zip(search_buf.split(|&b| b == b'\n'))
+        .enumerate()
+    {
+        let raw_trimmed = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
+        let masked_trimmed = masked_line.strip_suffix(b"\r").unwrap_or(masked_line);
+        // Keep the longest match per feature on each line, the leftmost if equal.
+        let mut best_by_feature: BTreeMap<&str, Match> = BTreeMap::new();
+        let mut last_keyword = None;
+        for m in matcher.matches(masked_trimmed) {
+            if is_keyword_use(masked_trimmed, m.start, m.end, ext) {
+                // Several variants of one feature can match the same word
+                let used = Some((m.start, &m.variant.feature));
+                state.keyword_uses += usize::from(last_keyword != used);
+                last_keyword = used;
+                continue;
+            }
+            let rank = |m: &Match| (m.end - m.start, std::cmp::Reverse(m.start));
+            let best = best_by_feature.entry(&m.variant.feature).or_insert(m);
+            let spelled_exactly = m.variant.pattern.as_bytes() == &masked_trimmed[m.start..m.end];
+            if rank(&m) > rank(best) || (rank(&m) == rank(best) && spelled_exactly) {
+                *best = m;
+            }
+        }
+        if best_by_feature.is_empty() {
+            continue;
+        }
+
+        // Mask before cutting: half a secret is harder to recognise
+        let mask = mask.get_or_insert_with(|| {
+            redact::FileMask::new(rel_path, &String::from_utf8_lossy(&content))
+        });
+        let line = mask.line(idx, &String::from_utf8_lossy(raw_trimmed));
+        let snippet = truncate_snippet(&line, 120);
+        for m in best_by_feature.into_values() {
+            state.hits.push(Hit {
+                file: rel_path.to_string(),
+                line: idx + 1,
+                feature: m.variant.feature.clone(),
+                matched_text: String::from_utf8_lossy(&raw_trimmed[m.start..m.end]).to_string(),
+                pattern: m.variant.pattern.clone(),
+                snippet: snippet.clone(),
+                path_match: false,
+            });
+        }
+    }
+}
+
+/// Reserved words that a one-word feature (`Return`, `Import`, `Order` in SQL) can collide with.
+fn keywords_for_ext(ext: &str) -> &'static [&'static str] {
+    match ext {
+        _ if is_js(ext) => &[
+            "await", "break", "case", "catch", "class", "const", "continue", "debugger", "default",
+            "delete", "else", "enum", "export", "extends", "finally", "function", "implements",
+            "import", "instanceof", "interface", "private", "protected", "public", "return",
+            "static", "super", "switch", "throw", "typeof", "void", "while", "with", "yield",
+        ],
+        "java" => &[
+            "abstract", "assert", "break", "case", "catch", "class", "continue", "default", "else",
+            "enum", "extends", "final", "finally", "implements", "import", "instanceof",
+            "interface", "native", "package", "private", "protected", "public", "return", "static",
+            "super", "switch", "synchronized", "throw", "throws", "transient", "void", "volatile",
+            "while",
+        ],
+        "kt" | "kts" => &[
+            "break", "class", "continue", "else", "import", "interface", "object", "package",
+            "return", "super", "throw", "typealias", "when", "while",
+        ],
+        "py" => &[
+            "assert", "async", "await", "break", "class", "continue", "elif", "else", "except",
+            "finally", "from", "global", "import", "lambda", "nonlocal", "pass", "raise", "return",
+            "while", "with", "yield",
+        ],
+        "go" => &[
+            "break", "case", "chan", "const", "continue", "default", "defer", "else", "func",
+            "goto", "import", "interface", "package", "range", "return", "select", "struct",
+            "switch", "type",
+        ],
+        "rs" => &[
+            "async", "await", "break", "const", "continue", "crate", "else", "enum", "extern",
+            "impl", "loop", "match", "move", "return", "static", "struct", "super", "trait",
+            "type", "unsafe", "where", "while",
+        ],
+        "sh" => &["case", "else", "export", "function", "return", "select", "then", "until", "while"],
+        "sql" => &[
+            "alter", "create", "default", "delete", "drop", "execute", "from", "function", "grant",
+            "group", "index", "insert", "into", "join", "order", "return", "returning", "returns",
+            "revoke", "select", "table", "trigger", "union", "update", "values", "view", "where",
+            "with",
+        ],
+        "rb" | "ex" | "exs" => &[
+            "begin", "break", "case", "class", "defmodule", "else", "elsif", "import", "module",
+            "raise", "redo", "require", "rescue", "retry", "return", "super", "unless", "until",
+            "when", "while", "yield",
+        ],
+        "php" | "cs" | "swift" | "scala" | "dart" | "c" | "cc" | "cpp" | "h" | "hpp" => &[
+            "abstract", "await", "break", "case", "catch", "class", "const", "continue", "default",
+            "defer", "delete", "else", "enum", "extends", "extension", "final", "finally", "foreach",
+            "func", "function", "guard", "implements", "import", "include", "interface", "internal",
+            "namespace", "override", "package", "private", "protected", "protocol", "public",
+            "repeat", "require", "return", "static", "struct", "super", "switch", "template",
+            "throw", "throws", "trait", "typedef", "union", "using", "virtual", "void", "while",
+            "yield",
+        ],
+        _ => &[],
+    }
+}
+
+/// Keywords that start a statement or an expression, so a plain word never stands before them:
+/// `app export --all`, `<li>Start a return</li>` and `fun import()` use the word as a name.
+const LEADING_KEYWORDS: &[&str] = &[
+    "assert", "break", "case", "continue", "default", "defer", "delete", "export", "function", "guard",
+    "import", "include", "match", "package", "pass", "raise", "repeat", "require", "retry", "return",
+    "select", "switch", "throw", "until", "while", "yield",
+];
+
+fn is_js(ext: &str) -> bool {
+    matches!(ext, "ts" | "tsx" | "js" | "jsx" | "mts" | "cts" | "mjs" | "cjs" | "vue" | "svelte")
+}
+
+/// True for the language's own `return`, `import` and so on, which say nothing about a feature.
+/// Names that merely contain or reuse the word (`'/return'`, `return_url`, `{ return: x }`,
+/// a TS method `delete(id)`) are not keyword uses.
+fn is_keyword_use(line: &[u8], start: usize, end: usize, ext: &str) -> bool {
+    let is_js = is_js(ext);
+    let text = &line[start..end];
+    let keywords = keywords_for_ext(ext);
+    let Some(word) = keywords.iter().find(|k| {
+        k.as_bytes() == text || (ext == "sql" && k.as_bytes().eq_ignore_ascii_case(text))
+    }) else {
+        return false;
+    };
+    if start > 0 && b"_-./'\"`#$".contains(&line[start - 1]) {
+        return false;
+    }
+    // T-SQL `[Order]`, and words of a SQL string: `VALUES ('view order')`
+    let quotes = || line[..start].iter().filter(|b| **b == b'\'').count();
+    if (line[..start].ends_with(b"[") && line.get(end) == Some(&b']'))
+        || (ext == "sql" && quotes() % 2 == 1)
+    {
+        return false;
+    }
+    if LEADING_KEYWORDS.contains(word) && ext != "sql" {
+        let before = line[..start].iter().rposition(|b| !b.is_ascii_whitespace());
+        let before = &line[..before.map_or(0, |i| i + 1)];
+        let word_start = before.iter().rposition(|b| !is_ident_byte(*b));
+        let prev = &before[word_start.map_or(0, |i| i + 1)..];
+        let leads = |k: &&str| k.as_bytes() == prev;
+        let from_import = *word == "import" && before.windows(5).any(|w| w == b"from ");
+        if prev.first().is_some_and(u8::is_ascii_alphabetic)
+            && !keywords.iter().any(leads)
+            && !["and", "async", "do", "for", "if", "in", "not", "of", "or", "then"].iter().any(leads)
+            && !from_import
+        {
+            return false;
+        }
+    }
+    match line.get(end) {
+        Some(b) if b.is_ascii_alphanumeric() => false,
+        Some(b'<') if line.get(end + 1) == Some(&b'/') => false,
+        Some(b'<') if is_js && ["delete", "export", "default", "import"].contains(word) => false,
+        Some(b'_' | b',') => false,
+        Some(b'-') => !line.get(end + 1).is_some_and(u8::is_ascii_alphabetic),
+        Some(b':') => ["default", "else", "finally"].contains(word),
+        Some(b'?') if is_js => false,
+        Some(b'(') if is_js => match *word {
+            "delete" | "export" | "default" => false,
+            "import" => line.get(end + 1).is_some_and(|b| b"'\"`".contains(b)),
+            _ => true,
+        },
+        _ => true,
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -336,7 +514,7 @@ enum HashStyle {
 }
 
 fn comment_style_for_ext(ext: &str) -> CommentStyle {
-    match ext.to_ascii_lowercase().as_str() {
+    match ext {
         "java" => CommentStyle::CStyle(CStyleOpts {
             nested_block: false,
             single_quote: true,
@@ -355,7 +533,7 @@ fn comment_style_for_ext(ext: &str) -> CommentStyle {
             triple_double_escapes: false,
             rust_raw_and_lifetimes: false,
         }),
-        "ts" | "tsx" | "js" | "jsx" => CommentStyle::CStyle(CStyleOpts {
+        _ if is_js(ext) => CommentStyle::CStyle(CStyleOpts {
             nested_block: false,
             single_quote: true,
             backtick: true,
@@ -382,6 +560,18 @@ fn comment_style_for_ext(ext: &str) -> CommentStyle {
             triple_double_escapes: false,
             rust_raw_and_lifetimes: true,
         }),
+        // shortcut: PHP `#` comments and C# `@"\"` strings are read as code; add them if they show up
+        "php" | "cs" | "swift" | "scala" | "dart" | "c" | "cc" | "cpp" | "h" | "hpp" | "proto" | "prisma" => {
+            CommentStyle::CStyle(CStyleOpts {
+                nested_block: matches!(ext, "swift" | "scala" | "dart"),
+                single_quote: true,
+                backtick: false,
+                backtick_escapes: false,
+                triple_double: matches!(ext, "cs" | "swift" | "scala" | "dart"),
+                triple_double_escapes: true,
+                rust_raw_and_lifetimes: false,
+            })
+        }
         "jsonc" => CommentStyle::CStyle(CStyleOpts {
             nested_block: false,
             single_quote: false,
@@ -393,7 +583,7 @@ fn comment_style_for_ext(ext: &str) -> CommentStyle {
         }),
         "py" => CommentStyle::Hash(HashStyle::Python),
         "yml" | "yaml" => CommentStyle::Hash(HashStyle::Yaml),
-        "toml" => CommentStyle::Hash(HashStyle::Toml),
+        "toml" | "rb" | "ex" | "exs" | "graphql" | "gql" => CommentStyle::Hash(HashStyle::Toml),
         "sh" => CommentStyle::Hash(HashStyle::Shell),
         "sql" => CommentStyle::Sql,
         _ => CommentStyle::None,
@@ -593,6 +783,12 @@ fn mask_c_style(bytes: &mut [u8], opts: CStyleOpts) {
     let mut i = 0usize;
     while i < bytes.len() {
         let b = bytes[i];
+        // shortcut: `\/\/` only occurs in a regex literal, where it is not a comment. Quotes and
+        // `[/*]` in a regex are still misread; track regex literals if that shows up.
+        if b == b'/' && i > 0 && bytes[i - 1] == b'\\' {
+            i += 1;
+            continue;
+        }
         if b == b'/' {
             match bytes.get(i + 1) {
                 Some(&b'/') => {

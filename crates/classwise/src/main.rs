@@ -1,7 +1,8 @@
 mod classfile;
+mod hierarchy;
 mod loader;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -9,15 +10,19 @@ use std::process::ExitCode;
 use clap::{Args, Parser, Subcommand};
 use serde::Serialize;
 
-use crate::classfile::{format_access_flags, method_arity, simple_class_name, Annotation, ParseMode};
-use crate::loader::{load_workspace, LoadedClass, Staleness, WorkspaceIndex};
+use crate::classfile::{
+    format_access_flags, method_arity, simple_class_name, Annotation, AnnotationValue, InvokeCall,
+    InvokeKind, ParseMode, ACC_BRIDGE,
+};
+use crate::hierarchy::{declares, is_object_method, may_extend, ClassQuery, Hierarchy, Lookup};
+use crate::loader::{load_workspace, split_release, LoadedClass, Staleness, WorkspaceIndex};
 
 #[derive(Parser)]
 #[command(
     name = "cw",
     version,
     about = "classwise: zero-JVM pure-Rust bytecode navigator for .class and .jar files",
-    long_about = "classwise: zero-JVM pure-Rust bytecode navigator for .class and .jar files.\n\nReads compiled .class and .jar files directly (RuntimeVisibleAnnotations and direct invokevirtual/invokespecial/invokestatic/invokeinterface calls; invokedynamic lambdas and method references are not traced). Skips *-sources.jar, *-javadoc.jar, and gradle-wrapper.jar by default."
+    long_about = "classwise: zero-JVM pure-Rust bytecode navigator for .class and .jar files.\n\nReads compiled .class, .jar and .war files directly (RuntimeVisibleAnnotations and direct invokevirtual/invokespecial/invokestatic/invokeinterface calls; invokedynamic lambdas and method references are only named in a note). Skips *-sources.jar, *-javadoc.jar, and gradle-wrapper.jar by default. Jars nested in other archives are not read; the output says when some were found."
 )]
 struct Cli {
     #[command(subcommand)]
@@ -47,7 +52,7 @@ struct CommonArgs {
 enum Command {
     /// Find exact compiler-verified callers of a method across bytecode
     Callers {
-        /// Target method as ClassName.methodName (simple, dotted FQN, or slashed internal name)
+        /// Target method as ClassName.methodName (simple, dotted FQN, or slashed internal name; Outer.Inner.method and Class#method work too)
         target: String,
         /// Optional JVM descriptor (e.g. `(Ljava/lang/String;J)V`), param prefix, or integer arity
         #[arg(long)]
@@ -96,26 +101,101 @@ impl From<io::Error> for RunError {
     }
 }
 
-fn normalize_class_query(q: &str) -> String {
-    q.trim().trim_start_matches('@').replace('.', "/")
+/// Up to three names, then a count, so a note stays short.
+fn name_list<'a>(names: impl IntoIterator<Item = &'a str>) -> String {
+    let names: BTreeSet<&str> = names.into_iter().collect();
+    short_list(&names.into_iter().collect::<Vec<_>>())
 }
 
-fn class_matches(internal_name: &str, query: &str) -> bool {
-    let q = normalize_class_query(query);
-    if q.contains('/') {
-        internal_name == q
-    } else {
-        simple_class_name(internal_name) == q
+fn short_list(names: &[&str]) -> String {
+    let mut out = names
+        .iter()
+        .take(3)
+        .map(|n| n.to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
+    if names.len() > 3 {
+        out.push_str(&format!(", +{} more", names.len() - 3));
     }
+    out
 }
 
-fn annotation_matches(ann: &Annotation, query: &str) -> bool {
-    let q = query.trim().trim_start_matches('@').replace('/', ".");
-    if q.contains('.') {
-        ann.type_name == q
-    } else {
-        ann.simple_name() == q
+fn class_list<'a>(names: impl IntoIterator<Item = &'a str>) -> String {
+    let dotted: Vec<String> = names.into_iter().map(|n| n.replace('/', ".")).collect();
+    name_list(dotted.iter().map(String::as_str))
+}
+
+fn scan_notes(idx: &WorkspaceIndex) -> Vec<String> {
+    let kinds: BTreeSet<&str> = idx.not_scanned.iter().map(|(kind, _)| *kind).collect();
+    kinds
+        .into_iter()
+        .map(|kind| {
+            let paths = idx.not_scanned.iter().filter(|(k, _)| *k == kind);
+            format!(
+                "not scanned: {} {kind} ({})",
+                paths.clone().count(),
+                name_list(paths.map(|(_, path)| path.as_str()))
+            )
+        })
+        .collect()
+}
+
+fn find_targets<'a>(idx: &'a WorkspaceIndex, query: &ClassQuery) -> Vec<&'a LoadedClass> {
+    idx.classes
+        .iter()
+        .filter(|lc| query.matches(&lc.class.this_class))
+        .collect()
+}
+
+fn unknown_class_note(query: &str) -> String {
+    format!("`{query}` is not in the loaded classes; check the name or --root")
+}
+
+/// Classes whose own name is the query come before nested classes of that name.
+fn ambiguity_note(query: &str, targets: &[&LoadedClass]) -> Option<String> {
+    let class_query = ClassQuery::new(query);
+    let names: BTreeSet<(bool, String)> = targets
+        .iter()
+        .map(|t| (!class_query.is_exact(&t.class.this_class), t.class.dotted_name()))
+        .collect();
+    (names.len() > 1).then(|| {
+        let in_order: Vec<&str> = names.iter().map(|(_, n)| n.as_str()).collect();
+        format!("`{query}` matches {} classes: {}", names.len(), short_list(&in_order))
+    })
+}
+
+/// A multi-release jar holds several builds of one class. When more than one build gives the
+/// same hit, keep the newest build's.
+fn keep_newest_release<T>(hits: &mut Vec<T>, location: fn(&T) -> &str, identity: fn(&T) -> String) {
+    if !hits.iter().any(|h| split_release(location(h)).1 > 0) {
+        return;
     }
+    let keys: Vec<_> = hits
+        .iter()
+        .map(|h| {
+            let (base, release) = split_release(location(h));
+            ((base, identity(h)), release)
+        })
+        .collect();
+    let mut newest = HashMap::new();
+    for (key, release) in &keys {
+        let best = newest.entry(key).or_insert(*release);
+        *best = (*best).max(*release);
+    }
+    let mut keys_in_order = keys.iter();
+    hits.retain(|_| {
+        keys_in_order
+            .next()
+            .is_some_and(|(key, release)| newest[key] == *release)
+    });
+}
+
+/// `Class.method` or the Javadoc form `Class#method`.
+fn split_target(target: &str) -> Result<(&str, &str), String> {
+    target
+        .rsplit_once('#')
+        .or_else(|| target.rsplit_once('.'))
+        .ok_or_else(|| format!("expected `ClassName.methodName`, got `{target}`"))
 }
 
 fn desc_matches(actual_desc: &str, filter: Option<&str>) -> bool {
@@ -126,10 +206,10 @@ fn desc_matches(actual_desc: &str, filter: Option<&str>) -> bool {
     if let Ok(arity) = f.parse::<usize>() {
         return method_arity(actual_desc) == arity;
     }
-    if f.ends_with(')') {
-        actual_desc.starts_with(f)
-    } else {
+    if f.contains(')') && !f.ends_with(')') {
         actual_desc == f
+    } else {
+        actual_desc.starts_with(f)
     }
 }
 
@@ -159,14 +239,49 @@ struct CallersOutput {
     parse_errors: usize,
     stale_classes: usize,
     unknown_classes: usize,
+    notes: Vec<String>,
     callers: Vec<CallerHit>,
 }
 
 fn find_callers(idx: &WorkspaceIndex, target: &str, desc: Option<&str>) -> Result<CallersOutput, String> {
-    let (class_q, method_q) = target
-        .rsplit_once('.')
-        .ok_or_else(|| format!("expected `ClassName.methodName`, got `{target}`"))?;
+    let (class_q, method_q) = split_target(target)?;
+    let query = ClassQuery::new(class_q);
+    let hierarchy = Hierarchy::new(&idx.classes);
+    let targets = find_targets(idx, &query);
+    let target_is_app_class = targets
+        .iter()
+        .any(|t| !t.class.this_class.starts_with("java/"));
 
+    let target_supertypes: Vec<_> = targets
+        .iter()
+        .map(|t| (*t, hierarchy.supertypes(t)))
+        .collect();
+    // A virtual call on a supertype runs the target's method, its own or one inherited from a
+    // class, when the object is a target.
+    let may_dispatch = |call: &InvokeCall| {
+        matches!(call.kind, InvokeKind::InvokeVirtual | InvokeKind::InvokeInterface)
+            && target_supertypes.iter().any(|(t, up)| {
+                let runs = |lc: &LoadedClass| declares(lc, &call.name, &call.descriptor);
+                up.names.contains(call.owner.as_str())
+                    && (runs(t)
+                        || up.loaded.iter().any(|c| {
+                            !c.class.is_interface() && c.class.this_class != call.owner && runs(c)
+                        }))
+            })
+    };
+    // Calls on a subtype that has its own version of the method.
+    let target_arities: BTreeSet<usize> = targets
+        .iter()
+        .flat_map(|t| t.class.methods.iter().filter(|m| m.name == method_q))
+        .map(|m| method_arity(&m.descriptor))
+        .collect();
+    let mut is_subtype: HashMap<&str, bool> = HashMap::new();
+
+    let mut unresolved: Vec<&str> = Vec::new();
+    let mut via_supertype: Vec<&str> = Vec::new();
+    let mut other_descs: Vec<&str> = Vec::new();
+    let mut overrides: Vec<&str> = Vec::new();
+    let mut method_refs: Vec<&str> = Vec::new();
     let mut callers = Vec::new();
     let mut stale_classes = 0usize;
     let mut unknown_classes = 0usize;
@@ -178,12 +293,40 @@ fn find_callers(idx: &WorkspaceIndex, target: &str, desc: Option<&str>) -> Resul
             Staleness::Fresh => {}
         }
         let sf = lc.source_path.clone().or_else(|| lc.class.source_file.clone());
+        for (owner, name, descriptor) in &lc.class.method_refs {
+            let method = (name.as_str(), descriptor.as_str());
+            if desc_matches(descriptor, desc)
+                && hierarchy.lookup(owner, lc, method, &query, target_is_app_class) == Lookup::Target
+            {
+                method_refs.push(&lc.class.this_class);
+            }
+        }
         for m in &lc.class.methods {
             for call in &m.calls {
-                if class_matches(&call.owner, class_q)
-                    && call.name == method_q
-                    && desc_matches(&call.descriptor, desc)
+                if call.name != method_q {
+                    continue;
+                }
+                let desc_ok = desc_matches(&call.descriptor, desc);
+                let method = (call.name.as_str(), call.descriptor.as_str());
+                let lookup =
+                    hierarchy.lookup(&call.owner, lc, method, &query, target_is_app_class);
+                if lookup != Lookup::Target && desc_ok && may_dispatch(call) {
+                    via_supertype.push(&call.owner);
+                } else if lookup == Lookup::Unknown && desc_ok {
+                    unresolved.push(&call.owner);
+                } else if lookup == Lookup::Target && !desc_ok {
+                    other_descs.push(&call.descriptor);
+                } else if lookup == Lookup::Other
+                    && desc_ok
+                    && target_arities.contains(&method_arity(&call.descriptor))
+                    && *is_subtype.entry(&call.owner).or_insert_with(|| {
+                        hierarchy.find(&call.owner, lc).iter().any(|owner| {
+                            hierarchy.supertypes(owner).names.iter().any(|n| query.matches(n))
+                        })
+                    })
                 {
+                    overrides.push(&call.owner);
+                } else if lookup == Lookup::Target {
                     callers.push(CallerHit {
                         caller_class: lc.class.dotted_name(),
                         caller_method: m.name.clone(),
@@ -203,13 +346,75 @@ fn find_callers(idx: &WorkspaceIndex, target: &str, desc: Option<&str>) -> Resul
         }
     }
 
+    let only_nested = |c: &CallerHit| {
+        query.matches(&c.target_owner) && !query.is_exact(&c.target_owner)
+    };
     callers.sort_by(|a, b| {
-        a.caller_class
-            .cmp(&b.caller_class)
+        only_nested(a)
+            .cmp(&only_nested(b))
+            .then_with(|| a.caller_class.cmp(&b.caller_class))
             .then_with(|| a.caller_method.cmp(&b.caller_method))
             .then_with(|| a.line.cmp(&b.line))
             .then_with(|| a.pc.cmp(&b.pc))
     });
+    keep_newest_release(
+        &mut callers,
+        |c| &c.location,
+        |c| {
+            [
+                &c.caller_method,
+                &c.caller_desc,
+                &c.invoke_kind,
+                &c.target_owner,
+                &c.target_method,
+                &c.target_desc,
+            ]
+            .map(String::as_str)
+            .join(" ")
+        },
+    );
+
+    let mut notes = scan_notes(idx);
+    notes.extend(ambiguity_note(class_q, &targets));
+    if callers.is_empty() && !other_descs.is_empty() {
+        notes.push(format!(
+            "{} call(s) have a different descriptor: {}",
+            other_descs.len(),
+            name_list(other_descs)
+        ));
+    } else if callers.is_empty() && targets.is_empty() {
+        notes.push(unknown_class_note(class_q));
+    } else if callers.is_empty() {
+        notes.extend(undeclared_method_note(&hierarchy, &targets, method_q));
+    }
+    if !via_supertype.is_empty() {
+        notes.push(format!(
+            "{} `{method_q}` call(s) on its supertypes may dispatch to it at run time: {}",
+            via_supertype.len(),
+            class_list(via_supertype)
+        ));
+    }
+    if !overrides.is_empty() {
+        notes.push(format!(
+            "{} `{method_q}` call(s) go straight to subtypes that have their own version: {}",
+            overrides.len(),
+            class_list(overrides)
+        ));
+    }
+    if !method_refs.is_empty() {
+        notes.push(format!(
+            "{} class(es) also use it as a method reference (`::{method_q}`): {}",
+            method_refs.len(),
+            class_list(method_refs)
+        ));
+    }
+    if !unresolved.is_empty() {
+        notes.push(format!(
+            "{} more `{method_q}` call(s) go through types whose hierarchy is not fully loaded and may reach it: {}",
+            unresolved.len(),
+            class_list(unresolved)
+        ));
+    }
 
     Ok(CallersOutput {
         target: target.to_string(),
@@ -220,7 +425,34 @@ fn find_callers(idx: &WorkspaceIndex, target: &str, desc: Option<&str>) -> Resul
         parse_errors: idx.parse_errors,
         stale_classes,
         unknown_classes,
+        notes,
         callers,
+    })
+}
+
+/// Says so when no target class has the method, which usually means a misspelled name.
+fn undeclared_method_note<'a>(
+    hierarchy: &Hierarchy<'a>,
+    targets: &[&'a LoadedClass],
+    method: &str,
+) -> Option<String> {
+    let declares = |lc: &LoadedClass| lc.class.methods.iter().any(|m| m.name == method);
+    let supertypes: Vec<_> = targets.iter().map(|t| hierarchy.supertypes(t)).collect();
+    if is_object_method(method)
+        || targets.iter().any(|t| declares(t))
+        || supertypes.iter().any(|s| s.loaded.iter().any(|lc| declares(lc)))
+    {
+        return None;
+    }
+    let classes = class_list(targets.iter().map(|t| t.class.this_class.as_str()));
+    let unloaded: Vec<&str> = supertypes.iter().flat_map(|s| s.unloaded.clone()).collect();
+    Some(if unloaded.is_empty() {
+        format!("{classes} has no method `{method}`; check the name")
+    } else {
+        format!(
+            "{classes} does not declare `{method}`; it may come from a supertype that is not loaded: {}",
+            class_list(unloaded)
+        )
     })
 }
 
@@ -241,65 +473,44 @@ struct ImplOutput {
     classes_loaded: usize,
     jar_files_scanned: usize,
     parse_errors: usize,
+    notes: Vec<String>,
     implementations: Vec<ImplHit>,
 }
 
-fn implements_transitive(
-    lc: &LoadedClass,
-    iface_query: &str,
-    by_name: &HashMap<&str, &LoadedClass>,
-    memo: &mut HashMap<String, bool>,
-    visiting: &mut HashSet<String>,
-) -> bool {
-    let key = lc.class.this_class.clone();
-    if let Some(&cached) = memo.get(&key) {
-        return cached;
-    }
-    if !visiting.insert(key.clone()) {
-        return false;
-    }
-
-    let mut found = lc.class.interfaces.iter().any(|i| class_matches(i, iface_query));
-    if !found {
-        for i in &lc.class.interfaces {
-            if let Some(super_if) = by_name.get(i.as_str()) {
-                if implements_transitive(super_if, iface_query, by_name, memo, visiting) {
-                    found = true;
-                    break;
-                }
-            }
-        }
-    }
-    if !found {
-        if let Some(sc) = &lc.class.super_class {
-            if let Some(super_lc) = by_name.get(sc.as_str()) {
-                if implements_transitive(super_lc, iface_query, by_name, memo, visiting) {
-                    found = true;
-                }
-            }
-        }
-    }
-
-    visiting.remove(&key);
-    memo.insert(key, found);
-    found
-}
-
 fn find_impls(idx: &WorkspaceIndex, iface_query: &str) -> ImplOutput {
-    let by_name: HashMap<&str, &LoadedClass> = idx
-        .classes
+    let query = ClassQuery::new(iface_query);
+    let hierarchy = Hierarchy::new(&idx.classes);
+    let targets = find_targets(idx, &query);
+    let target_is_app_class = targets
         .iter()
-        .map(|lc| (lc.class.this_class.as_str(), lc))
-        .collect();
-    let mut memo = HashMap::new();
-    let mut visiting = HashSet::new();
-    let mut implementations = Vec::new();
+        .any(|t| !t.class.this_class.starts_with("java/"));
+    let mut implementations: Vec<ImplHit> = Vec::new();
+    let mut nested_only: HashMap<String, bool> = HashMap::new();
+    let mut undecided = 0usize;
+    let mut unloaded: Vec<&str> = Vec::new();
+    let mut named = false;
+    let mut lambdas: Vec<&str> = Vec::new();
+    let mut is_lambda_target: HashMap<&str, bool> = HashMap::new();
 
     for lc in &idx.classes {
+        for t in &lc.class.lambda_types {
+            let hit = *is_lambda_target.entry(t).or_insert_with(|| {
+                query.matches(t) || hierarchy.find(t, lc).iter().any(|c| hierarchy.implements(c, &query))
+            });
+            if hit {
+                lambdas.push(&lc.class.this_class);
+                named = true;
+            }
+        }
+        let supertypes = hierarchy.supertypes(lc);
+        let implements = supertypes.interfaces.iter().any(|i| query.matches(i));
+        named |= implements;
         if lc.class.is_interface() || lc.class.is_abstract() {
             continue;
         }
-        if implements_transitive(lc, iface_query, &by_name, &mut memo, &mut visiting) {
+        if implements {
+            let exact = supertypes.interfaces.iter().any(|i| query.is_exact(i));
+            nested_only.insert(lc.location.clone(), !exact);
             implementations.push(ImplHit {
                 class_name: lc.class.dotted_name(),
                 super_class: lc.class.super_class.as_ref().map(|s| s.replace('/', ".")),
@@ -308,7 +519,41 @@ fn find_impls(idx: &WorkspaceIndex, iface_query: &str) -> ImplOutput {
                 source_path: lc.source_path.clone(),
                 staleness: lc.staleness,
             });
+            continue;
         }
+        let before = unloaded.len();
+        unloaded.extend(
+            supertypes
+                .unloaded
+                .iter()
+                .filter(|t| may_extend(t, target_is_app_class)),
+        );
+        undecided += usize::from(unloaded.len() > before);
+    }
+    keep_newest_release(&mut implementations, |h| &h.location, |_| String::new());
+    implementations.sort_by_key(|h| nested_only[&h.location]);
+
+    let mut notes = scan_notes(idx);
+    notes.extend(ambiguity_note(iface_query, &targets));
+    if targets.is_empty() && !named {
+        notes.push(unknown_class_note(iface_query));
+    } else if !targets.is_empty() && !targets.iter().any(|t| t.class.is_interface()) {
+        notes.push(format!(
+            "`{iface_query}` is a class, not an interface; subclasses are not listed"
+        ));
+    }
+    if !lambdas.is_empty() {
+        notes.push(format!(
+            "{} class(es) also implement it with a lambda or method reference: {}",
+            lambdas.len(),
+            class_list(lambdas)
+        ));
+    }
+    if undecided > 0 {
+        notes.push(format!(
+            "{undecided} more concrete class(es) may implement it: their supertypes are not loaded ({})",
+            class_list(unloaded)
+        ));
     }
 
     ImplOutput {
@@ -317,6 +562,7 @@ fn find_impls(idx: &WorkspaceIndex, iface_query: &str) -> ImplOutput {
         classes_loaded: idx.classes.len(),
         jar_files_scanned: idx.jar_files_scanned,
         parse_errors: idx.parse_errors,
+        notes,
         implementations,
     }
 }
@@ -358,14 +604,18 @@ struct SigOutput {
     scan_ms: u64,
     jar_files_scanned: usize,
     parse_errors: usize,
+    notes: Vec<String>,
     classes: Vec<ClassSig>,
 }
 
 fn find_sigs(idx: &WorkspaceIndex, query: &str) -> SigOutput {
-    let classes = idx
-        .classes
-        .iter()
-        .filter(|lc| class_matches(&lc.class.this_class, query))
+    let class_query = ClassQuery::new(query);
+    let mut targets = find_targets(idx, &class_query);
+    targets.sort_by_key(|t| !class_query.is_exact(&t.class.this_class));
+    let mut notes = scan_notes(idx);
+    notes.extend(ambiguity_note(query, &targets));
+    let mut classes: Vec<ClassSig> = targets
+        .into_iter()
         .map(|lc| ClassSig {
             class_name: lc.class.dotted_name(),
             flags: format_access_flags(lc.class.access_flags),
@@ -397,7 +647,11 @@ fn find_sigs(idx: &WorkspaceIndex, query: &str) -> SigOutput {
                 .methods
                 .iter()
                 .map(|m| MethodSig {
-                    flags: format_access_flags(m.access_flags),
+                    flags: if m.access_flags & ACC_BRIDGE != 0 {
+                        format!("{} bridge", format_access_flags(m.access_flags))
+                    } else {
+                        format_access_flags(m.access_flags)
+                    },
                     name: m.name.clone(),
                     descriptor: m.descriptor.clone(),
                     annotations: m.annotations.iter().map(ToString::to_string).collect(),
@@ -405,12 +659,22 @@ fn find_sigs(idx: &WorkspaceIndex, query: &str) -> SigOutput {
                 .collect(),
         })
         .collect();
+    // Builds of one class in a multi-release jar collapse only when they have the same shape.
+    keep_newest_release(
+        &mut classes,
+        |c| &c.location,
+        |c| {
+            let shape = (&c.flags, &c.super_class, &c.interfaces, &c.annotations, &c.fields, &c.methods);
+            serde_json::to_string(&shape).unwrap_or_default()
+        },
+    );
 
     SigOutput {
         query: query.to_string(),
         scan_ms: idx.scan_ms,
         jar_files_scanned: idx.jar_files_scanned,
         parse_errors: idx.parse_errors,
+        notes,
         classes,
     }
 }
@@ -422,6 +686,8 @@ struct AnnotationHit {
     member: Option<String>,
     annotation: String,
     values: Vec<(String, String)>,
+    /// The annotation this one is written inside, e.g. the container javac adds for repeats.
+    container: Option<String>,
     location: String,
     staleness: Staleness,
 }
@@ -433,69 +699,73 @@ struct AnnotationsOutput {
     classes_loaded: usize,
     jar_files_scanned: usize,
     parse_errors: usize,
+    notes: Vec<String>,
     hits: Vec<AnnotationHit>,
 }
 
+fn nested_annotations(value: &AnnotationValue) -> Vec<&Annotation> {
+    match value {
+        AnnotationValue::Annotation(ann) => vec![ann],
+        AnnotationValue::Array(items) => items.iter().flat_map(nested_annotations).collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// Every annotation on one element with the annotation it is nested in, if any.
+fn with_nested(annotations: &[Annotation]) -> Vec<(&Annotation, Option<&Annotation>)> {
+    let mut all: Vec<_> = annotations.iter().map(|a| (a, None)).collect();
+    let mut next = 0;
+    while let Some(&(ann, _)) = all.get(next) {
+        next += 1;
+        let nested = ann.values.iter().flat_map(|(_, v)| nested_annotations(v));
+        all.extend(nested.map(|a| (a, Some(ann))));
+    }
+    all
+}
+
 fn find_annotations(idx: &WorkspaceIndex, query: &str) -> AnnotationsOutput {
+    let class_query = ClassQuery::new(query);
     let mut hits = Vec::new();
 
     for lc in &idx.classes {
-        let cname = lc.class.dotted_name();
-        for ann in &lc.class.annotations {
-            if annotation_matches(ann, query) {
+        let fields = lc.class.fields.iter().map(|f| {
+            let member = format!("{} : {}", f.name, f.descriptor);
+            ("field", Some(member), &f.annotations)
+        });
+        let methods = lc.class.methods.iter().map(|m| {
+            let member = format!("{}{}", m.name, m.descriptor);
+            ("method", Some(member), &m.annotations)
+        });
+        let elements = std::iter::once(("class", None, &lc.class.annotations))
+            .chain(fields)
+            .chain(methods);
+        for (target_kind, member, annotations) in elements {
+            for (ann, container) in with_nested(annotations) {
+                if !class_query.matches(&ann.type_name) {
+                    continue;
+                }
                 hits.push(AnnotationHit {
-                    target_kind: "class".to_string(),
-                    class_name: cname.clone(),
-                    member: None,
+                    target_kind: target_kind.to_string(),
+                    class_name: lc.class.dotted_name(),
+                    member: member.clone(),
                     annotation: ann.to_string(),
-                    values: ann
-                        .values
-                        .iter()
-                        .map(|(k, v)| (k.clone(), v.to_string()))
-                        .collect(),
+                    values: ann.shown_values().into_iter().collect(),
+                    container: container.map(|c| c.type_name.clone()),
                     location: lc.location.clone(),
                     staleness: lc.staleness,
                 });
             }
         }
-        for f in &lc.class.fields {
-            for ann in &f.annotations {
-                if annotation_matches(ann, query) {
-                    hits.push(AnnotationHit {
-                        target_kind: "field".to_string(),
-                        class_name: cname.clone(),
-                        member: Some(format!("{} : {}", f.name, f.descriptor)),
-                        annotation: ann.to_string(),
-                        values: ann
-                            .values
-                            .iter()
-                            .map(|(k, v)| (k.clone(), v.to_string()))
-                            .collect(),
-                        location: lc.location.clone(),
-                        staleness: lc.staleness,
-                    });
-                }
-            }
-        }
-        for m in &lc.class.methods {
-            for ann in &m.annotations {
-                if annotation_matches(ann, query) {
-                    hits.push(AnnotationHit {
-                        target_kind: "method".to_string(),
-                        class_name: cname.clone(),
-                        member: Some(format!("{}{}", m.name, m.descriptor)),
-                        annotation: ann.to_string(),
-                        values: ann
-                            .values
-                            .iter()
-                            .map(|(k, v)| (k.clone(), v.to_string()))
-                            .collect(),
-                        location: lc.location.clone(),
-                        staleness: lc.staleness,
-                    });
-                }
-            }
-        }
+    }
+    keep_newest_release(
+        &mut hits,
+        |h| &h.location,
+        |h| format!("{:?} {}", h.member, h.annotation),
+    );
+
+    let mut notes = scan_notes(idx);
+    if hits.is_empty() && find_targets(idx, &class_query).is_empty() {
+        notes.push(unknown_class_note(query));
     }
 
     AnnotationsOutput {
@@ -504,6 +774,7 @@ fn find_annotations(idx: &WorkspaceIndex, query: &str) -> AnnotationsOutput {
         classes_loaded: idx.classes.len(),
         jar_files_scanned: idx.jar_files_scanned,
         parse_errors: idx.parse_errors,
+        notes,
         hits,
     }
 }
@@ -517,6 +788,23 @@ fn format_scan_suffix(jar_files_scanned: usize, parse_errors: usize) -> String {
         extra.push_str(&format!(", {parse_errors} parse error(s)"));
     }
     extra
+}
+
+/// Notes sit above the items because truncation drops the tail.
+fn add_notes(header: &mut String, notes: &[String]) {
+    for note in notes {
+        header.push_str("\nnote: ");
+        header.push_str(note);
+    }
+}
+
+/// A plain "none" is only printed when nothing was left out.
+fn empty_message<'a>(plain: &'a str, notes: &[String]) -> &'a str {
+    if notes.is_empty() {
+        plain
+    } else {
+        "Nothing found in the loaded classes; see the note(s) above."
+    }
 }
 
 fn truncate_utf8_at_char_boundary(s: &mut String, max_bytes: usize) {
@@ -574,13 +862,16 @@ fn assemble_budgeted(
     if out.len() + footer.len() <= budget_bytes {
         out.push_str(&footer);
     } else {
+        truncate_utf8_at_char_boundary(&mut out, budget_bytes.saturating_sub(footer.len() + 1));
+        out.push('\n');
+        out.push_str(&footer);
         truncate_utf8_at_char_boundary(&mut out, budget_bytes);
     }
     out
 }
 
 fn format_callers(out: &CallersOutput, budget_bytes: usize, full: bool) -> String {
-    let header = format!(
+    let mut header = format!(
         "# Callers of `{}`{} ({} hit(s), {} classes, {}ms{})",
         out.target,
         out.desc_filter
@@ -592,6 +883,7 @@ fn format_callers(out: &CallersOutput, budget_bytes: usize, full: bool) -> Strin
         out.scan_ms,
         format_scan_suffix(out.jar_files_scanned, out.parse_errors),
     );
+    add_notes(&mut header, &out.notes);
     let lines: Vec<String> = out
         .callers
         .iter()
@@ -620,11 +912,12 @@ fn format_callers(out: &CallersOutput, budget_bytes: usize, full: bool) -> Strin
             )
         })
         .collect();
-    assemble_budgeted(&header, &lines, "No bytecode callers found.", budget_bytes, full)
+    let empty = empty_message("No bytecode callers found.", &out.notes);
+    assemble_budgeted(&header, &lines, empty, budget_bytes, full)
 }
 
 fn format_impls(out: &ImplOutput, budget_bytes: usize, full: bool) -> String {
-    let header = format!(
+    let mut header = format!(
         "# Implementations of `{}` ({} class(es), {} loaded, {}ms{})",
         out.interface,
         out.implementations.len(),
@@ -632,6 +925,7 @@ fn format_impls(out: &ImplOutput, budget_bytes: usize, full: bool) -> String {
         out.scan_ms,
         format_scan_suffix(out.jar_files_scanned, out.parse_errors),
     );
+    add_notes(&mut header, &out.notes);
     let lines: Vec<String> = out
         .implementations
         .iter()
@@ -652,7 +946,7 @@ fn format_impls(out: &ImplOutput, budget_bytes: usize, full: bool) -> String {
     assemble_budgeted(
         &header,
         &lines,
-        "No concrete implementations found.",
+        empty_message("No concrete implementations found.", &out.notes),
         budget_bytes,
         full,
     )
@@ -661,8 +955,16 @@ fn format_impls(out: &ImplOutput, budget_bytes: usize, full: bool) -> String {
 fn format_sigs(out: &SigOutput, budget_bytes: usize, full: bool) -> String {
     let extra = format_scan_suffix(out.jar_files_scanned, out.parse_errors);
     if out.classes.is_empty() {
-        return format!("Class `{}` not found ({}ms{extra}).\n", out.query, out.scan_ms);
+        let mut text = format!("Class `{}` not found ({}ms{extra}).", out.query, out.scan_ms);
+        add_notes(&mut text, &out.notes);
+        text.push('\n');
+        if !full {
+            truncate_utf8_at_char_boundary(&mut text, budget_bytes);
+        }
+        return text;
     }
+    let mut header = format!("# sig `{}` ({}ms{extra})", out.query, out.scan_ms);
+    add_notes(&mut header, &out.notes);
 
     let mut lines = Vec::new();
     for c in &out.classes {
@@ -674,20 +976,20 @@ fn format_sigs(out: &SigOutput, budget_bytes: usize, full: bool) -> String {
         for ann in &c.annotations {
             lines.push(ann.clone());
         }
-        let mut header = format!(
+        let mut class_line = format!(
             "{} `{}`",
             if c.flags.is_empty() { "class" } else { &c.flags },
             c.class_name
         );
         if let Some(sc) = &c.super_class {
             if sc != "java.lang.Object" {
-                header.push_str(&format!(" extends {sc}"));
+                class_line.push_str(&format!(" extends {sc}"));
             }
         }
         if !c.interfaces.is_empty() {
-            header.push_str(&format!(" implements {}", c.interfaces.join(", ")));
+            class_line.push_str(&format!(" implements {}", c.interfaces.join(", ")));
         }
-        lines.push(format!("{header}{stale_tag} ({})", c.location));
+        lines.push(format!("{class_line}{stale_tag} ({})", c.location));
         for f in &c.fields {
             let ann_prefix = if f.annotations.is_empty() {
                 String::new()
@@ -717,8 +1019,8 @@ fn format_sigs(out: &SigOutput, budget_bytes: usize, full: bool) -> String {
     }
 
     let mut full_out = String::new();
-    if !extra.is_empty() {
-        full_out.push_str(&format!("# sig `{}` ({}ms{extra})\n", out.query, out.scan_ms));
+    if !extra.is_empty() || !out.notes.is_empty() {
+        full_out.push_str(&format!("{header}\n"));
     }
     for line in &lines {
         full_out.push_str(line);
@@ -728,12 +1030,11 @@ fn format_sigs(out: &SigOutput, budget_bytes: usize, full: bool) -> String {
         return full_out;
     }
 
-    let header = format!("# sig `{}` ({}ms{extra})", out.query, out.scan_ms);
     assemble_budgeted(&header, &lines, "", budget_bytes, false)
 }
 
 fn format_annotations(out: &AnnotationsOutput, budget_bytes: usize, full: bool) -> String {
-    let header = format!(
+    let mut header = format!(
         "# Annotations matching `{}` ({} hit(s), {} classes, {}ms{})",
         out.query,
         out.hits.len(),
@@ -741,6 +1042,7 @@ fn format_annotations(out: &AnnotationsOutput, budget_bytes: usize, full: bool) 
         out.scan_ms,
         format_scan_suffix(out.jar_files_scanned, out.parse_errors),
     );
+    add_notes(&mut header, &out.notes);
     let lines: Vec<String> = out
         .hits
         .iter()
@@ -750,13 +1052,17 @@ fn format_annotations(out: &AnnotationsOutput, budget_bytes: usize, full: bool) 
             } else {
                 ""
             };
+            let inside = match &h.container {
+                Some(c) => format!(" in @{}", simple_class_name(c)),
+                None => String::new(),
+            };
             match &h.member {
                 Some(m) => format!(
-                    "- [{}] `{}.{}` -> `{}`{stale_tag} ({})",
+                    "- [{}] `{}.{}` -> `{}`{inside}{stale_tag} ({})",
                     h.target_kind, h.class_name, m, h.annotation, h.location
                 ),
                 None => format!(
-                    "- [{}] `{}` -> `{}`{stale_tag} ({})",
+                    "- [{}] `{}` -> `{}`{inside}{stale_tag} ({})",
                     h.target_kind, h.class_name, h.annotation, h.location
                 ),
             }
@@ -765,7 +1071,10 @@ fn format_annotations(out: &AnnotationsOutput, budget_bytes: usize, full: bool) 
     assemble_budgeted(
         &header,
         &lines,
-        "No matching annotations found.",
+        empty_message(
+            "No matching annotations found. Only runtime-retained annotations on classes, fields and methods are read.",
+            &out.notes,
+        ),
         budget_bytes,
         full,
     )
@@ -796,9 +1105,7 @@ fn run() -> Result<(), RunError> {
             common,
         } => {
             validate_root(&common.root)?;
-            let (_, method_q) = target
-                .rsplit_once('.')
-                .ok_or_else(|| format!("expected `ClassName.methodName`, got `{target}`"))?;
+            let (_, method_q) = split_target(&target)?;
             let idx = load_workspace(
                 &common.root,
                 !common.no_jars,
@@ -867,6 +1174,7 @@ fn run() -> Result<(), RunError> {
 }
 
 fn main() -> ExitCode {
+    redact::quiet_panics();
     match run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(RunError::Io(e)) if e.kind() == io::ErrorKind::BrokenPipe => ExitCode::SUCCESS,

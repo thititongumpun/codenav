@@ -1,17 +1,31 @@
-use crate::format::{is_secret_key, mask_secret_value};
-use crate::indirection::IndirectionIndex;
+use crate::expr::{
+    env_name, matching_brace, named_arg, param_names, parse_template, re, split_array_or_single,
+    split_commas, strip_outer_call_args, LocalVar, Piece, Scopes, Style,
+};
+use crate::format::mask_secret_value;
+use crate::indirection::{is_compose_path, IndirectionIndex};
+use crate::lex::{Lexed, Lit};
 use crate::model::{ContractKind, Hit, Lang, Role, UnresolvedHit};
+use crate::mounts::{join_prefix, Mount, Mounts, Prefix};
 use crate::normalize::{
     detect_dynamic_prefix_route, join_route_paths, normalize_route, normalize_table,
     route_has_literal_segment, split_http_verb,
 };
+use crate::sql::{self, HOLE};
 use crate::walker::SourceFile;
 use aho_corasick::AhoCorasick;
 use regex::Regex;
 use serde_json::Value as JsonValue;
-use std::borrow::Cow;
-use std::collections::HashMap;
+use std::cell::{Cell, OnceCell};
+use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
+
+mod go;
+mod java;
+mod js;
+pub(crate) use js::new_clients;
+mod python;
+mod rust;
 
 #[derive(Debug, Default)]
 pub struct FileExtractions {
@@ -19,29 +33,8 @@ pub struct FileExtractions {
     pub unresolved: Vec<UnresolvedHit>,
 }
 
-enum LocalVar {
-    Exact {
-        value: String,
-        via: Option<String>,
-    },
-    DynamicRoute {
-        partial_route: Option<String>,
-        reason: String,
-    },
-}
-
-impl LocalVar {
-    fn exact(value: String, via: Option<String>) -> Self {
-        Self::Exact { value, via }
-    }
-
-    fn as_exact(&self) -> Option<(&str, Option<&str>)> {
-        match self {
-            Self::Exact { value, via } => Some((value.as_str(), via.as_deref())),
-            Self::DynamicRoute { .. } => None,
-        }
-    }
-}
+/// Start of `raw_anchor` for `import.meta.env.DEV` and `env!("OUT_DIR")`.
+pub const BUILT_IN_ENV: &str = "built-in ";
 
 enum ResolvedExpr {
     Exact {
@@ -54,53 +47,6 @@ enum ResolvedExpr {
         reason: String,
     },
 }
-
-const SQL_STOP_WORDS: &[&str] = &[
-    "select",
-    "where",
-    "set",
-    "values",
-    "from",
-    "join",
-    "inner",
-    "left",
-    "right",
-    "outer",
-    "cross",
-    "on",
-    "as",
-    "and",
-    "or",
-    "not",
-    "null",
-    "true",
-    "false",
-    "case",
-    "when",
-    "then",
-    "else",
-    "end",
-    "group",
-    "order",
-    "by",
-    "having",
-    "limit",
-    "offset",
-    "union",
-    "all",
-    "distinct",
-    "into",
-    "table",
-    "if",
-    "exists",
-    "only",
-    "lateral",
-    "unnest",
-    "dual",
-    "generate_series",
-    "json_each",
-    "information_schema",
-];
 
 const STD_SKIP_INTERFACES: &[&str] = &[
     "Serializable",
@@ -143,457 +89,1575 @@ const STD_SKIP_INTERFACES: &[&str] = &[
     "Deserialize",
     "Deref",
     "AsRef",
+    "AsMut",
+    "DerefMut",
+    "FromStr",
+    "ToString",
+    "FromIterator",
+    "IntoIterator",
+    "DoubleEndedIterator",
+    "ExactSizeIterator",
+    "Extend",
+    "Borrow",
+    "Index",
+    "IndexMut",
+    "Add",
+    "AddAssign",
+    "Sub",
+    "SubAssign",
+    "Mul",
+    "Div",
+    "Neg",
+    "Not",
+    "Future",
+    "Read",
+    "Write",
+    "BufRead",
+    "Seek",
+    "BaseSettings",
+    "Model",
+    "TestCase",
+    "IntEnum",
+    "StrEnum",
+    "Flag",
+    "Generic",
 ];
 
 /// Extract all contract hits and unresolved dynamic contract sites from a single file.
-pub fn extract_file(sf: &SourceFile, content: &str, indirection: &IndirectionIndex) -> FileExtractions {
-    let mut out = FileExtractions::default();
-    match sf.lang {
-        Lang::Java | Lang::Kotlin => extract_java_kotlin(sf, content, indirection, &mut out),
-        Lang::Python => extract_python(sf, content, indirection, &mut out),
-        Lang::TypeScript | Lang::JavaScript => extract_ts_js(sf, content, indirection, &mut out),
-        Lang::Go => extract_go(sf, content, indirection, &mut out),
-        Lang::Rust => extract_rust(sf, content, indirection, &mut out),
-        Lang::Sql => extract_sql(sf, content, &mut out),
-        Lang::Json => extract_json(sf, content, &mut out),
-        Lang::Yaml | Lang::Properties | Lang::Env | Lang::Dockerfile | Lang::Toml => {
-            extract_config_file(sf, content, indirection, &mut out)
+pub fn extract_file(
+    sf: &SourceFile,
+    content: &str,
+    indirection: &IndirectionIndex,
+) -> FileExtractions {
+    let mut out = extract_raw(sf, content, indirection);
+    // The one place every line of source passes on its way to the output.
+    let style = redact::style_of(&sf.display_path);
+    let clean = |s: &mut String| *s = redact::text(s, style).replace(HOLE, "*");
+    // A URL stands here without the quotes that mark a literal in source
+    let name = |s: &mut String| {
+        let style = if s.contains('?') { redact::Style::Log } else { style };
+        *s = redact::text(s, style).replace(HOLE, "*");
+    };
+    // Mask before cutting: half a secret is harder to recognise
+    let snippet = |s: &mut String| {
+        clean(s);
+        if s.len() > 140 {
+            *s = format!("{}...", head(s, 137));
         }
+    };
+    for h in &mut out.hits {
+        snippet(&mut h.snippet);
+        name(&mut h.anchor);
+        name(&mut h.raw_anchor);
+        h.via.as_mut().map(clean);
+    }
+    for u in &mut out.unresolved {
+        snippet(&mut u.snippet);
+        u.partial_anchor.as_mut().map(name);
+        clean(&mut u.reason);
     }
     out
 }
 
-fn clean_snippet(line: &str) -> String {
-    let t = line.trim();
-    if t.len() <= 140 {
-        t.to_string()
-    } else {
-        let mut end = 137;
-        while !t.is_char_boundary(end) {
-            end -= 1;
+fn extract_raw(
+    sf: &SourceFile,
+    content: &str,
+    indirection: &IndirectionIndex,
+) -> FileExtractions {
+    let run: fn(&mut Extractor) = match sf.lang {
+        Lang::Java | Lang::Kotlin => java::extract,
+        Lang::Python => python::extract,
+        Lang::TypeScript | Lang::JavaScript => js::extract,
+        Lang::Go => go::extract,
+        Lang::Rust => rust::extract,
+        Lang::Sql => {
+            let mut out = FileExtractions::default();
+            extract_sql(sf, content, &mut out);
+            return out;
         }
-        format!("{}...", &t[..end])
+        Lang::Json => {
+            let mut out = FileExtractions::default();
+            extract_json(sf, content, &mut out);
+            return out;
+        }
+        Lang::Yaml | Lang::Properties | Lang::Env | Lang::Dockerfile | Lang::Toml => {
+            let mut out = FileExtractions::default();
+            extract_config_file(sf, content, &mut out);
+            return out;
+        }
+    };
+    let lx = Lexed::new(content, sf.lang);
+    let mut ex = Extractor::new(sf, &lx, indirection);
+    run(&mut ex);
+    ex.inline_sql();
+    ex.out
+}
+
+/// The routers one file creates and mounts, before they are linked to other files.
+pub(crate) fn mounts_of(sf: &SourceFile, content: &str, indirection: &IndirectionIndex) -> Mounts {
+    let lx = Lexed::new(content, sf.lang);
+    let mut ex = Extractor::new(sf, &lx, indirection);
+    match sf.lang {
+        Lang::Python => python::mounts(&ex),
+        Lang::TypeScript | Lang::JavaScript => js::mounts(&ex),
+        Lang::Go => go::mounts(&mut ex),
+        Lang::Rust => rust::mounts(&ex),
+        _ => Mounts::default(),
     }
 }
 
-/// Resolve a quoted string, template literal, placeholder, or constant identifier.
-fn resolve_expr(
-    raw_expr: &str,
-    sf: &SourceFile,
-    indirection: &IndirectionIndex,
-    local_vars: &HashMap<String, LocalVar>,
-    is_route: bool,
-) -> ResolvedExpr {
-    let expr = raw_expr.trim();
-    if expr.is_empty() {
-        return ResolvedExpr::Dynamic {
-            partial_route: None,
-            reason: "empty expression".to_string(),
-        };
+/// Start of `s`, at most `max` bytes: enough for a snippet, however long the line is.
+fn head(s: &str, max: usize) -> &str {
+    let mut end = max.min(s.len());
+    while !s.is_char_boundary(end) {
+        end -= 1;
     }
+    &s[..end]
+}
 
-    // Check quoted strings (including Python f"..." / r"...", JS `...`, Go `...`)
-    let is_fstring = expr.starts_with("f\"")
-        || expr.starts_with("f'")
-        || expr.starts_with("F\"")
-        || expr.starts_with("F'");
-    let stripped_prefix = if is_fstring
-        || expr.starts_with("r\"")
-        || expr.starts_with("r'")
-    {
-        &expr[1..]
+/// One line, not cut yet: [`extract_file`] does that when the secrets are masked.
+fn clean_snippet(line: &str) -> String {
+    let line = head(line.trim_start(), 2000);
+    let t = if line.contains('\n') {
+        std::borrow::Cow::Owned(line.split_whitespace().collect::<Vec<_>>().join(" "))
     } else {
-        expr
+        std::borrow::Cow::Borrowed(line.trim())
     };
+    t.into_owned()
+}
 
-    let is_backtick = stripped_prefix.starts_with('`') && stripped_prefix.ends_with('`') && stripped_prefix.len() >= 2;
-    let is_quoted = is_backtick
-        || (stripped_prefix.starts_with('"') && stripped_prefix.ends_with('"') && stripped_prefix.len() >= 2)
-        || (stripped_prefix.starts_with('\'') && stripped_prefix.ends_with('\'') && stripped_prefix.len() >= 2);
-
-    if is_quoted {
-        let raw_inner = &stripped_prefix[1..stripped_prefix.len() - 1];
-        // Normalize Kotlin-escaped `\${...}` placeholders to `${...}`
-        let inner_owned;
-        let inner: &str = if raw_inner.contains(r"\${") {
-            inner_owned = raw_inner.replace(r"\${", "${");
-            &inner_owned
-        } else {
-            raw_inner
-        };
-
-        // First try resolving ${config.key} placeholders from YAML/properties/env
-        if inner.contains("${") {
-            if let Some((resolved, via)) = indirection.resolve_placeholder(inner) {
-                // If no unresolved ${...} left at prefix, return Exact!
-                if !is_route || detect_dynamic_prefix_route(&resolved).is_none() {
-                    return ResolvedExpr::Exact {
-                        value: resolved,
-                        raw: inner.to_string(),
-                        via: Some(via),
-                    };
-                }
-            }
-        }
-
-        // For routes, check dynamic leading prefix: `${baseUrl}/orders/${id}`, `f"{base}/orders/{id}"`, `$base/orders/$id`
-        if is_route {
-            if let Some((lead_var_opt, partial_suffix)) = detect_dynamic_prefix_route(inner) {
-                if let Some(ref var_name) = lead_var_opt {
-                    // Try local variable first, then scoped global const/config
-                    if let Some((val, via)) = local_vars.get(var_name).and_then(LocalVar::as_exact) {
-                        let joined = join_route_paths(val, &partial_suffix);
-                        return ResolvedExpr::Exact {
-                            value: joined,
-                            raw: inner.to_string(),
-                            via: via.map(|s| s.to_string()).or_else(|| Some(format!("local {}", var_name))),
-                        };
-                    }
-                    if let Some(c) = indirection.lookup_const_scoped(var_name, &sf.display_path, sf.lang) {
-                        let joined = join_route_paths(&c.value, &partial_suffix);
-                        return ResolvedExpr::Exact {
-                            value: joined,
-                            raw: inner.to_string(),
-                            via: Some(format!("const {} ({}:{})", var_name, c.file, c.line)),
-                        };
-                    }
-                    if let Some(cfg) = indirection.lookup_config(var_name) {
-                        let joined = join_route_paths(&cfg.value, &partial_suffix);
-                        return ResolvedExpr::Exact {
-                            value: joined,
-                            raw: inner.to_string(),
-                            via: Some(format!("config {} ({}:{})", var_name, cfg.file, cfg.line)),
-                        };
-                    }
-                }
-                return ResolvedExpr::Dynamic {
-                    partial_route: Some(partial_suffix),
-                    reason: format!(
-                        "dynamic base URL interpolation{}",
-                        lead_var_opt
-                            .map(|v| format!(" (`{}`)", v))
-                            .unwrap_or_default()
-                    ),
-                };
-            }
-
-            // Pure dynamic interpolation like `${url}` or `{url}` with no path slash
-            if (inner.starts_with("${") && inner.ends_with('}') && !inner.contains('/'))
-                || (is_fstring && inner.starts_with('{') && inner.ends_with('}') && !inner.contains('/'))
-            {
-                return ResolvedExpr::Dynamic {
-                    partial_route: None,
-                    reason: format!("dynamic URL interpolation `{}`", inner),
-                };
-            }
-        } else {
-            // Non-route (topic/table) with unresolved ${...} or f-string {var}
-            if inner.contains("${") || (is_fstring && inner.contains('{')) {
-                let partial_topic = extract_partial_topic_pattern(inner);
-                return ResolvedExpr::Dynamic {
-                    partial_route: partial_topic,
-                    reason: format!("unresolved placeholder `{}`", inner),
-                };
-            }
-        }
-
-        return ResolvedExpr::Exact {
-            value: inner.to_string(),
-            raw: inner.to_string(),
-            via: None,
-        };
+fn new_hit(
+    sf: &SourceFile,
+    role: Role,
+    kind: ContractKind,
+    anchor: &str,
+    line: usize,
+    snippet: &str,
+) -> Hit {
+    Hit {
+        role,
+        kind,
+        anchor: anchor.to_string(),
+        raw_anchor: anchor.to_string(),
+        lang: sf.lang,
+        file: sf.display_path.clone(),
+        line,
+        symbol: None,
+        snippet: clean_snippet(snippet),
+        via: None,
+        host: None,
     }
+}
 
-    // String concatenation in Java/JS/TS/Python/Go: `baseUrl + "/orders/" + id`
-    if is_route && expr.contains('+') {
-        let parts: Vec<String> = split_top_level_plus(expr);
-        if let Some(first_owned) = parts.first() {
-            let first = first_owned.trim();
-            if unquote_literal(first).is_some() {
-                // Static leading literal + dynamic path segments: `"/api/v1/orders/" + id + "/items"`
-                let mut assembled = String::new();
-                for (i, part_raw) in parts.iter().enumerate() {
-                    let part = part_raw.trim();
-                    if let Some(lit) = unquote_literal(part) {
-                        assembled.push_str(lit);
-                    } else if let Some(c) = indirection.lookup_const_scoped(part, &sf.display_path, sf.lang) {
-                        assembled.push_str(&c.value);
-                    } else if !assembled.contains('?') {
-                        if !assembled.ends_with('/') && i > 0 {
-                            assembled.push('/');
-                        }
-                        assembled.push('*');
-                    }
-                }
-                if assembled.contains('/') {
-                    return ResolvedExpr::Exact {
-                        value: assembled,
-                        raw: expr.to_string(),
-                        via: None,
-                    };
-                }
-            } else {
-                // Leading dynamic expression! Assemble any literal `/...` path suffix from `parts[1..]`
-                let has_static_lit = parts[1..].iter().any(|p| unquote_literal(p.trim()).is_some());
-                let suffix = if has_static_lit {
-                    let mut assembled = String::new();
-                    for (i, part_raw) in parts[1..].iter().enumerate() {
-                        let part = part_raw.trim();
-                        if let Some(lit) = unquote_literal(part) {
-                            assembled.push_str(lit);
-                        } else if let Some(c) = indirection.lookup_const_scoped(part, &sf.display_path, sf.lang) {
-                            assembled.push_str(&c.value);
-                        } else if !assembled.contains('?') {
-                            if !assembled.ends_with('/') && i > 0 {
-                                assembled.push('/');
-                            }
-                            assembled.push('*');
-                        }
-                    }
-                    if assembled.contains('/') {
-                        Some(normalize_route(&assembled))
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                };
+/// Host of an absolute `http(s)`/`ws(s)` URL.
+fn url_host(url: &str) -> Option<String> {
+    let caps = re!(r"^(?i)(?:https?|wss?)://(?:[^/@\s]*@)?([^/?#\s]+)").captures(url.trim())?;
+    Some(caps.get(1).unwrap().as_str().to_ascii_lowercase())
+}
 
-                if let Some((val, via)) = local_vars.get(first).and_then(LocalVar::as_exact) {
-                    if let Some(ref suf) = suffix {
-                        return ResolvedExpr::Exact {
-                            value: join_route_paths(val, suf),
-                            raw: expr.to_string(),
-                            via: via.map(|s| s.to_string()).or_else(|| Some(format!("local {}", first))),
-                        };
-                    }
-                }
-                if let Some(c) = indirection.lookup_const_scoped(first, &sf.display_path, sf.lang) {
-                    if let Some(ref suf) = suffix {
-                        return ResolvedExpr::Exact {
-                            value: join_route_paths(&c.value, suf),
-                            raw: expr.to_string(),
-                            via: Some(format!("const {} ({}:{})", first, c.file, c.line)),
-                        };
-                    }
-                }
-                if let Some(cfg) = indirection.lookup_config(first) {
-                    if let Some(ref suf) = suffix {
-                        return ResolvedExpr::Exact {
-                            value: join_route_paths(&cfg.value, suf),
-                            raw: expr.to_string(),
-                            via: Some(format!("config {} ({}:{})", first, cfg.file, cfg.line)),
-                        };
-                    }
-                }
-                return ResolvedExpr::Dynamic {
-                    partial_route: suffix,
-                    reason: format!("dynamic URL concatenation (`{}`)", first),
-                };
-            }
+fn is_absolute_url(s: &str) -> bool {
+    re!(r"^(?i)(?:https?|wss?)://").is_match(s)
+}
+
+/// `axios.create({ baseURL: X })`, `httpx.Client(base_url=X)`: a variable that calls below its base URL.
+struct Client {
+    name: String,
+    /// Where the name is valid
+    span: (usize, usize),
+    /// Starts with a `HOLE` when it is there but unknown.
+    base: String,
+}
+
+/// Base URL of the client called `name` at `at`; `None` when the file has none of that name.
+fn client_base(clients: &[Client], name: &str, at: usize) -> Option<String> {
+    let named = || clients.iter().filter(|c| c.name == name);
+    if let Some(c) = named()
+        .filter(|c| c.span.0 <= at && at < c.span.1)
+        .max_by_key(|c| c.span.0)
+    {
+        return Some(c.base.clone());
+    }
+    // `this.http = axios.create(...)` in a constructor, used in the methods beside it
+    let first = named().next()?;
+    Some(if named().all(|c| c.base == first.base) {
+        first.base.clone()
+    } else {
+        HOLE.to_string()
+    })
+}
+
+/// Everything one source-code extractor needs: the lexed file, resolution tables, and the output.
+struct Extractor<'a> {
+    sf: &'a SourceFile,
+    lx: &'a Lexed,
+    /// Source lines with comments blanked.
+    lines: Vec<&'a str>,
+    ix: &'a IndirectionIndex,
+    vars: Scopes,
+    /// Source ranges whose string literals are not SQL (JPQL).
+    not_sql: Vec<(usize, usize)>,
+    /// Bytes read behind brackets that never close; see [`Extractor::arg_spans`].
+    wasted: Cell<usize>,
+    /// See [`Extractor::is_reassigned`].
+    reassigned: OnceCell<HashSet<&'a str>>,
+    /// Nesting of `new URL(new URL(...))` while resolving.
+    depth: Cell<usize>,
+    /// The last answer of [`Extractor::chain_base`] and the `.` it was asked about.
+    last_chain: Cell<Option<(usize, (&'a str, usize))>>,
+    out: FileExtractions,
+}
+
+impl<'a> Extractor<'a> {
+    fn new(sf: &'a SourceFile, lx: &'a Lexed, ix: &'a IndirectionIndex) -> Self {
+        Self {
+            sf,
+            lx,
+            lines: lx.code.lines().collect(),
+            ix,
+            vars: Scopes::default(),
+            not_sql: Vec::new(),
+            wasted: Cell::new(0),
+            reassigned: OnceCell::new(),
+            depth: Cell::new(0),
+            last_chain: Cell::new(None),
+            out: FileExtractions::default(),
         }
     }
 
-    // String concatenation for topics: `"orders." + eventType`
-    if !is_route && expr.contains('+') {
-        static RE_TOPIC_LIT: OnceLock<Regex> = OnceLock::new();
-        let re_lit = RE_TOPIC_LIT.get_or_init(|| Regex::new(r#"["'`]([^"'`]+)["'`]"#).unwrap());
-        let mut assembled = String::new();
-        for part in expr.split('+').map(|p| p.trim()) {
-            if let Some(c) = re_lit.captures(part) {
-                assembled.push_str(c.get(1).unwrap().as_str());
-            } else if let Some(c) = indirection.lookup_const_scoped(part, &sf.display_path, sf.lang) {
-                assembled.push_str(&c.value);
+    /// Every full prefix of a router of this file, mounts in other files included.
+    fn prefixes(&self, router: &str, own: &str) -> Vec<Prefix> {
+        self.ix.mounts.prefixes(self.sf, router, own)
+    }
+
+    /// Value of a mount path or router prefix, and the constants it came from. `None` when it is not a known string.
+    fn known_path(&self, expr: &str) -> Option<(String, Option<String>)> {
+        match self.resolve(expr, true) {
+            ResolvedExpr::Exact { value, via, .. } => Some((value, via)),
+            ResolvedExpr::Dynamic { .. } => None,
+        }
+    }
+
+    /// A router or client prefix that is there but may not be known: the unknown part is a `HOLE`,
+    /// so that every route under it ends up unresolved instead of losing its prefix.
+    fn prefix_path(&self, expr: &str) -> (String, Option<String>) {
+        match self.resolve(expr, true) {
+            ResolvedExpr::Exact { value, via, .. } => (value, via),
+            ResolvedExpr::Dynamic { partial_route, .. } => (
+                format!("{}{}", HOLE, partial_route.unwrap_or_default()),
+                None,
+            ),
+        }
+    }
+
+    /// Reports a route below an unknown prefix as unresolved. `false`: `full` is completely known.
+    fn unknown_prefix(&mut self, role: Role, full: &str, line: usize, snippet: &str) -> bool {
+        let Some((_, tail)) = full.rsplit_once(HOLE) else {
+            return false;
+        };
+        let partial = normalize_route(tail);
+        let what = if role == Role::Call {
+            "the client's base URL"
+        } else {
+            "the route prefix"
+        };
+        self.unresolved(
+            role,
+            ContractKind::Route,
+            route_has_literal_segment(&partial).then_some(partial),
+            line,
+            format!("{} is not a known string", what),
+            snippet,
+        );
+        true
+    }
+
+    // --- source access -----------------------------------------------------
+
+    /// Byte ranges of the top-level arguments of the call whose `(` ends at `open`, and the offset of its `)`.
+    fn arg_spans(&self, open: usize) -> (Vec<(usize, usize)>, usize) {
+        // Inside a string (HTML or a script embedded in a literal) the mask is blank: track quotes by hand.
+        let embedded = open > 0 && self.lx.in_string(open - 1);
+        let src = if embedded {
+            self.lx.code.as_bytes()
+        } else {
+            self.lx.mask.as_bytes()
+        };
+        // Half-written source: after enough brackets without an end, only look nearby.
+        let exhausted = self.wasted.get() > 1_000_000 + 16 * src.len();
+        let limit = if embedded || exhausted {
+            src.len().min(open + 2000)
+        } else {
+            src.len()
+        };
+        let mut spans = Vec::new();
+        let (mut start, mut depth, mut quote, mut i) = (open, 0, 0u8, open);
+        while i < limit {
+            let c = src[i];
+            if quote != 0 {
+                if c == b'\\' {
+                    i += 1;
+                } else if c == quote {
+                    quote = 0;
+                }
             } else {
-                assembled.push('*');
+                match c {
+                    b'"' | b'\'' | b'`' if embedded => quote = c,
+                    b'(' | b'[' | b'{' => depth += 1,
+                    b')' | b']' | b'}' if depth == 0 => {
+                        if !self.lx.code[start..i].trim().is_empty() {
+                            spans.push((start, i));
+                        }
+                        return (spans, i);
+                    }
+                    b')' | b']' | b'}' => depth -= 1,
+                    b',' if depth == 0 => {
+                        spans.push((start, i));
+                        start = i + 1;
+                    }
+                    _ => {}
+                }
+            }
+            i += 1;
+        }
+        self.wasted
+            .set(self.wasted.get() + limit.saturating_sub(open));
+        // Unbalanced source: use the rest of the line.
+        let end = self.lx.code[open..]
+            .find('\n')
+            .map_or(self.lx.code.len(), |p| open + p);
+        (vec![(open, end)], end)
+    }
+
+    fn args(&self, open: usize) -> (Vec<String>, usize) {
+        let (spans, close) = self.arg_spans(open);
+        let args = spans
+            .iter()
+            .map(|&(s, e)| self.lx.code[s..e].trim().to_string())
+            .collect();
+        (args, close)
+    }
+
+    /// End of the innermost `{...}` around `at`; `usize::MAX` at the top level of the file.
+    fn block_end(&self, at: usize) -> usize {
+        let end = self.arg_spans(at).1;
+        if matches!(self.lx.mask.as_bytes().get(end), Some(b')' | b']' | b'}')) {
+            end
+        } else {
+            usize::MAX
+        }
+    }
+
+    /// Trimmed line, joined with its continuation lines up to `end`.
+    fn snippet(&self, idx: usize, end: usize) -> String {
+        let last = (self.lx.line_of(end) - 1)
+            .min(idx + 6)
+            .min(self.lines.len() - 1);
+        let parts: Vec<&str> = self.lines[idx..=last.max(idx)]
+            .iter()
+            .map(|l| head(l.trim(), 2000))
+            .filter(|l| !l.is_empty())
+            .collect();
+        clean_snippet(&parts.join(" "))
+    }
+
+    fn rhs(&self, from: usize) -> &'a str {
+        self.lx.rhs(from)
+    }
+
+    fn line_text(&self, line: usize) -> &'a str {
+        self.lines.get(line - 1).copied().unwrap_or("").trim()
+    }
+
+    /// Identifier directly before the `.` at `dot`, on whatever line: `this.http⏎  .get(` -> `http`.
+    fn receiver_before(&self, dot: usize) -> Option<&'a str> {
+        let head = self.lx.mask[..dot].trim_end();
+        let from = head
+            .bytes()
+            .rposition(|c| !(c.is_ascii_alphanumeric() || c == b'_' || c == b'$'))
+            .map_or(0, |p| p + 1);
+        (from < head.len()).then(|| &self.lx.code[from..head.len()])
+    }
+
+    /// Offset after the `(` of a call whose name ends at `at`, past type arguments over any number of lines.
+    fn call_open(&self, at: usize) -> Option<usize> {
+        // `<script>` in a template literal: the mask has blanked its brackets
+        let text = if self.lx.in_string(at) { &self.lx.code } else { &self.lx.mask };
+        let b = text.as_bytes();
+        let skip = |mut i: usize| {
+            while b.get(i).is_some_and(u8::is_ascii_whitespace) {
+                i += 1;
+            }
+            i
+        };
+        let mut i = skip(at);
+        if b.get(i) == Some(&b'<') {
+            let mut depth = 0;
+            for (n, c) in b[i..].iter().take(4000).enumerate() {
+                match c {
+                    b'<' => depth += 1,
+                    b'>' if b[i + n - 1] != b'=' => depth -= 1,
+                    b';' if depth > 0 && self.sf.lang != Lang::TypeScript => return None,
+                    _ => {}
+                }
+                if depth == 0 {
+                    i = skip(i + n + 1);
+                    break;
+                }
             }
         }
-        if let Some(pat) = extract_partial_topic_pattern(&assembled) {
+        (b.get(i) == Some(&b'(')).then_some(i + 1)
+    }
+
+    /// First identifier of the call chain that ends just before the `.` at `dot`: `a.b().c` -> `a`, with its offset.
+    fn chain_base(&self, dot: usize) -> Option<(&'a str, usize)> {
+        let found = self.walk_chain(dot);
+        if let Some(base) = found {
+            self.last_chain.set(Some((dot, base)));
+        }
+        found
+    }
+
+    fn walk_chain(&self, dot: usize) -> Option<(&'a str, usize)> {
+        let b = self.lx.mask.as_bytes();
+        let ident = |c: u8| c.is_ascii_alphanumeric() || c == b'_' || c == b'$';
+        let mut i = dot;
+        loop {
+            // The next call of a chain that is thousands of calls long
+            if let Some((_, base)) = self.last_chain.get().filter(|(d, _)| *d == i) {
+                return Some(base);
+            }
+            while i > 0 && b[i - 1].is_ascii_whitespace() {
+                i -= 1;
+            }
+            while i > 0 && matches!(b[i - 1], b')' | b']' | b'>') {
+                let mut depth = 0;
+                // Inside `(...)` a `>` is an arrow or a comparison, not a bracket.
+                let generic = b[i - 1] == b'>';
+                while i > 0 {
+                    i -= 1;
+                    match b[i] {
+                        b')' | b']' => depth += 1,
+                        b'(' | b'[' => depth -= 1,
+                        b'>' if generic => depth += 1,
+                        b'<' if generic => depth -= 1,
+                        _ => {}
+                    }
+                    if depth == 0 {
+                        break;
+                    }
+                }
+                while i > 0 && b[i - 1].is_ascii_whitespace() {
+                    i -= 1;
+                }
+            }
+            let end = i;
+            while i > 0 && ident(b[i - 1]) {
+                i -= 1;
+            }
+            if i == end {
+                return None;
+            }
+            let start = i;
+            let mut j = i;
+            while j > 0 && b[j - 1].is_ascii_whitespace() {
+                j -= 1;
+            }
+            let base = &self.lx.code[start..end];
+            if j > 0 && b[j - 1] == b'.' {
+                i = j - 1;
+            } else if j > 1 && b[j - 1] == b':' && b[j - 2] == b':' {
+                i = j - 2;
+            } else {
+                return Some((base, start));
+            }
+        }
+    }
+
+    /// The receiver of the method whose `.` is at `dot`: the name before it, else the start of the chain.
+    fn receiver(&self, dot: usize) -> Option<&'a str> {
+        self.receiver_before(dot)
+            .or_else(|| self.chain_base(dot).map(|(name, _)| name))
+    }
+
+    /// Variable assigned by the statement whose right side starts at `at`: `const x = new Foo()...` -> `x`.
+    fn assigned_name(&self, at: usize) -> Option<&'a str> {
+        let mut from = at.saturating_sub(200);
+        while !self.lx.code.is_char_boundary(from) {
+            from += 1;
+        }
+        let caps = re!(r"([A-Za-z_$][\w$]*)\s*(?::[^=;\n]*)?:?=\s*(?:await\s+)?(?:new\s+)?$")
+            .captures(&self.lx.code[from..at])?;
+        let m = caps.get(1)?;
+        Some(&self.lx.code[from + m.start()..from + m.end()])
+    }
+
+    // --- scopes ------------------------------------------------------------
+
+    /// Leave blocks closed by the braces that start this line (`} else {`).
+    fn close_leading(&mut self, from: usize, to: usize) -> usize {
+        let b = self.lx.mask.as_bytes();
+        let mut i = from;
+        while i < to
+            && (b[i].is_ascii_whitespace() || matches!(b[i], b'}' | b')' | b']' | b';' | b','))
+        {
+            if b[i] == b'}' {
+                self.vars.pop();
+            }
+            i += 1;
+        }
+        i
+    }
+
+    /// Enter the blocks opened in `from..to`; returns how many `}` are left to close after the line is read.
+    fn open_blocks(&mut self, from: usize, to: usize) -> usize {
+        let mask = self.lx.mask.as_str();
+        let mut closing = 0;
+        // Minified bundles: block parameters are not worth tracking.
+        let minified = to - from > 5000;
+        let (mut open, mut closed) = (Vec::new(), Vec::new());
+        for (i, c) in mask.as_bytes()[from..to].iter().enumerate() {
+            match c {
+                b'{' => open.push(i),
+                b'}' => {
+                    closed.extend(open.pop());
+                    closing += 1;
+                }
+                _ => {}
+            }
+        }
+        // `for (const { a } of xs) {`: the end of the line closes the pattern, so that goes on top.
+        for i in open.into_iter().chain(closed) {
+            let params = if minified {
+                Vec::new()
+            } else {
+                crate::expr::block_params(mask, from + i, self.sf.lang)
+            };
+            self.vars.push(0, params);
+        }
+        let line = &mask[from..to];
+        if !minified && line.find([';', '{', '(', ')', ':', '>']).is_some_and(|p| line[p..].contains('=')) {
+            // `let u = "/a"; if (b) { u = "/b"; }`: either value may hold afterwards
+            for (at, name) in assignments(line, self.sf.lang) {
+                let name = name.trim_start_matches("this.").trim_start_matches("self.");
+                if at > 0 && self.vars.get(name).is_some() {
+                    self.vars.assign(name, LocalVar::Opaque);
+                }
+            }
+        }
+        closing
+    }
+
+    /// Does some block of the file give `name`, written after one of `owners`, another value?
+    fn is_reassigned(&self, name: &str, owners: &[&str]) -> bool {
+        let names = self.reassigned.get_or_init(|| {
+            let mask = self.lx.mask.as_str();
+            let (mut depth, mut last) = (0, 0);
+            let in_block = |(at, name)| {
+                for c in mask[last..at].bytes() {
+                    depth += i32::from(c == b'{') - i32::from(c == b'}');
+                }
+                last = at;
+                (depth > 0).then_some(name)
+            };
+            assignments(mask, self.sf.lang).filter_map(in_block).collect()
+        });
+        !names.is_empty() && owners.iter().any(|o| names.contains(format!("{}{}", o, name).as_str()))
+    }
+
+    fn close_blocks(&mut self, n: usize) {
+        for _ in 0..n {
+            self.vars.pop();
+        }
+    }
+
+    /// Record `name = rhs` when the value is a string; otherwise the name becomes opaque.
+    fn bind(&mut self, name: &str, rhs: &str, declares: bool) {
+        let value = self.value_of(name, rhs);
+        if declares {
+            self.vars.declare(name, value);
+        } else {
+            self.vars.assign(name, value);
+        }
+    }
+
+    /// `url += "/x"`, `url.push_str("/x")`, and assignments behind a condition on one line.
+    /// `true` when the line is one of these.
+    fn other_assignment(&mut self, text: &str, start: usize) -> bool {
+        let rhs = |ex: &Self, caps: &regex::Captures| {
+            ex.rhs(start + caps.get(0).map_or(0, |m| m.end())).trim()
+        };
+        if let Some(caps) =
+            re!(r"^(?:this\.|self\.)?([A-Za-z_$][\w$]*)\s*\+=").captures(text)
+        {
+            let sum = format!("{} + ({})", &caps[1], rhs(self, &caps).trim_end_matches(';'));
+            let value = self.value_of("", &sum);
+            self.vars.assign(&caps[1], value);
+            return true;
+        }
+        if self.sf.lang == Lang::Rust {
+            if let Some(caps) = re!(r"^([a-z_]\w*)\.push(?:_str)?\s*\(").captures(text) {
+                let (args, _) = self.args(start + caps[0].len());
+                let sum = format!("{} + ({})", &caps[1], args.join(","));
+                let value = self.value_of("", &sum);
+                self.vars.assign(&caps[1], value);
+                return true;
+            }
+        }
+        // `if (x) url = "/b";`, `if x: url = "/b"`: either value may hold afterwards
+        let conditional = re!(r"^(?:\}\s*)?(?:if|elif|else|for|while|try|with|case)\b");
+        if conditional.is_match(text) {
+            let assigned = re!(r"(?:[{;):]|\belse)\s*([A-Za-z_$][\w$]*)\s*\+?=[^=>]");
+            for caps in assigned.captures_iter(&self.lx.mask[start..start + text.len()]) {
+                self.vars.assign(&caps[1], LocalVar::Opaque);
+            }
+        }
+        false
+    }
+
+    /// Hides outer names behind the parameters of `x => f(x)` and `(x) -> f(x)` on this line: they have no block.
+    /// `true` when a scope was opened; the caller closes it after the line.
+    fn open_lambdas(&mut self, start: usize, end: usize) -> bool {
+        if !matches!(
+            self.sf.lang,
+            Lang::TypeScript | Lang::JavaScript | Lang::Java
+        ) || end - start > 5000
+        {
+            return false;
+        }
+        let mask = self.lx.mask.as_str();
+        // `xs.map((x) =>` with its body on this line
+        let before = mask[..start].trim_end();
+        let from = if before.ends_with("=>") || before.ends_with("->") {
+            before.rfind('\n').map_or(0, |p| p + 1)
+        } else {
+            start
+        };
+        let mut names = Vec::new();
+        for caps in re!(r"(?:\(([^()]*)\)|([A-Za-z_$][\w$]*))\s*[=-]>\s*([^\s{]|$)")
+            .captures_iter(&mask[from..end])
+        {
+            let params = caps.get(1).or(caps.get(2)).map_or("", |m| m.as_str());
+            names.extend(param_names(params, self.sf.lang));
+        }
+        let opened = !names.is_empty();
+        if opened {
+            self.vars.push(0, names);
+        }
+        opened
+    }
+
+    fn value_of(&self, name: &str, rhs: &str) -> LocalVar {
+        let rhs = rhs.trim().trim_end_matches(';').trim_end();
+        // `req = Request(url)`: later `urlopen(req)`
+        if let Some(ResolvedExpr::Exact { value, via, .. }) = self.resolve_url_wrapper(rhs) {
+            return LocalVar::Exact { value, via };
+        }
+        // A page or a script built up line by line is not a contract name.
+        const MAX_VALUE: usize = 2000;
+        if rhs.len() > 2 * MAX_VALUE {
+            return LocalVar::Opaque;
+        }
+        let is_partial = || {
+            self.reference_text(rhs)
+                .is_some_and(|(v, _)| v.contains(HOLE))
+        };
+        if parse_template(rhs, self.sf.lang)
+            .is_some_and(|t| t.pieces.iter().any(|p| matches!(p, Piece::Lit(_))))
+            || is_partial()
+        {
+            match self.resolve(rhs, false) {
+                ResolvedExpr::Exact { value, .. } if value.len() > MAX_VALUE => LocalVar::Opaque,
+                ResolvedExpr::Exact { value, via, .. } => LocalVar::Exact { value, via },
+                ResolvedExpr::Dynamic { .. } => match self.resolve(rhs, true) {
+                    ResolvedExpr::Exact { value, via, .. }
+                        if value.starts_with('/') || is_absolute_url(&value) =>
+                    {
+                        LocalVar::Exact { value, via }
+                    }
+                    ResolvedExpr::Dynamic {
+                        partial_route,
+                        reason,
+                    } => LocalVar::DynamicRoute {
+                        partial_route,
+                        reason,
+                    },
+                    // `"lamps." + env`: known in part, whatever it is used for
+                    _ => match parse_template(rhs, self.sf.lang) {
+                        Some(t) => {
+                            let (value, _, via) = self.template_text(&t.pieces, false);
+                            LocalVar::Exact { value, via }
+                        }
+                        None => LocalVar::Opaque,
+                    },
+                },
+            }
+        } else {
+            match self.reference(rhs) {
+                Some((value, via)) if rhs != name => LocalVar::Exact { value, via },
+                _ => LocalVar::Opaque,
+            }
+        }
+    }
+
+    // --- expressions -------------------------------------------------------
+
+    /// Value of a plain reference: local variable, constant, or environment variable with a definition in the repo.
+    fn reference(&self, expr: &str) -> Option<(String, Option<String>)> {
+        self.reference_text(expr).filter(|(v, _)| !v.contains(HOLE))
+    }
+
+    /// Like `reference`, for a constant that is only partly known: `"/api/" + VERSION + "/lamps"`.
+    fn reference_text(&self, expr: &str) -> Option<(String, Option<String>)> {
+        let clean = strip_reference_noise(expr);
+        match self.vars.get(clean) {
+            Some(LocalVar::Exact { value, via }) => {
+                return Some((
+                    value.clone(),
+                    via.clone().or_else(|| Some(format!("local {}", clean))),
+                ));
+            }
+            Some(_) => return None,
+            None => {}
+        }
+        // `function f(Topics) { Topics.CREATED }`, `this.topics.CREATED`: not the module's object
+        if matches!(self.sf.lang, Lang::TypeScript | Lang::JavaScript) {
+            if let Some((owner, _)) = clean.split_once('.') {
+                if self.vars.shadows(owner) || expr.trim_start().starts_with("this.") {
+                    return None;
+                }
+            }
+        }
+        if let Some(c) = self
+            .ix
+            .lookup_const_scoped(clean, &self.sf.display_path, self.sf.lang)
+        {
+            let via = format!("const {} ({}:{})", clean, c.file, c.line);
+            // `static final String TOPIC = "${app.topic}"`
+            if matches!(c.lang, Lang::Java | Lang::Kotlin) && c.value.contains("${") {
+                let (value, from) = self
+                    .ix
+                    .resolve_placeholder(&c.value, &self.sf.display_path)
+                    .unwrap_or((c.value.clone(), String::new()));
+                let value = re!(r"\$\{(?:[^{}]|\{[^{}]*\})*\}").replace_all(&value, HOLE.to_string());
+                let via = join_vias(Some(via), Some(from).filter(|f| !f.is_empty()));
+                return Some((value.into_owned(), via));
+            }
+            return Some((c.value.clone(), Some(via)));
+        }
+        let is_env_style = clean.contains('_')
+            && clean
+                .bytes()
+                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_');
+        let key = env_name(clean).or(is_env_style.then_some(clean))?;
+        let entry = self.ix.lookup_config_exact(key, &self.sf.display_path)?;
+        if entry.value.is_empty() || entry.value.contains("${") {
+            return None;
+        }
+        Some((
+            entry.value.clone(),
+            Some(format!("config {} ({}:{})", key, entry.file, entry.line)),
+        ))
+    }
+
+    /// Resolve a string literal, template, concatenation, format call, placeholder, or constant reference.
+    fn resolve(&self, raw_expr: &str, is_route: bool) -> ResolvedExpr {
+        let expr = strip_reference_noise(raw_expr);
+        if expr.is_empty() {
             return ResolvedExpr::Dynamic {
-                partial_route: Some(pat),
-                reason: format!("dynamic topic concatenation `{}`", expr),
+                partial_route: None,
+                reason: "empty expression".to_string(),
             };
         }
-    }
-
-    // Format calls: fmt.Sprintf("%s/api/v1/orders/%s", baseURL, id) or format!("{}/orders/{}", base, id)
-    if expr.starts_with("fmt.Sprintf(")
-        || expr.starts_with("format!(")
-        || expr.starts_with("String.format(")
-    {
-        static RE_FMT_FIRST: OnceLock<Regex> = OnceLock::new();
-        let re = RE_FMT_FIRST.get_or_init(|| Regex::new(r#"\(\s*"([^"]+)"(?:\s*,\s*([^,)]+))?"#).unwrap());
-        if let Some(caps) = re.captures(expr) {
-            let fmt_str = caps.get(1).unwrap().as_str();
-            let first_arg = caps.get(2).map(|m| m.as_str().trim());
-            if is_route {
-                if let Some((_, partial_suffix)) = detect_dynamic_prefix_route(fmt_str) {
-                    if let Some(arg) = first_arg {
-                        if let Some((val, via)) = local_vars.get(arg).and_then(LocalVar::as_exact) {
-                            return ResolvedExpr::Exact {
-                                value: join_route_paths(val, &partial_suffix),
-                                raw: expr.to_string(),
-                                via: via.map(|s| s.to_string()).or_else(|| Some(format!("local {}", arg))),
-                            };
-                        }
-                        if let Some(c) = indirection.lookup_const_scoped(arg, &sf.display_path, sf.lang) {
-                            return ResolvedExpr::Exact {
-                                value: join_route_paths(&c.value, &partial_suffix),
-                                raw: expr.to_string(),
-                                via: Some(format!("const {} ({}:{})", arg, c.file, c.line)),
-                            };
-                        }
-                    }
-                    if is_qualified_api_route(&partial_suffix) {
-                        return ResolvedExpr::Exact {
-                            value: partial_suffix,
-                            raw: fmt_str.to_string(),
-                            via: first_arg.map(|a| format!("format base `{}`", a)),
-                        };
-                    }
-                    return ResolvedExpr::Dynamic {
-                        partial_route: Some(partial_suffix),
-                        reason: format!(
-                            "dynamic format URL{}",
-                            first_arg.map(|a| format!(" (`{}`)", a)).unwrap_or_default()
-                        ),
-                    };
-                }
-                return ResolvedExpr::Exact {
-                    value: fmt_str.to_string(),
-                    raw: fmt_str.to_string(),
-                    via: None,
-                };
-            } else {
-                let partial_topic = extract_partial_topic_pattern(fmt_str);
-                return ResolvedExpr::Dynamic {
-                    partial_route: partial_topic,
-                    reason: format!("dynamic format topic `{}`", fmt_str),
-                };
+        if is_route {
+            if let Some(r) = self.resolve_url_wrapper(expr) {
+                return r;
             }
         }
-    }
-
-    // Try local variable binding (e.g. `@Value("${app.topics.x}") private String topic;` or `const endpoint = ...`)
-    let clean_ident = expr.strip_prefix("this.").unwrap_or(expr).trim();
-    if let Some(local) = local_vars.get(clean_ident) {
-        match local {
-            LocalVar::Exact { value, via } => {
-                return ResolvedExpr::Exact {
-                    value: value.clone(),
-                    raw: expr.to_string(),
-                    via: via.clone().or_else(|| Some(format!("local {}", clean_ident))),
-                };
-            }
-            LocalVar::DynamicRoute {
-                partial_route,
-                reason,
-            } if is_route => {
+        if let Some(t) = parse_template(expr, self.sf.lang) {
+            return self.resolve_template(expr, t.pieces, t.style, t.raw, is_route);
+        }
+        if let Some(LocalVar::DynamicRoute {
+            partial_route,
+            reason,
+        }) = self.vars.get(expr)
+        {
+            if is_route {
                 return ResolvedExpr::Dynamic {
                     partial_route: partial_route.clone(),
-                    reason: format!("{} (via `{}`)", reason, clean_ident),
+                    reason: format!("{} (via `{}`)", reason, expr),
                 };
             }
-            LocalVar::DynamicRoute { .. } => {}
+        }
+        match self.reference_text(expr) {
+            Some((value, via)) if value.contains(HOLE) => self.resolve_text(
+                expr,
+                value,
+                Some(expr.to_string()),
+                via,
+                Style::Concat,
+                expr.to_string(),
+                is_route,
+            ),
+            Some((value, via)) => ResolvedExpr::Exact {
+                value,
+                raw: expr.to_string(),
+                via,
+            },
+            None => ResolvedExpr::Dynamic {
+                partial_route: None,
+                reason: format!("unresolved dynamic expression `{}`", clean_snippet(expr)),
+            },
         }
     }
 
-    // Try 1-hop scoped constant lookup (e.g. `TopicNames.PAYMENT_SETTLED`, `ORDER_TOPIC`)
-    if let Some(c) = indirection.lookup_const_scoped(clean_ident, &sf.display_path, sf.lang) {
-        return ResolvedExpr::Exact {
-            value: c.value.clone(),
-            raw: expr.to_string(),
-            via: Some(format!("const {} ({}:{})", clean_ident, c.file, c.line)),
+    /// `new URL(path, base)`, `new Request(url, init)`, `URI.create(url)`: the URL is the first argument.
+    fn resolve_url_wrapper(&self, expr: &str) -> Option<ResolvedExpr> {
+        if let Some(sum) = uri_builder_sum(expr) {
+            return Some(self.resolve(&sum, true));
+        }
+        let m = re!(r"^(?:new\s+)?(?:(?:java\.net\.)?URI\.create|(?:Uri|HttpUrl)\.(?:parse|get)|URL|URI|Url|Request|(?:urllib\.request\.)?Request)\s*\(").find(expr)?;
+        let args = split_commas(strip_outer_call_args(&expr[m.end()..]));
+        let depth = self.depth.get();
+        if depth > 8 {
+            return None;
+        }
+        self.depth.set(depth + 1);
+        let first = self.resolve(args.first()?, true);
+        self.depth.set(depth);
+        if let (ResolvedExpr::Exact { value, raw, via }, Some(base)) = (&first, args.get(1)) {
+            if m.as_str().contains("URL") && value.starts_with('/') {
+                if let ResolvedExpr::Exact { value: b, .. } = self.resolve(base, true) {
+                    if let Some(host) = url_host(&b) {
+                        let value = format!("http://{}{}", host, value);
+                        return Some(ResolvedExpr::Exact {
+                            value,
+                            raw: raw.clone(),
+                            via: via.clone(),
+                        });
+                    }
+                }
+            }
+        }
+        Some(first)
+    }
+
+    fn resolve_template(
+        &self,
+        expr: &str,
+        pieces: Vec<Piece>,
+        style: Style,
+        raw: String,
+        is_route: bool,
+    ) -> ResolvedExpr {
+        let (text, leading, via) = self.template_text(&pieces, is_route);
+        self.resolve_text(expr, text, leading, via, style, raw, is_route)
+    }
+
+    /// Text with a `HOLE` for each unknown part, the expression behind a hole at its start, and what the values came from.
+    fn template_text(
+        &self,
+        pieces: &[Piece],
+        is_route: bool,
+    ) -> (String, Option<String>, Option<String>) {
+        let mut text = String::new();
+        let mut vias: Vec<String> = Vec::new();
+        let mut leading: Option<String> = None;
+        let mut after_value = false; // previous piece was resolved from a reference
+        for (i, piece) in pieces.iter().enumerate() {
+            let resolved = match piece {
+                Piece::Lit(l) => {
+                    // `BASE + "lamps"`: a base URL without its trailing slash
+                    let glued = after_value
+                        && is_route
+                        && l.starts_with(|c: char| c.is_ascii_alphanumeric());
+                    if glued
+                        && (text.starts_with('/') || is_absolute_url(&text))
+                        && !text.ends_with(['/', '=', '?', '&'])
+                    {
+                        text.push('/');
+                    }
+                    text.push_str(l);
+                    after_value = false;
+                    continue;
+                }
+                Piece::Expr(e) => self.reference_text(e),
+                Piece::Placeholder(p) => self
+                    .ix
+                    .resolve_placeholder(&format!("${{{}}}", p), &self.sf.display_path)
+                    .filter(|(v, _)| !v.contains("${"))
+                    .map(|(v, via)| (v, Some(via))),
+            };
+            match resolved {
+                Some((value, via)) => {
+                    if let (0, true, Piece::Expr(e)) = (i, value.starts_with(HOLE), piece) {
+                        leading = Some(e.clone());
+                    }
+                    text.push_str(&value);
+                    vias.extend(via);
+                    after_value = true;
+                }
+                None => {
+                    if i == 0 {
+                        leading = Some(match piece {
+                            Piece::Expr(e) | Piece::Placeholder(e) => e.clone(),
+                            Piece::Lit(_) => String::new(),
+                        });
+                    }
+                    text.push(HOLE);
+                    after_value = false;
+                }
+            }
+        }
+        (text, leading, (!vias.is_empty()).then(|| vias.join(", ")))
+    }
+
+    /// The value of `text`, whose `HOLE`s are unknown. `leading` names the hole it starts with.
+    #[allow(clippy::too_many_arguments)]
+    fn resolve_text(
+        &self,
+        expr: &str,
+        text: String,
+        leading: Option<String>,
+        via: Option<String>,
+        style: Style,
+        raw: String,
+        is_route: bool,
+    ) -> ResolvedExpr {
+        if !is_route {
+            if !text.contains(HOLE) {
+                return ResolvedExpr::Exact {
+                    value: text,
+                    raw,
+                    via,
+                };
+            }
+            let reason = match style {
+                Style::Literal => format!("unresolved placeholder `{}`", raw),
+                Style::Concat => format!("dynamic topic concatenation `{}`", clean_snippet(expr)),
+                Style::Format => format!("dynamic format topic `{}`", raw),
+            };
+            return ResolvedExpr::Dynamic {
+                partial_route: extract_partial_topic_pattern(&text.replace(HOLE, "*")),
+                reason,
+            };
+        }
+
+        let Some(lead) = leading.filter(|_| text.starts_with(HOLE)) else {
+            return ResolvedExpr::Exact {
+                value: fill_route_holes(&text, style),
+                raw,
+                via,
+            };
         };
-    }
-
-    ResolvedExpr::Dynamic {
-        partial_route: None,
-        reason: format!("unresolved dynamic expression `{}`", expr),
-    }
-}
-
-/// Extract SQL query table references (`FROM`, `JOIN`, `INSERT INTO`, `UPDATE`, `DELETE FROM`).
-fn extract_sql_queries_from_str(
-    sql: &str,
-    sf: &SourceFile,
-    line: usize,
-    snippet: &str,
-    out: &mut FileExtractions,
-) {
-    static RE_SQL_QUERY: OnceLock<Regex> = OnceLock::new();
-    let re = RE_SQL_QUERY.get_or_init(|| {
-        Regex::new(
-            r#"(?i)\b(?:FROM|JOIN|INTO|UPDATE)\s+([`"\[]?[A-Za-z_][A-Za-z0-9_]*[`"\]]?(?:\s*\.\s*[`"\[]?[A-Za-z_][A-Za-z0-9_]*[`"\]]?)?)"#,
-        )
-        .unwrap()
-    });
-
-    // Guard: require at least one SQL DML verb so English comments like "from users" don't false-positive
-    static RE_SQL_VERB: OnceLock<Regex> = OnceLock::new();
-    let re_verb = RE_SQL_VERB.get_or_init(|| {
-        Regex::new(r"(?i)\b(SELECT|INSERT|UPDATE|DELETE)\b").unwrap()
-    });
-    if !re_verb.is_match(sql) {
-        return;
-    }
-
-    for caps in re.captures_iter(sql) {
-        let raw_tbl = caps.get(1).unwrap().as_str();
-        let norm = normalize_table(raw_tbl);
-        let base = norm.rsplit('.').next().unwrap_or(&norm);
-        if norm.is_empty() || SQL_STOP_WORDS.contains(&base) {
-            continue;
+        let suffix = text
+            .find('/')
+            .map(|p| normalize_route(&fill_route_holes(&text[p..], style)))
+            .filter(|s| route_has_literal_segment(s));
+        let base_is_whole = text[HOLE.len_utf8()..].starts_with('/');
+        let named = if lead.is_empty() {
+            String::new()
+        } else {
+            format!(" (`{}`)", clean_snippet(&lead))
+        };
+        let reason = match style {
+            Style::Concat => format!("dynamic URL concatenation{}", named),
+            Style::Format => {
+                if let Some(s) = suffix
+                    .as_deref()
+                    .filter(|s| base_is_whole && is_qualified_api_route(s))
+                {
+                    let via = (!lead.is_empty()).then(|| format!("format base `{}`", lead));
+                    return ResolvedExpr::Exact {
+                        value: s.to_string(),
+                        raw,
+                        via,
+                    };
+                }
+                format!("dynamic format URL{}", named)
+            }
+            Style::Literal if base_is_whole => format!("dynamic base URL interpolation{}", named),
+            Style::Literal => format!("dynamic URL interpolation `{}`", raw),
+        };
+        ResolvedExpr::Dynamic {
+            partial_route: suffix,
+            reason,
         }
-        out.hits.push(Hit {
-            role: Role::Query,
-            kind: ContractKind::Table,
-            anchor: norm,
-            raw_anchor: raw_tbl.to_string(),
-            lang: sf.lang,
-            file: sf.display_path.clone(),
+    }
+
+    // --- output ------------------------------------------------------------
+
+    fn hit(
+        &mut self,
+        role: Role,
+        kind: ContractKind,
+        anchor: &str,
+        line: usize,
+        snippet: &str,
+    ) -> &mut Hit {
+        self.out
+            .hits
+            .push(new_hit(self.sf, role, kind, anchor, line, snippet));
+        self.out.hits.last_mut().unwrap()
+    }
+
+    fn unresolved(
+        &mut self,
+        role: Role,
+        kind: ContractKind,
+        partial: Option<String>,
+        line: usize,
+        reason: String,
+        snippet: &str,
+    ) {
+        self.out.unresolved.push(UnresolvedHit {
+            role_hint: role,
+            kind,
+            partial_anchor: partial,
+            lang: self.sf.lang,
+            file: self.sf.display_path.clone(),
             line,
-            symbol: None,
+            reason,
             snippet: clean_snippet(snippet),
-            via: None,
         });
     }
-}
 
-/// Extract `CREATE TABLE` DDL from SQL text.
-fn extract_sql_ddl_from_str(
-    sql: &str,
-    sf: &SourceFile,
-    line: usize,
-    snippet: &str,
-    out: &mut FileExtractions,
-) {
-    static RE_CREATE_TABLE: OnceLock<Regex> = OnceLock::new();
-    let re = RE_CREATE_TABLE.get_or_init(|| {
-        Regex::new(
-            r#"(?i)\bCREATE\s+(?:OR\s+REPLACE\s+)?(?:TEMP(?:ORARY)?\s+|UNLOGGED\s+)?TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?([`"\[]?[A-Za-z_][A-Za-z0-9_]*[`"\]]?(?:\s*\.\s*[`"\[]?[A-Za-z_][A-Za-z0-9_]*[`"\]]?)?)"#,
-        )
-        .unwrap()
-    });
+    fn env_read(&mut self, key: &str, line: usize) {
+        let snippet = self.line_text(line);
+        self.hit(Role::ConfigRead, ContractKind::Env, key, line, snippet);
+    }
 
-    for caps in re.captures_iter(sql) {
-        let raw_tbl = caps.get(1).unwrap().as_str();
-        let norm = normalize_table(raw_tbl);
-        if !norm.is_empty() {
-            out.hits.push(Hit {
-                role: Role::TableDef,
-                kind: ContractKind::Table,
-                anchor: norm,
-                raw_anchor: raw_tbl.to_string(),
-                lang: sf.lang,
-                file: sf.display_path.clone(),
-                line,
-                symbol: None,
-                snippet: clean_snippet(snippet),
-                via: None,
-            });
+    /// The variable just read is set by the build tool, not by anybody's configuration.
+    fn is_built_in(&mut self) {
+        if let Some(h) = self.out.hits.last_mut() {
+            h.raw_anchor = format!("{}{}", BUILT_IN_ENV, h.anchor);
         }
     }
+
+    /// `getEnv("LAMP_URL", "x")`, `must_env("LAMP_URL")`: the project's own reader names the variable.
+    fn env_helpers(&mut self, text: &str, line: usize) {
+        if !re!(r"(?i)env").is_match(text) {
+            return;
+        }
+        for caps in re!(r#"\b((?i:get|must|require|read|lookup|load|parse)\w*(?i:env)\w*|(?i:env)_?(?i:or|str|int|bool)\w*)\(\s*["']([A-Z][A-Z0-9_]+)["']"#).captures_iter(text) {
+            // the language's own functions are read elsewhere
+            if !matches!(&caps[1], "getenv" | "Getenv") {
+                self.env_read(&caps[2], line);
+            }
+        }
+    }
+
+    fn table_def(&mut self, name: &str, line: usize) {
+        let snippet = self.line_text(line);
+        self.hit(
+            Role::TableDef,
+            ContractKind::Table,
+            &normalize_table(name),
+            line,
+            snippet,
+        )
+        .raw_anchor = name.to_string();
+    }
+
+    fn di_impl(&mut self, iface: &str, class: &str, line: usize) {
+        if STD_SKIP_INTERFACES.contains(&iface) {
+            return;
+        }
+        let snippet = self.line_text(line);
+        self.hit(Role::DiImpl, ContractKind::Di, iface, line, snippet)
+            .symbol = Some(class.to_string());
+    }
+
+    /// Server route: one hit per prefix the router is mounted under.
+    fn serve(
+        &mut self,
+        expr: &str,
+        prefixes: &[Prefix],
+        line: usize,
+        snippet: &str,
+        symbol: Option<String>,
+    ) {
+        match self.resolve(expr, true) {
+            ResolvedExpr::Exact { value, raw, via } => {
+                for prefix in prefixes {
+                    if !is_valid_server_route_arg(&value, !prefix.path.is_empty()) {
+                        continue;
+                    }
+                    let mut full = join_route_paths(&prefix.path, &value);
+                    if self.unknown_prefix(Role::Serve, &full, line, snippet) {
+                        continue;
+                    }
+                    // A trailing `/*` in a route pattern matches the whole subtree.
+                    if raw.ends_with("/*") && full.ends_with("/*") {
+                        full.push('*');
+                    }
+                    let h = self.hit(
+                        Role::Serve,
+                        ContractKind::Route,
+                        &normalize_route(&full),
+                        line,
+                        snippet,
+                    );
+                    h.raw_anchor = join_route_paths(&prefix.path, &raw);
+                    h.symbol = symbol.clone();
+                    h.via = join_vias(via.clone(), prefix.via());
+                }
+            }
+            ResolvedExpr::Dynamic {
+                partial_route,
+                reason,
+            } => {
+                self.unresolved(
+                    Role::Serve,
+                    ContractKind::Route,
+                    partial_route,
+                    line,
+                    reason,
+                    snippet,
+                );
+            }
+        }
+    }
+
+    fn http_call(&mut self, url_arg: &str, line: usize, snippet: &str, base: Option<&str>) {
+        self.http_call_impl(url_arg, line, snippet, base, false, false);
+    }
+
+    /// For call shapes that are only sometimes HTTP: report nothing unless the URL is known.
+    fn http_call_if_url(&mut self, url_arg: &str, line: usize, snippet: &str) {
+        self.http_call_impl(url_arg, line, snippet, None, false, true);
+    }
+
+    fn http_call_impl(
+        &mut self,
+        url_arg: &str,
+        line: usize,
+        snippet: &str,
+        base: Option<&str>,
+        promote_dynamic_base: bool,
+        only_known: bool,
+    ) {
+        const ROUTE: ContractKind = ContractKind::Route;
+        match self.resolve(url_arg, true) {
+            ResolvedExpr::Exact { value, raw, via } => {
+                let full = match base {
+                    Some(b) if !is_absolute_url(&value) => join_route_paths(b, &value),
+                    // `fetch("api/lamps")`: relative to the page or to a base that is set elsewhere
+                    _ if !only_known
+                        && matches!(self.sf.lang, Lang::JavaScript | Lang::TypeScript)
+                        && re!(r"^[\w-]+(?:/[\w*.:-]*)+(?:\?.*)?$").is_match(&value) =>
+                    {
+                        format!("/{}", value)
+                    }
+                    _ => value,
+                };
+                if self.unknown_prefix(Role::Call, &full, line, snippet) {
+                    return;
+                }
+                let (_, target) = split_http_verb(full.trim());
+                if !target.starts_with('/') && !is_absolute_url(target) {
+                    return;
+                }
+                let norm = normalize_route(&full);
+                // `/*`, `/*/*`: no literal segment, so nothing was verified.
+                if norm.contains('*') && !route_has_literal_segment(&norm) {
+                    if !only_known {
+                        let reason = format!(
+                            "all-wildcard dynamic URL `{}` (no literal route segments)",
+                            raw
+                        );
+                        self.unresolved(Role::Call, ROUTE, Some(norm), line, reason, snippet);
+                    }
+                    return;
+                }
+                let host = url_host(target);
+                let h = self.hit(Role::Call, ROUTE, &norm, line, snippet);
+                h.raw_anchor = raw;
+                h.via = via;
+                h.host = host;
+            }
+            ResolvedExpr::Dynamic {
+                partial_route,
+                reason,
+            } => {
+                if only_known {
+                    return;
+                }
+                if let (true, Some(suffix)) = (
+                    promote_dynamic_base && reason.starts_with("dynamic URL concatenation"),
+                    &partial_route,
+                ) {
+                    let h = self.hit(Role::Call, ROUTE, suffix, line, snippet);
+                    h.raw_anchor = url_arg.to_string();
+                    h.via = reason.split('`').nth(1).map(|b| format!("base `{}`", b));
+                    return;
+                }
+                self.unresolved(Role::Call, ROUTE, partial_route, line, reason, snippet);
+            }
+        }
+    }
+
+    fn topic(&mut self, arg: &str, role: Role, line: usize, snippet: &str) {
+        match self.resolve(arg, false) {
+            ResolvedExpr::Exact { value, raw, via } => {
+                let h = self.hit(role, ContractKind::Topic, &value, line, snippet);
+                h.raw_anchor = raw;
+                h.via = via;
+            }
+            ResolvedExpr::Dynamic {
+                partial_route,
+                reason,
+            } => {
+                self.unresolved(
+                    role,
+                    ContractKind::Topic,
+                    partial_route,
+                    line,
+                    reason,
+                    snippet,
+                );
+            }
+        }
+    }
+
+    /// `topics = [variable]`: the literals are plain config, but an unknown name must not vanish.
+    fn dynamic_topic_list(&mut self, items: &str, line: usize, snippet: &str) {
+        for item in split_commas(items) {
+            if let ResolvedExpr::Dynamic { reason, .. } = self.resolve(&item, false) {
+                self.unresolved(
+                    Role::Consume,
+                    ContractKind::Topic,
+                    None,
+                    line,
+                    format!("dynamic topic list: {}", reason),
+                    snippet,
+                );
+            }
+        }
+    }
+
+    // --- SQL inside string literals ----------------------------------------
+
+    /// One pass over every string literal, shared by all languages: adjacent and `+`-joined
+    /// literals become one text, and each table keeps the line it is written on.
+    fn inline_sql(&mut self) {
+        let mut i = 0;
+        while i < self.lx.lits.len() {
+            let first = i;
+            i += 1;
+            while i < self.lx.lits.len() && self.joins(self.lx.lits[i - 1], self.lx.lits[i]) {
+                i += 1;
+            }
+            let group = &self.lx.lits[first..i];
+            let skipped = self
+                .not_sql
+                .iter()
+                .any(|&(s, e)| s <= group[0].start && group[0].start < e);
+            if skipped
+                || group
+                    .iter()
+                    .map(|l| l.body_end - l.body_start)
+                    .sum::<usize>()
+                    < 10
+            {
+                continue;
+            }
+            let text = SqlText::build(self, group);
+            for r in sql::table_refs_if_sql(&text.text) {
+                self.table_ref(&text, r);
+            }
+        }
+    }
+
+    fn joins(&self, a: Lit, b: Lit) -> bool {
+        // A Python line ends with `\` inside an expression.
+        let between = self.lx.mask[a.end..b.start].trim().trim_end_matches('\\');
+        let between = between.trim_end();
+        if between.is_empty() {
+            return self.sf.lang == Lang::Python;
+        }
+        // `sb.append("...").append("...")`, `sql += "..."`
+        if let Some(variable) = continues_text(between) {
+            let mut from = a.start.saturating_sub(300);
+            while !self.lx.mask.is_char_boundary(from) {
+                from += 1;
+            }
+            return variable.is_empty()
+                || self.lx.mask[from..a.start]
+                    .split(|c: char| !c.is_alphanumeric() && c != '_')
+                    .any(|w| w == variable);
+        }
+        // `"..." + expr + "..."`
+        between == "+"
+            || between.len() < 200
+                && between.starts_with('+')
+                && between.ends_with('+')
+                && !between.contains([';', ',', '='])
+                && between.matches('(').count() == between.matches(')').count()
+    }
+
+    fn table_ref(&mut self, text: &SqlText, r: sql::TableRef) {
+        let line = self.lx.line_of(text.source_offset(r.start));
+        let snippet = self.line_text(line);
+        // Interpolated parts: `{TABLE}` may be a constant, `{schema}.lamps` still names the table.
+        let name = self.fill_holes(text, r.start, &r.name);
+        let name = known_table_parts(&name);
+        if name.is_empty() || name.contains('*') {
+            let partial = (!name.is_empty()).then(|| normalize_table(&name));
+            self.unresolved(
+                r.role,
+                ContractKind::Table,
+                partial,
+                line,
+                "interpolated table name".to_string(),
+                snippet,
+            );
+        } else {
+            let anchor = normalize_table(&name);
+            self.hit(r.role, ContractKind::Table, &anchor, line, snippet)
+                .raw_anchor = name;
+        }
+    }
+
+    /// Replace each hole run in `name` with the constant it stands for, or `*`.
+    fn fill_holes(&self, text: &SqlText, start: usize, name: &str) -> String {
+        if !name.contains(HOLE) {
+            return name.to_string();
+        }
+        let mut exprs = text.holes.iter().skip_while(|(at, _)| *at < start);
+        let mut out = String::new();
+        let mut in_hole = false;
+        for c in name.chars() {
+            if c != HOLE {
+                out.push(c);
+            } else if !in_hole {
+                match exprs.next().and_then(|(_, e)| self.reference(e)) {
+                    Some((v, _)) => out.push_str(&v),
+                    None => out.push('*'),
+                }
+            }
+            in_hole = c == HOLE;
+        }
+        out
+    }
+}
+
+/// `(offset, name)` of each `name = value` that is a statement: not a declaration, a default value or a named argument.
+fn assignments<'a>(mask: &'a str, lang: Lang) -> impl Iterator<Item = (usize, &'a str)> {
+    let found = re!(r"(?:\b(?:this|self)\.)?[A-Za-z_$][\w$]*[ \t]*(?:\+|\|\||\?\?)?=(?:[^=>]|$)")
+        .find_iter(mask);
+    let is_js = matches!(lang, Lang::TypeScript | Lang::JavaScript);
+    let is_statement = move |m: &regex::Match| {
+        let before = mask[..m.start()].trim_end();
+        let starts_line = before.is_empty() || mask[before.len()..m.start()].contains('\n');
+        // Only what is near: a bundle is one long line.
+        let near = before.char_indices().rev().take(200).last().map_or(0, |(i, _)| i);
+        let before = &before[near..];
+        let line = &before[before.rfind('\n').map_or(0, |p| p + 1)..];
+        match before.bytes().last() {
+            None | Some(b';' | b')') => true,
+            // JSX: `<A key={x} url="..">`
+            Some(b'}') => starts_line || !is_js,
+            // `({ url = "/a" }) =>`, `const { url = "/a" } = props`
+            Some(b'{') if is_js => {
+                let owner = before[..before.len() - 1].trim_end();
+                !owner.ends_with(['(', ',', '[', '=', ':'])
+                    && !re!(r"\b(?:const|let|var)$").is_match(owner)
+            }
+            Some(b'{') => true,
+            Some(b'>') => before.ends_with("=>") || before.ends_with("->"),
+            Some(b':') => re!(r"\b(?:case\b[^;{}]*|default\s*):$").is_match(line),
+            // `b && (url = "/a")`
+            Some(b'(') => before[..before.len() - 1].trim_end().ends_with(['&', '|', '?', '(']),
+            Some(b',' | b'[' | b'=' | b'<' | b'.' | b'+' | b'&' | b'|' | b'?') => false,
+            _ => starts_line || re!(r"\belse$").is_match(line),
+        }
+    };
+    let name = |m: regex::Match<'a>| m.as_str().split([' ', '\t', '+', '|', '?', '=']).next().unwrap_or("");
+    found.filter(is_statement).map(move |m| (m.start(), name(m)))
+}
+
+/// Source between two literals that one variable collects: `).append(`, `); sb.append(`, `; sql +=`.
+/// Returns that variable, empty in a chain.
+fn continues_text(between: &str) -> Option<&str> {
+    if between.len() > 200 {
+        return None;
+    }
+    re!(r"^(?:\)\s*(?:;\s*(?P<a>\w+)\s*)?\.append\(|;?\s*(?P<b>[A-Za-z_]\w*)\s*\+=)$")
+        .captures(between)
+        .map(|c| c.name("a").or(c.name("b")).map_or("", |m| m.as_str()))
+}
+
+/// SQL assembled from source literals, with a map back to source offsets.
+struct SqlText {
+    text: String,
+    /// `(offset in text, offset in source)`, ascending.
+    map: Vec<(usize, usize)>,
+    /// `(offset in text, source expression)` for each interpolation.
+    holes: Vec<(usize, String)>,
+}
+
+impl SqlText {
+    fn build(ex: &Extractor, group: &[Lit]) -> Self {
+        let mut t = SqlText {
+            text: String::new(),
+            map: Vec::new(),
+            holes: Vec::new(),
+        };
+        for (i, lit) in group.iter().enumerate() {
+            if i > 0 {
+                let between = ex.lx.code[group[i - 1].end..lit.start]
+                    .trim()
+                    .trim_matches('+')
+                    .trim();
+                let between = between.trim_end_matches('\\').trim();
+                if !between.is_empty() && continues_text(between).is_none() {
+                    t.hole(between, 1);
+                }
+            }
+            t.literal(&ex.lx.code, lit, ex.sf.lang);
+        }
+        // `"SELECT * FROM " + table`
+        let rest = &ex.lx.code[group[group.len() - 1].end..];
+        if let Some(c) = re!(r"^\s*\+\s*([A-Za-z_][\w.]*)").captures(rest) {
+            t.hole(&c[1], 1);
+        }
+        t
+    }
+
+    fn hole(&mut self, expr: &str, len: usize) {
+        self.holes.push((self.text.len(), expr.trim().to_string()));
+        self.text.extend(std::iter::repeat(HOLE).take(len));
+    }
+
+    /// Append a literal byte for byte, blanking escapes and marking interpolations.
+    fn literal(&mut self, code: &str, lit: &Lit, lang: Lang) {
+        self.map.push((self.text.len(), lit.body_start));
+        let body = &code[lit.body_start..lit.body_end];
+        let template = code.as_bytes()[lit.body_start - 1] == b'`'
+            && matches!(lang, Lang::TypeScript | Lang::JavaScript);
+        let mut i = 0;
+        while i < body.len() {
+            let rest = &body[i..];
+            let ch = rest.chars().next().unwrap();
+            if ch == '\\' && !lit.raw {
+                let n = rest.chars().nth(1).map_or(0, char::len_utf8);
+                let keep = matches!(rest.as_bytes().get(1), Some(b'"' | b'\'' | b'`'));
+                self.text.push_str(if keep { &rest[1..2] } else { " " });
+                // An escaped newline or `\n` separates words; keep offsets aligned.
+                self.text.extend(std::iter::repeat(' ').take(n));
+                i += 1 + n;
+                continue;
+            }
+            let braces = |at: usize| {
+                matching_brace(&rest[at..]).map(|e| (rest[at + 1..at + e].to_string(), at + e + 1))
+            };
+            let hole = match ch {
+                '$' if rest.starts_with("${") && (template || lang == Lang::Kotlin) => braces(1),
+                '$' if lang == Lang::Kotlin => re!(r"^\$([A-Za-z_]\w*)")
+                    .captures(rest)
+                    .map(|c| (c[1].to_string(), c[0].len())),
+                '{' if !template && !rest.starts_with("{{") => {
+                    re!(r"^\{([^{}\n'\x22:]*)[^{}\n]*\}")
+                        .captures(rest)
+                        .map(|c| (c[1].to_string(), c[0].len()))
+                }
+                '%' => re!(r"^%(?:\((\w+)\))?[svdq]\b")
+                    .captures(rest)
+                    .map(|c| (c.get(1).map_or("", |m| m.as_str()).to_string(), c[0].len())),
+                _ => None,
+            };
+            if let Some((expr, len)) = hole {
+                self.hole(&expr, len);
+                i += len;
+                continue;
+            }
+            self.text.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+
+    fn source_offset(&self, at: usize) -> usize {
+        let i = self.map.partition_point(|(t, _)| *t <= at).max(1) - 1;
+        let (t, s) = self.map[i];
+        s + (at - t)
+    }
+}
+
+/// `&url`, `await x`, `this.x`, `self.x`, `x as string` -> the bare reference.
+fn strip_reference_noise(expr: &str) -> &str {
+    let mut e = expr.trim();
+    for p in ["await ", "&mut ", "&", "this.", "self."] {
+        e = e.strip_prefix(p).unwrap_or(e).trim_start();
+    }
+    match re!(r"^([\w$.]+)(?:!|\s+as\s+\w+|\.toString\(\)|\.as_str\(\)|\.clone\(\))$").captures(e) {
+        Some(c) => &e[..c.get(1).unwrap().end()],
+        None => e,
+    }
+}
+
+/// Spring: `UriComponentsBuilder.fromHttpUrl(base).path("/a").pathSegment(id)` -> `base + "/a" + "/" + id`
+fn uri_builder_sum(expr: &str) -> Option<String> {
+    let m = re!(r"^UriComponentsBuilder\s*\.\s*from(?:HttpUrl|UriString)\s*\(").find(expr)?;
+    let base = strip_outer_call_args(&expr[m.end()..]);
+    let mut sum = base.to_string();
+    let mut rest = &expr[m.end() + base.len()..];
+    while let Some(c) = re!(r"^\)\s*\.\s*(\w+)\s*\(").captures(rest) {
+        let args = strip_outer_call_args(&rest[c[0].len()..]);
+        match &c[1] {
+            "path" => sum = format!("{} + {}", sum, args),
+            "pathSegment" => {
+                for segment in split_commas(args) {
+                    sum = format!("{} + \"/\" + {}", sum, segment);
+                }
+            }
+            _ => {}
+        }
+        rest = &rest[c[0].len() + args.len()..];
+    }
+    Some(sum)
+}
+
+/// Turn unknown parts of a URL into `*` wildcards.
+pub(crate) fn fill_route_holes(text: &str, style: Style) -> String {
+    let mut out = String::new();
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != HOLE {
+            out.push(c);
+            continue;
+        }
+        if out.contains('?') || out.ends_with('*') {
+            continue;
+        }
+        // `"http://localhost:" + port`: still inside the host
+        let host_only = re!(r"^(?i)\w+://[^/]*[^/]$").is_match(&out);
+        let glued = out.ends_with(|c: char| c.is_ascii_alphanumeric());
+        let is_last = chars.peek().is_none();
+        if is_last && (host_only && !out.ends_with(':') || style == Style::Concat && glued) {
+            out.push('/');
+        } else if glued && is_last && out.contains('/') {
+            continue; // `/lamps${query}`: a query string, not a path segment
+        }
+        out.push('*');
+    }
+    out
+}
+
+/// `[via a, b]`
+fn join_vias(a: Option<String>, b: Option<String>) -> Option<String> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(format!("{}, {}", a, b)),
+        (a, b) => a.or(b),
+    }
+}
+
+/// `a.b.c` -> `c`
+fn leaf(dotted: &str) -> &str {
+    dotted.rsplit(['.', ':']).next().unwrap_or(dotted)
+}
+
+fn is_function_literal(arg: &str) -> bool {
+    arg.contains("=>") || arg.starts_with("function") || arg.starts_with("async ")
 }
 
 fn find_next_method_name(lines: &[&str], start_idx: usize, lang: Lang) -> Option<String> {
@@ -635,236 +1699,6 @@ fn find_next_method_name(lines: &[&str], start_idx: usize, lang: Lang) -> Option
         }
     }
     None
-}
-
-/// Collect a possibly multi-line `@Annotation(...)` starting at `lines[idx]`.
-fn collect_annotation(lines: &[&str], idx: usize) -> (String, usize) {
-    let first = lines[idx].trim();
-    if !first.contains('(') {
-        return (first.to_string(), idx);
-    }
-    let mut buf = first.to_string();
-    let mut depth: i32 = 0;
-    for ch in first.chars() {
-        if ch == '(' {
-            depth += 1;
-        } else if ch == ')' {
-            depth -= 1;
-        }
-    }
-    let mut cur = idx;
-    while depth > 0 && cur + 1 < lines.len() && cur - idx < 10 {
-        cur += 1;
-        let next = lines[cur].trim();
-        buf.push(' ');
-        buf.push_str(next);
-        for ch in next.chars() {
-            if ch == '(' {
-                depth += 1;
-            } else if ch == ')' {
-                depth -= 1;
-            }
-        }
-    }
-    (buf, cur)
-}
-
-/// Extract annotation value expressions from `@Mapping("...")`, `@Mapping(value = "...")`, `@Mapping(path = {"/a", "/b"})`, or `@Mapping(Routes.BASE)`.
-fn extract_annotation_args(ann_body: &str, key_names: &[&str]) -> Vec<String> {
-    static RE_ANN_NAMED: OnceLock<Regex> = OnceLock::new();
-    let re_named = RE_ANN_NAMED.get_or_init(|| {
-        Regex::new(r"\b([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(\{[^}]*\}|\[[^\]]*\]|[^,)]+)").unwrap()
-    });
-
-    let Some(open) = ann_body.find('(') else {
-        return Vec::new();
-    };
-    let Some(close) = ann_body.rfind(')') else {
-        return Vec::new();
-    };
-    if close <= open + 1 {
-        return Vec::new();
-    }
-    let inner = ann_body[open + 1..close].trim();
-    if inner.is_empty() {
-        return Vec::new();
-    }
-
-    // Try named parameter first (preserving key_names priority order: e.g. `topics` -> `queues` -> `value`)
-    for key in key_names {
-        for caps in re_named.captures_iter(inner) {
-            if caps.get(1).map(|m| m.as_str()) == Some(*key) {
-                let raw = caps.get(2).unwrap().as_str().trim();
-                return split_array_or_single(raw);
-            }
-        }
-    }
-
-    // Positional argument: check if the first top-level argument is positional (not `key = value`)
-    if let Some(first_arg) = split_top_level_comma(inner).into_iter().next() {
-        let first_trimmed = first_arg.trim();
-        let looks_named = !first_trimmed.starts_with('"')
-            && !first_trimmed.starts_with('\'')
-            && !first_trimmed.starts_with('{')
-            && !first_trimmed.starts_with('[')
-            && first_trimmed.contains('=');
-        if !looks_named && !first_trimmed.is_empty() {
-            return split_array_or_single(first_trimmed);
-        }
-    }
-
-    Vec::new()
-}
-
-fn has_unclosed_paren(line: &str) -> bool {
-    let mut depth = 0i32;
-    let mut in_double = false;
-    let mut in_single = false;
-    let mut in_backtick = false;
-    let mut escaped = false;
-    for ch in line.chars() {
-        if escaped {
-            escaped = false;
-            continue;
-        }
-        if ch == '\\' && (in_double || in_single) {
-            escaped = true;
-            continue;
-        }
-        match ch {
-            '"' if !in_single && !in_backtick => in_double = !in_double,
-            '\'' if !in_double && !in_backtick => in_single = !in_single,
-            '`' if !in_double && !in_single => in_backtick = !in_backtick,
-            '(' if !in_double && !in_single && !in_backtick => depth += 1,
-            ')' if !in_double && !in_single && !in_backtick => depth -= 1,
-            _ => {}
-        }
-    }
-    depth > 0
-}
-
-/// Join up to `max_extra` continuation lines when a call spans multiple lines with an unclosed `(`.
-fn join_multiline_call(lines: &[&str], idx: usize, max_extra: usize) -> (String, usize) {
-    let first = lines[idx].trim();
-    let mut buf = first.to_string();
-    let mut depth = 0i32;
-    let mut in_double = false;
-    let mut in_single = false;
-    let mut in_backtick = false;
-    let mut escaped = false;
-
-    let advance = |s: &str,
-                   depth: &mut i32,
-                   in_d: &mut bool,
-                   in_s: &mut bool,
-                   in_b: &mut bool,
-                   esc: &mut bool| {
-        for ch in s.chars() {
-            if *esc {
-                *esc = false;
-                continue;
-            }
-            if ch == '\\' && (*in_d || *in_s) {
-                *esc = true;
-                continue;
-            }
-            match ch {
-                '"' if !*in_s && !*in_b => *in_d = !*in_d,
-                '\'' if !*in_d && !*in_b => *in_s = !*in_s,
-                '`' if !*in_d && !*in_s => *in_b = !*in_b,
-                '(' if !*in_d && !*in_s && !*in_b => *depth += 1,
-                ')' if !*in_d && !*in_s && !*in_b => *depth -= 1,
-                _ => {}
-            }
-        }
-    };
-
-    advance(
-        first,
-        &mut depth,
-        &mut in_double,
-        &mut in_single,
-        &mut in_backtick,
-        &mut escaped,
-    );
-
-    let mut cur = idx;
-    while depth > 0 && cur + 1 < lines.len() && cur - idx < max_extra {
-        cur += 1;
-        let next = lines[cur].trim();
-        if next.is_empty() || next.starts_with("//") || next.starts_with('#') {
-            continue;
-        }
-        buf.push(' ');
-        buf.push_str(next);
-        advance(
-            next,
-            &mut depth,
-            &mut in_double,
-            &mut in_single,
-            &mut in_backtick,
-            &mut escaped,
-        );
-    }
-    (buf, cur)
-}
-
-fn split_array_or_single(raw: &str) -> Vec<String> {
-    let trimmed = raw.trim();
-    let unwrapped = if (trimmed.starts_with('{') && trimmed.ends_with('}'))
-        || (trimmed.starts_with('[') && trimmed.ends_with(']'))
-    {
-        &trimmed[1..trimmed.len() - 1]
-    } else {
-        trimmed
-    };
-    split_top_level_comma(unwrapped)
-        .into_iter()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .collect()
-}
-
-fn split_top_level_comma(s: &str) -> Vec<String> {
-    let mut parts = Vec::new();
-    let mut cur = String::new();
-    let mut in_double = false;
-    let mut in_single = false;
-    let mut in_backtick = false;
-    let mut depth = 0i32;
-
-    for ch in s.chars() {
-        match ch {
-            '"' if !in_single && !in_backtick => {
-                in_double = !in_double;
-                cur.push(ch);
-            }
-            '\'' if !in_double && !in_backtick => {
-                in_single = !in_single;
-                cur.push(ch);
-            }
-            '`' if !in_double && !in_single => {
-                in_backtick = !in_backtick;
-                cur.push(ch);
-            }
-            '(' | '[' | '{' if !in_double && !in_single && !in_backtick => {
-                depth += 1;
-                cur.push(ch);
-            }
-            ')' | ']' | '}' if !in_double && !in_single && !in_backtick => {
-                depth -= 1;
-                cur.push(ch);
-            }
-            ',' if !in_double && !in_single && !in_backtick && depth == 0 => {
-                parts.push(std::mem::take(&mut cur));
-            }
-            _ => cur.push(ch),
-        }
-    }
-    if !cur.is_empty() {
-        parts.push(cur);
-    }
-    parts
 }
 
 fn extract_partial_topic_pattern(raw: &str) -> Option<String> {
@@ -913,75 +1747,9 @@ fn looks_like_contract_const_value(val: &str) -> bool {
     }
     // Topic-like or env-like identifier with separator (`.`, `-`, `_`)
     (val.contains('.') || val.contains('-') || val.contains('_'))
-        && val
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | ':' | '/' | '{' | '}'))
-}
-
-fn unquote_literal(s: &str) -> Option<&str> {
-    let t = s.trim();
-    if t.len() >= 2
-        && ((t.starts_with('"') && t.ends_with('"'))
-            || (t.starts_with('\'') && t.ends_with('\''))
-            || (t.starts_with('`') && t.ends_with('`')))
-    {
-        Some(&t[1..t.len() - 1])
-    } else {
-        None
-    }
-}
-
-fn split_top_level_plus(s: &str) -> Vec<String> {
-    let mut parts = Vec::new();
-    let mut cur = String::new();
-    let mut in_double = false;
-    let mut in_single = false;
-    let mut in_backtick = false;
-    let mut escaped = false;
-    let mut depth = 0i32;
-
-    for ch in s.chars() {
-        if escaped {
-            cur.push(ch);
-            escaped = false;
-            continue;
-        }
-        if ch == '\\' && (in_double || in_single) {
-            cur.push(ch);
-            escaped = true;
-            continue;
-        }
-        match ch {
-            '"' if !in_single && !in_backtick => {
-                in_double = !in_double;
-                cur.push(ch);
-            }
-            '\'' if !in_double && !in_backtick => {
-                in_single = !in_single;
-                cur.push(ch);
-            }
-            '`' if !in_double && !in_single => {
-                in_backtick = !in_backtick;
-                cur.push(ch);
-            }
-            '(' | '[' | '{' if !in_double && !in_single && !in_backtick => {
-                depth += 1;
-                cur.push(ch);
-            }
-            ')' | ']' | '}' if !in_double && !in_single && !in_backtick => {
-                depth -= 1;
-                cur.push(ch);
-            }
-            '+' if !in_double && !in_single && !in_backtick && depth == 0 => {
-                parts.push(std::mem::take(&mut cur));
-            }
-            _ => cur.push(ch),
-        }
-    }
-    if !cur.is_empty() {
-        parts.push(cur);
-    }
-    parts
+        && val.chars().all(|c| {
+            c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | ':' | '/' | '{' | '}')
+        })
 }
 
 fn is_non_route_receiver(obj: &str) -> bool {
@@ -1042,15 +1810,6 @@ fn is_non_route_receiver(obj: &str) -> bool {
     )
 }
 
-fn is_go_non_router_receiver(obj: &str) -> bool {
-    let lower = obj.to_ascii_lowercase();
-    is_non_route_receiver(obj)
-        || lower == "http"
-        || lower.ends_with("http")
-        || lower.ends_with("client")
-        || lower.contains("httpclient")
-}
-
 /// Returns true if `path` looks like an HTTP server route registration pattern:
 /// starts with `/`, or is a Go 1.22+ ServeMux `METHOD /...` / `METHOD host/...` pattern,
 /// or is empty when combined with a non-empty router prefix. Rejects bare header/dict keys
@@ -1070,2266 +1829,6 @@ fn is_valid_server_route_arg(path: &str, has_prefix: bool) -> bool {
     verb.is_some() && !rest.starts_with("http://") && !rest.starts_with("https://")
 }
 
-fn strip_outer_call_args(after_open_paren: &str) -> &str {
-    let mut depth = 1i32;
-    let mut in_double = false;
-    let mut in_single = false;
-    let mut in_backtick = false;
-    let mut escaped = false;
-    for (idx, ch) in after_open_paren.char_indices() {
-        if escaped {
-            escaped = false;
-            continue;
-        }
-        if ch == '\\' && (in_double || in_single) {
-            escaped = true;
-            continue;
-        }
-        match ch {
-            '"' if !in_single && !in_backtick => in_double = !in_double,
-            '\'' if !in_double && !in_backtick => in_single = !in_single,
-            '`' if !in_double && !in_single => in_backtick = !in_backtick,
-            '(' if !in_double && !in_single && !in_backtick => depth += 1,
-            ')' if !in_double && !in_single && !in_backtick => {
-                depth -= 1;
-                if depth == 0 {
-                    return &after_open_paren[..idx];
-                }
-            }
-            _ => {}
-        }
-    }
-    after_open_paren
-}
-
-// ============================================================================
-// Java & Kotlin Extractor
-// ============================================================================
-
-fn extract_java_kotlin(
-    sf: &SourceFile,
-    content: &str,
-    indirection: &IndirectionIndex,
-    out: &mut FileExtractions,
-) {
-    static RE_CLASS_DECL: OnceLock<Regex> = OnceLock::new();
-    static RE_VALUE_ANN: OnceLock<Regex> = OnceLock::new();
-    static RE_FIELD_NAME: OnceLock<Regex> = OnceLock::new();
-    static RE_CONFIG_PROPS: OnceLock<Regex> = OnceLock::new();
-    static RE_ENV_GET: OnceLock<Regex> = OnceLock::new();
-    static RE_TABLE_ANN: OnceLock<Regex> = OnceLock::new();
-    static RE_KAFKA_SEND: OnceLock<Regex> = OnceLock::new();
-    static RE_REST_TEMPLATE: OnceLock<Regex> = OnceLock::new();
-    static RE_WEBCLIENT_BASE: OnceLock<Regex> = OnceLock::new();
-    static RE_WEBCLIENT_URI: OnceLock<Regex> = OnceLock::new();
-    static RE_KTOR_ROUTE: OnceLock<Regex> = OnceLock::new();
-    static RE_KTOR_METHOD: OnceLock<Regex> = OnceLock::new();
-    static RE_JAVA_IMPLEMENTS: OnceLock<Regex> = OnceLock::new();
-    static RE_KT_IMPLEMENTS: OnceLock<Regex> = OnceLock::new();
-    static RE_SQL_QUOTED: OnceLock<Regex> = OnceLock::new();
-    static RE_JAXRS_PATH: OnceLock<Regex> = OnceLock::new();
-
-    let re_class_decl = RE_CLASS_DECL.get_or_init(|| {
-        Regex::new(r"\b(?:class|interface|object)\s+([A-Za-z_][A-Za-z0-9_]*)").unwrap()
-    });
-    let re_value_ann = RE_VALUE_ANN.get_or_init(|| {
-        Regex::new(r#"@Value\s*\(\s*"\\?\$\{([^}]+)\}""#).unwrap()
-    });
-    let re_field_name = RE_FIELD_NAME.get_or_init(|| {
-        Regex::new(r"\b(?:String|val|var)\s+([A-Za-z_][A-Za-z0-9_]*)").unwrap()
-    });
-    let re_config_props = RE_CONFIG_PROPS.get_or_init(|| {
-        Regex::new(r#"@ConfigurationProperties\s*\(\s*(?:prefix\s*=\s*|value\s*=\s*)?"([^"]+)""#).unwrap()
-    });
-    let re_env_get = RE_ENV_GET.get_or_init(|| {
-        Regex::new(r#"(?:System\.getenv|env\.getProperty|environment\.getProperty)\s*\(\s*"([^"]+)""#).unwrap()
-    });
-    let re_table_ann = RE_TABLE_ANN.get_or_init(|| {
-        Regex::new(r#"@Table\s*\(([^)]+)\)"#).unwrap()
-    });
-    let re_kafka_send = RE_KAFKA_SEND.get_or_init(|| {
-        Regex::new(r#"(?:([A-Za-z_][A-Za-z0-9_]*)\.)?(?:send|convertAndSend)\s*\(\s*([^,)]+)|(?:new\s+ProducerRecord(?:<[^>]*>)?|\bProducerRecord)\s*\(\s*([^,)]+)"#).unwrap()
-    });
-    static RE_JAVA_CONST_DEF: OnceLock<Regex> = OnceLock::new();
-    let re_java_const_def = RE_JAVA_CONST_DEF.get_or_init(|| {
-        Regex::new(r#"\b(?:static\s+final|final\s+static)\s+String\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*"([^"]+)""#).unwrap()
-    });
-    static RE_KT_CONST_DEF: OnceLock<Regex> = OnceLock::new();
-    let re_kt_const_def = RE_KT_CONST_DEF.get_or_init(|| {
-        Regex::new(r#"\bconst\s+val\s+([A-Za-z_][A-Za-z0-9_]*)(?:\s*:\s*String)?\s*=\s*"([^"]+)""#).unwrap()
-    });
-    let re_rest_template = RE_REST_TEMPLATE.get_or_init(|| {
-        Regex::new(r#"(?:restTemplate|RestTemplate)\.(?:getForObject|getForEntity|postForObject|postForEntity|exchange|put|delete)\s*\(\s*((?:[^(),]+|\([^()]*\))+)"#).unwrap()
-    });
-    let re_webclient_base = RE_WEBCLIENT_BASE.get_or_init(|| {
-        Regex::new(r#"\.baseUrl\s*\(\s*"([^"]+)""#).unwrap()
-    });
-    let re_webclient_uri = RE_WEBCLIENT_URI.get_or_init(|| {
-        Regex::new(r#"\.uri\s*\(\s*([^,)]+)"#).unwrap()
-    });
-    let re_ktor_route = RE_KTOR_ROUTE.get_or_init(|| {
-        Regex::new(r#"\broute\s*\(\s*"([^"]+)"\s*\)"#).unwrap()
-    });
-    let re_ktor_method = RE_KTOR_METHOD.get_or_init(|| {
-        Regex::new(r#"\b(get|post|put|delete|patch)\s*\(\s*"([^"]+)"\s*\)"#).unwrap()
-    });
-    let re_java_impl = RE_JAVA_IMPLEMENTS.get_or_init(|| {
-        Regex::new(r"\bclass\s+([A-Za-z_][A-Za-z0-9_]*)[^{]*\bimplements\s+([A-Za-z0-9_,\s<>]+)").unwrap()
-    });
-    let re_kt_impl = RE_KT_IMPLEMENTS.get_or_init(|| {
-        Regex::new(r"\bclass\s+([A-Za-z_][A-Za-z0-9_]*)(?:\([^)]*\))?\s*:\s*([A-Za-z_][A-Za-z0-9_]*)").unwrap()
-    });
-    let re_sql_quoted = RE_SQL_QUOTED.get_or_init(|| {
-        Regex::new(r#""([^"]*(?i)(?:SELECT|INSERT|UPDATE|DELETE)\s+[^"]+)""#).unwrap()
-    });
-    let re_jaxrs_path = RE_JAXRS_PATH.get_or_init(|| Regex::new(r"^@Path\s*\(").unwrap());
-
-    let lines: Vec<&str> = content.lines().collect();
-
-    // First pass: capture local `@Value("${key}") private String fieldName;` bindings & WebClient baseUrl
-    let mut local_vars: HashMap<String, LocalVar> = HashMap::new();
-    let mut webclient_base: Option<String> = None;
-
-    for (i, line) in lines.iter().enumerate() {
-        if let Some(caps) = re_webclient_base.captures(line) {
-            webclient_base = Some(caps.get(1).unwrap().as_str().to_string());
-        }
-        if let Some(caps) = re_value_ann.captures(line) {
-            let ph_inner = caps.get(1).unwrap().as_str().trim();
-            let ph = format!("${{{}}}", ph_inner);
-            if let Some((resolved, via)) = indirection.resolve_placeholder(&ph) {
-                // Find field name on same line or next line
-                for candidate in lines.iter().take((i + 3).min(lines.len())).skip(i) {
-                    if let Some(fc) = re_field_name.captures(candidate) {
-                        let fname = fc.get(1).unwrap().as_str().to_string();
-                        local_vars.insert(fname, LocalVar::exact(resolved.clone(), Some(via.clone())));
-                        break;
-                    }
-                }
-            }
-        }
-    }
-
-    // State for class-level prefix & FeignClient & Ktor route blocks
-    let mut pending_class_prefix: Option<(String, String, Option<String>)> = None; // (resolved, raw, via)
-    let mut pending_is_feign = false;
-    let mut active_class_prefix: Option<(String, String, Option<String>, i32)> = None; // (..., open_brace_depth)
-    let mut active_is_feign = false;
-    let mut current_class_name: Option<String> = None;
-    let mut ktor_prefixes: Vec<(String, i32)> = Vec::new();
-    let mut brace_depth: i32 = 0;
-
-    let mut i = 0;
-    while i < lines.len() {
-        let raw_line = lines[i];
-        let trimmed = raw_line.trim();
-        let line_no = i + 1;
-
-        // Skip single-line comments
-        if trimmed.starts_with("//") || trimmed.starts_with('*') || trimmed.starts_with("/*") {
-            i += 1;
-            continue;
-        }
-
-        // Check `@Value("${...}")`
-        if let Some(caps) = re_value_ann.captures(trimmed) {
-            let inner = caps.get(1).unwrap().as_str().trim();
-            let key = inner.split(':').next().unwrap_or(inner).trim();
-            out.hits.push(Hit {
-                role: Role::ConfigRead,
-                kind: ContractKind::Env,
-                anchor: key.to_string(),
-                raw_anchor: format!("${{{}}}", inner),
-                lang: sf.lang,
-                file: sf.display_path.clone(),
-                line: line_no,
-                symbol: None,
-                snippet: clean_snippet(trimmed),
-                via: None,
-            });
-        }
-
-        // Check `@ConfigurationProperties(prefix = "...")`
-        if let Some(caps) = re_config_props.captures(trimmed) {
-            let key = caps.get(1).unwrap().as_str().trim();
-            out.hits.push(Hit {
-                role: Role::ConfigRead,
-                kind: ContractKind::Env,
-                anchor: key.to_string(),
-                raw_anchor: key.to_string(),
-                lang: sf.lang,
-                file: sf.display_path.clone(),
-                line: line_no,
-                symbol: None,
-                snippet: clean_snippet(trimmed),
-                via: None,
-            });
-        }
-
-        // Check `System.getenv` / `env.getProperty`
-        for caps in re_env_get.captures_iter(trimmed) {
-            let key = caps.get(1).unwrap().as_str();
-            out.hits.push(Hit {
-                role: Role::ConfigRead,
-                kind: ContractKind::Env,
-                anchor: key.to_string(),
-                raw_anchor: key.to_string(),
-                lang: sf.lang,
-                file: sf.display_path.clone(),
-                line: line_no,
-                symbol: None,
-                snippet: clean_snippet(trimmed),
-                via: None,
-            });
-        }
-
-        // Check `@Table(name = "...", schema = "...")`
-        if let Some(caps) = re_table_ann.captures(trimmed) {
-            let args = caps.get(1).unwrap().as_str();
-            let name = extract_named_quoted(args, "name");
-            let schema = extract_named_quoted(args, "schema");
-            if let Some(tbl) = name {
-                let full = match schema {
-                    Some(sch) => format!("{}.{}", sch, tbl),
-                    None => tbl.clone(),
-                };
-                out.hits.push(Hit {
-                    role: Role::TableDef,
-                    kind: ContractKind::Table,
-                    anchor: normalize_table(&full),
-                    raw_anchor: full,
-                    lang: sf.lang,
-                    file: sf.display_path.clone(),
-                    line: line_no,
-                    symbol: None,
-                    snippet: clean_snippet(trimmed),
-                    via: None,
-                });
-            }
-        }
-
-        // Check `@FeignClient(...)`
-        if trimmed.starts_with("@FeignClient") {
-            let (ann, end_i) = collect_annotation(&lines, i);
-            pending_is_feign = true;
-            let path_args = extract_annotation_args(&ann, &["path"]);
-            if let Some(first_arg) = path_args.first() {
-                if let ResolvedExpr::Exact { value, raw, via } =
-                    resolve_expr(first_arg, sf, indirection, &local_vars, true)
-                {
-                    pending_class_prefix = Some((value, raw, via));
-                }
-            }
-            i = end_i + 1;
-            continue;
-        }
-
-        // Check Spring / JAX-RS route mapping annotations (match `^@Path\s*\(` so `@PathVariable` never matches!)
-        if trimmed.starts_with("@RequestMapping")
-            || trimmed.starts_with("@GetMapping")
-            || trimmed.starts_with("@PostMapping")
-            || trimmed.starts_with("@PutMapping")
-            || trimmed.starts_with("@DeleteMapping")
-            || trimmed.starts_with("@PatchMapping")
-            || re_jaxrs_path.is_match(trimmed)
-        {
-            let (ann, end_i) = collect_annotation(&lines, i);
-            let is_class_level = brace_depth == 0
-                || lookahead_is_class_decl(&lines, end_i + 1);
-
-            let path_args = extract_annotation_args(&ann, &["path", "value"]);
-
-            if is_class_level {
-                if let Some(first_arg) = path_args.first() {
-                    if let ResolvedExpr::Exact { value, raw, via } =
-                        resolve_expr(first_arg, sf, indirection, &local_vars, true)
-                    {
-                        pending_class_prefix = Some((value, raw, via));
-                    }
-                }
-            } else {
-                let role = if active_is_feign {
-                    Role::Call
-                } else {
-                    Role::Serve
-                };
-                let sym = find_next_method_name(&lines, end_i + 1, sf.lang);
-                let (cls_val, cls_raw, cls_via) = match &active_class_prefix {
-                    Some((v, r, via, _)) => (v.as_str(), Some(r.as_str()), via.clone()),
-                    None => ("", None, None),
-                };
-
-                let args_to_process: Vec<Option<&String>> = if path_args.is_empty() {
-                    vec![None]
-                } else {
-                    path_args.iter().map(Some).collect()
-                };
-
-                for arg_opt in args_to_process {
-                    match arg_opt {
-                        None => {
-                            if !cls_val.is_empty() {
-                                let norm = normalize_route(cls_val);
-                                let snippet = match cls_raw {
-                                    Some(cr) => format!("@RequestMapping(\"{}\") + {}", cr, clean_snippet(&ann)),
-                                    None => clean_snippet(&ann),
-                                };
-                                out.hits.push(Hit {
-                                    role,
-                                    kind: ContractKind::Route,
-                                    anchor: norm,
-                                    raw_anchor: cls_val.to_string(),
-                                    lang: sf.lang,
-                                    file: sf.display_path.clone(),
-                                    line: line_no,
-                                    symbol: sym.clone(),
-                                    snippet,
-                                    via: cls_via.clone(),
-                                });
-                            }
-                        }
-                        Some(arg_expr) => {
-                            match resolve_expr(arg_expr, sf, indirection, &local_vars, true) {
-                                ResolvedExpr::Exact { value, raw, via } => {
-                                    let joined = join_route_paths(cls_val, &value);
-                                    let norm = normalize_route(&joined);
-                                    let combined_via = match (&cls_via, via) {
-                                        (Some(a), Some(b)) => Some(format!("{}; {}", a, b)),
-                                        (Some(a), None) => Some(a.clone()),
-                                        (None, Some(b)) => Some(b),
-                                        (None, None) => None,
-                                    };
-                                    let snippet = match cls_raw {
-                                        Some(cr) => format!(
-                                            "@RequestMapping(\"{}\") + {}",
-                                            cr,
-                                            clean_snippet(&ann)
-                                        ),
-                                        None => clean_snippet(&ann),
-                                    };
-                                    out.hits.push(Hit {
-                                        role,
-                                        kind: ContractKind::Route,
-                                        anchor: norm,
-                                        raw_anchor: join_route_paths(cls_val, &raw),
-                                        lang: sf.lang,
-                                        file: sf.display_path.clone(),
-                                        line: line_no,
-                                        symbol: sym.clone(),
-                                        snippet,
-                                        via: combined_via,
-                                    });
-                                }
-                                ResolvedExpr::Dynamic { partial_route, reason } => {
-                                    out.unresolved.push(UnresolvedHit {
-                                        role_hint: role,
-                                        kind: ContractKind::Route,
-                                        partial_anchor: partial_route,
-                                        lang: sf.lang,
-                                        file: sf.display_path.clone(),
-                                        line: line_no,
-                                        reason,
-                                        snippet: clean_snippet(&ann),
-                                    });
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            i = end_i + 1;
-            continue;
-        }
-
-        // Check `@KafkaListener` / `@RabbitListener`
-        if trimmed.starts_with("@KafkaListener") || trimmed.starts_with("@RabbitListener") {
-            let (ann, end_i) = collect_annotation(&lines, i);
-            let sym = find_next_method_name(&lines, end_i + 1, sf.lang);
-            let args = extract_annotation_args(&ann, &["topics", "queues", "value"]);
-            for arg in args {
-                match resolve_expr(&arg, sf, indirection, &local_vars, false) {
-                    ResolvedExpr::Exact { value, raw, via } => {
-                        out.hits.push(Hit {
-                            role: Role::Consume,
-                            kind: ContractKind::Topic,
-                            anchor: value,
-                            raw_anchor: raw,
-                            lang: sf.lang,
-                            file: sf.display_path.clone(),
-                            line: line_no,
-                            symbol: sym.clone(),
-                            snippet: clean_snippet(&ann),
-                            via,
-                        });
-                    }
-                    ResolvedExpr::Dynamic { reason, .. } => {
-                        out.unresolved.push(UnresolvedHit {
-                            role_hint: Role::Consume,
-                            kind: ContractKind::Topic,
-                            partial_anchor: None,
-                            lang: sf.lang,
-                            file: sf.display_path.clone(),
-                            line: line_no,
-                            reason,
-                            snippet: clean_snippet(&ann),
-                        });
-                    }
-                }
-            }
-            i = end_i + 1;
-            continue;
-        }
-
-        // Check class/interface declaration (activates pending prefix & checks DI implements)
-        if re_class_decl.is_match(trimmed) {
-            if let Some(cls_caps) = re_class_decl.captures(trimmed) {
-                current_class_name = Some(cls_caps.get(1).unwrap().as_str().to_string());
-            }
-            if let Some((v, r, via)) = pending_class_prefix.take() {
-                active_class_prefix = Some((v, r, via, brace_depth));
-            }
-            if pending_is_feign {
-                active_is_feign = true;
-                pending_is_feign = false;
-            }
-
-            if let Some(caps) = re_java_impl.captures(trimmed) {
-                let impl_cls = caps.get(1).unwrap().as_str();
-                let ifaces = caps.get(2).unwrap().as_str();
-                for iface in ifaces.split(',') {
-                    let clean_iface = iface
-                        .trim()
-                        .split('<')
-                        .next()
-                        .unwrap_or("")
-                        .trim();
-                    if !clean_iface.is_empty() && !STD_SKIP_INTERFACES.contains(&clean_iface) {
-                        out.hits.push(Hit {
-                            role: Role::DiImpl,
-                            kind: ContractKind::Di,
-                            anchor: clean_iface.to_string(),
-                            raw_anchor: clean_iface.to_string(),
-                            lang: sf.lang,
-                            file: sf.display_path.clone(),
-                            line: line_no,
-                            symbol: Some(impl_cls.to_string()),
-                            snippet: clean_snippet(trimmed),
-                            via: None,
-                        });
-                    }
-                }
-            } else if sf.lang == Lang::Kotlin {
-                if let Some(caps) = re_kt_impl.captures(trimmed) {
-                    let impl_cls = caps.get(1).unwrap().as_str();
-                    let iface = caps.get(2).unwrap().as_str();
-                    if !STD_SKIP_INTERFACES.contains(&iface) {
-                        out.hits.push(Hit {
-                            role: Role::DiImpl,
-                            kind: ContractKind::Di,
-                            anchor: iface.to_string(),
-                            raw_anchor: iface.to_string(),
-                            lang: sf.lang,
-                            file: sf.display_path.clone(),
-                            line: line_no,
-                            symbol: Some(impl_cls.to_string()),
-                            snippet: clean_snippet(trimmed),
-                            via: None,
-                        });
-                    }
-                }
-            }
-        }
-
-        // Ktor routing (`route("/api/v1/orders") { get("/{id}") { ... } }`)
-        if sf.lang == Lang::Kotlin {
-            if let Some(caps) = re_ktor_route.captures(trimmed) {
-                let seg = caps.get(1).unwrap().as_str().to_string();
-                ktor_prefixes.push((seg, brace_depth));
-            }
-            if let Some(caps) = re_ktor_method.captures(trimmed) {
-                let m_start = caps.get(0).unwrap().start();
-                let preceded_by_dot = m_start > 0 && trimmed.as_bytes()[m_start - 1] == b'.';
-                let sub = caps.get(2).unwrap().as_str();
-                if !preceded_by_dot && is_valid_server_route_arg(sub, !ktor_prefixes.is_empty()) {
-                    let mut full = String::new();
-                    for (p, _) in &ktor_prefixes {
-                        full = join_route_paths(&full, p);
-                    }
-                    full = join_route_paths(&full, sub);
-                    out.hits.push(Hit {
-                        role: Role::Serve,
-                        kind: ContractKind::Route,
-                        anchor: normalize_route(&full),
-                        raw_anchor: full,
-                        lang: sf.lang,
-                        file: sf.display_path.clone(),
-                        line: line_no,
-                        symbol: None,
-                        snippet: clean_snippet(trimmed),
-                        via: None,
-                    });
-                }
-            }
-        }
-
-        // Constant definitions (`public static final String X = "value"` / Kotlin `const val X = "value"`)
-        let const_cap = re_java_const_def
-            .captures(trimmed)
-            .or_else(|| {
-                if sf.lang == Lang::Kotlin {
-                    re_kt_const_def.captures(trimmed)
-                } else {
-                    None
-                }
-            });
-        if let Some(caps) = const_cap {
-            let const_name = caps.get(1).unwrap().as_str();
-            let const_val = caps.get(2).unwrap().as_str();
-            if looks_like_contract_const_value(const_val) {
-                let anchor = match &current_class_name {
-                    Some(cls) => format!("{}.{}", cls, const_name),
-                    None => const_name.to_string(),
-                };
-                let display_val = mask_secret_value(&anchor, const_val);
-                let snippet = if is_secret_key(&anchor) {
-                    format!("{} = <redacted>", anchor)
-                } else {
-                    clean_snippet(trimmed)
-                };
-                out.hits.push(Hit {
-                    role: Role::ConfigDef,
-                    kind: ContractKind::Env,
-                    anchor,
-                    raw_anchor: display_val.to_string(),
-                    lang: sf.lang,
-                    file: sf.display_path.clone(),
-                    line: line_no,
-                    symbol: current_class_name.clone(),
-                    snippet,
-                    via: Some(format!("defines {}", display_val)),
-                });
-            }
-        }
-
-        // Kafka producer calls (generic `send(...)`, `convertAndSend(...)`, `ProducerRecord(...)`)
-        for caps in re_kafka_send.captures_iter(trimmed) {
-            let is_producer_record = caps.get(3).is_some();
-            let topic_arg = caps
-                .get(2)
-                .or_else(|| caps.get(3))
-                .map(|m| m.as_str().trim())
-                .unwrap_or("");
-            if topic_arg.is_empty() {
-                continue;
-            }
-            let receiver = caps.get(1).map(|m| m.as_str());
-            if let Some(recv) = receiver {
-                let recv_lower = recv.to_ascii_lowercase();
-                if matches!(
-                    recv_lower.as_str(),
-                    "http"
-                        | "httpclient"
-                        | "client"
-                        | "rest"
-                        | "response"
-                        | "resp"
-                        | "res"
-                        | "ws"
-                        | "websocket"
-                        | "socket"
-                        | "mail"
-                        | "email"
-                        | "mailsender"
-                        | "smtp"
-                        | "sms"
-                        | "notification"
-                        | "push"
-                        | "slack"
-                        | "writer"
-                        | "output"
-                        | "channel"
-                ) || recv_lower.contains("mail")
-                    || recv_lower.contains("http")
-                {
-                    continue;
-                }
-            }
-            let is_explicit_kafka = is_producer_record
-                || receiver
-                    .map(|r| {
-                        let rl = r.to_ascii_lowercase();
-                        rl.contains("kafka")
-                            || rl.contains("producer")
-                            || rl.contains("template")
-                            || rl.contains("rabbit")
-                            || rl.contains("amqp")
-                            || rl.contains("publisher")
-                    })
-                    .unwrap_or(false);
-
-            match resolve_expr(topic_arg, sf, indirection, &local_vars, false) {
-                ResolvedExpr::Exact { value, raw, via } => {
-                    let is_bare_send = receiver.is_none() && !is_producer_record;
-                    if is_bare_send && !is_explicit_kafka && via.is_none() && !looks_like_contract_const_value(&value) {
-                        continue;
-                    }
-                    if is_bare_send && value.starts_with('/') {
-                        continue;
-                    }
-                    out.hits.push(Hit {
-                        role: Role::Produce,
-                        kind: ContractKind::Topic,
-                        anchor: value,
-                        raw_anchor: raw,
-                        lang: sf.lang,
-                        file: sf.display_path.clone(),
-                        line: line_no,
-                        symbol: None,
-                        snippet: clean_snippet(trimmed),
-                        via,
-                    });
-                }
-                ResolvedExpr::Dynamic { partial_route, reason } => {
-                    if is_explicit_kafka {
-                        out.unresolved.push(UnresolvedHit {
-                            role_hint: Role::Produce,
-                            kind: ContractKind::Topic,
-                            partial_anchor: partial_route,
-                            lang: sf.lang,
-                            file: sf.display_path.clone(),
-                            line: line_no,
-                            reason,
-                            snippet: clean_snippet(trimmed),
-                        });
-                    }
-                }
-            }
-        }
-
-        // RestTemplate / WebClient HTTP calls
-        for caps in re_rest_template.captures_iter(trimmed) {
-            let url_arg = caps.get(1).unwrap().as_str().trim();
-            emit_http_call(url_arg, sf, line_no, trimmed, indirection, &local_vars, None, out);
-        }
-        for caps in re_webclient_uri.captures_iter(trimmed) {
-            let url_arg = caps.get(1).unwrap().as_str().trim();
-            emit_http_call(
-                url_arg,
-                sf,
-                line_no,
-                trimmed,
-                indirection,
-                &local_vars,
-                webclient_base.as_deref(),
-                out,
-            );
-        }
-
-        // Inline SQL queries (`@Query("SELECT ...")`, `jdbcTemplate.query("SELECT ...")`)
-        for caps in re_sql_quoted.captures_iter(trimmed) {
-            let sql_str = caps.get(1).unwrap().as_str();
-            extract_sql_queries_from_str(sql_str, sf, line_no, trimmed, out);
-        }
-
-        // Update brace depth
-        for ch in raw_line.chars() {
-            if ch == '{' {
-                brace_depth += 1;
-            } else if ch == '}' {
-                brace_depth = (brace_depth - 1).max(0);
-                if let Some((_, _, _, open_d)) = &active_class_prefix {
-                    if brace_depth <= *open_d {
-                        active_class_prefix = None;
-                        active_is_feign = false;
-                    }
-                }
-                while let Some((_, open_d)) = ktor_prefixes.last() {
-                    if brace_depth <= *open_d {
-                        ktor_prefixes.pop();
-                    } else {
-                        break;
-                    }
-                }
-            }
-        }
-
-        i += 1;
-    }
-}
-
-fn lookahead_is_class_decl(lines: &[&str], start_idx: usize) -> bool {
-    static RE_CLS: OnceLock<Regex> = OnceLock::new();
-    let re = RE_CLS.get_or_init(|| Regex::new(r"\b(?:class|interface|object|record)\s+").unwrap());
-    let end = (start_idx + 8).min(lines.len());
-    for line in &lines[start_idx..end] {
-        let t = line.trim();
-        if t.is_empty() || t.starts_with('@') || t.starts_with("//") {
-            continue;
-        }
-        return re.is_match(t);
-    }
-    false
-}
-
-fn extract_named_quoted(args: &str, name: &str) -> Option<String> {
-    static RE_NAMED_QUOTED: OnceLock<Regex> = OnceLock::new();
-    let re = RE_NAMED_QUOTED
-        .get_or_init(|| Regex::new(r#"\b([A-Za-z_][A-Za-z0-9_]*)\s*=\s*"([^"]+)""#).unwrap());
-    for caps in re.captures_iter(args) {
-        if caps.get(1).map(|m| m.as_str()) == Some(name) {
-            return caps.get(2).map(|m| m.as_str().to_string());
-        }
-    }
-    None
-}
-
-#[allow(clippy::too_many_arguments)]
-fn emit_http_call(
-    url_arg: &str,
-    sf: &SourceFile,
-    line_no: usize,
-    snippet: &str,
-    indirection: &IndirectionIndex,
-    local_vars: &HashMap<String, LocalVar>,
-    base_prefix: Option<&str>,
-    out: &mut FileExtractions,
-) {
-    emit_http_call_impl(
-        url_arg,
-        sf,
-        line_no,
-        snippet,
-        indirection,
-        local_vars,
-        base_prefix,
-        false,
-        out,
-    );
-}
-
-fn emit_go_http_call(
-    url_arg: &str,
-    sf: &SourceFile,
-    line_no: usize,
-    snippet: &str,
-    indirection: &IndirectionIndex,
-    local_vars: &HashMap<String, LocalVar>,
-    out: &mut FileExtractions,
-) {
-    emit_http_call_impl(
-        url_arg,
-        sf,
-        line_no,
-        snippet,
-        indirection,
-        local_vars,
-        None,
-        true,
-        out,
-    );
-}
-
-#[allow(clippy::too_many_arguments)]
-fn emit_http_call_impl(
-    url_arg: &str,
-    sf: &SourceFile,
-    line_no: usize,
-    snippet: &str,
-    indirection: &IndirectionIndex,
-    local_vars: &HashMap<String, LocalVar>,
-    base_prefix: Option<&str>,
-    promote_dynamic_base_concat: bool,
-    out: &mut FileExtractions,
-) {
-    match resolve_expr(url_arg, sf, indirection, local_vars, true) {
-        ResolvedExpr::Exact { value, raw, via } => {
-            let full = match base_prefix {
-                Some(bp) if !value.starts_with("http://") && !value.starts_with("https://") => {
-                    join_route_paths(bp, &value)
-                }
-                _ => value,
-            };
-            let trimmed_full = full.trim();
-            let (_, after_verb) = split_http_verb(trimmed_full);
-            let is_url_or_path = after_verb.starts_with('/')
-                || after_verb.starts_with("http://")
-                || after_verb.starts_with("https://")
-                || after_verb.starts_with("ws://")
-                || after_verb.starts_with("wss://");
-            if !is_url_or_path {
-                // Dynamic interpolation without leading `/` (e.g. `f"{BASE}{slug}/"`) -> unresolved
-                if trimmed_full.contains('/')
-                    && (trimmed_full.contains('{') || trimmed_full.contains("${"))
-                {
-                    let norm = normalize_route(trimmed_full);
-                    out.unresolved.push(UnresolvedHit {
-                        role_hint: Role::Call,
-                        kind: ContractKind::Route,
-                        partial_anchor: Some(norm),
-                        lang: sf.lang,
-                        file: sf.display_path.clone(),
-                        line: line_no,
-                        reason: format!("dynamic URL interpolation `{}`", raw),
-                        snippet: clean_snippet(snippet),
-                    });
-                }
-                return;
-            }
-            let norm = normalize_route(&full);
-            // An all-wildcard route (`/*`, `/*/*`, `/*/*/*`) has zero literal route segments
-            // and must be recorded as unresolved rather than a verified concrete `[CALL]`.
-            if norm.contains('*') && !route_has_literal_segment(&norm) {
-                out.unresolved.push(UnresolvedHit {
-                    role_hint: Role::Call,
-                    kind: ContractKind::Route,
-                    partial_anchor: Some(norm),
-                    lang: sf.lang,
-                    file: sf.display_path.clone(),
-                    line: line_no,
-                    reason: format!("all-wildcard dynamic URL `{}` (no literal route segments)", raw),
-                    snippet: clean_snippet(snippet),
-                });
-                return;
-            }
-            out.hits.push(Hit {
-                role: Role::Call,
-                kind: ContractKind::Route,
-                anchor: norm,
-                raw_anchor: raw,
-                lang: sf.lang,
-                file: sf.display_path.clone(),
-                line: line_no,
-                symbol: None,
-                snippet: clean_snippet(snippet),
-                via,
-            });
-        }
-        ResolvedExpr::Dynamic { partial_route, reason } => {
-            if promote_dynamic_base_concat && reason.starts_with("dynamic URL concatenation") {
-                if let Some(ref suf) = partial_route {
-                    if route_has_literal_segment(suf) {
-                        let base_via = reason
-                            .split('`')
-                            .nth(1)
-                            .map(|b| format!("base `{}`", b));
-                        out.hits.push(Hit {
-                            role: Role::Call,
-                            kind: ContractKind::Route,
-                            anchor: suf.clone(),
-                            raw_anchor: url_arg.to_string(),
-                            lang: sf.lang,
-                            file: sf.display_path.clone(),
-                            line: line_no,
-                            symbol: None,
-                            snippet: clean_snippet(snippet),
-                            via: base_via,
-                        });
-                        return;
-                    }
-                }
-            }
-            out.unresolved.push(UnresolvedHit {
-                role_hint: Role::Call,
-                kind: ContractKind::Route,
-                partial_anchor: partial_route,
-                lang: sf.lang,
-                file: sf.display_path.clone(),
-                line: line_no,
-                reason,
-                snippet: clean_snippet(snippet),
-            });
-        }
-    }
-}
-
-// ============================================================================
-// Python Extractor
-// ============================================================================
-
-fn extract_python(
-    sf: &SourceFile,
-    content: &str,
-    indirection: &IndirectionIndex,
-    out: &mut FileExtractions,
-) {
-    static RE_ROUTER_DEF: OnceLock<Regex> = OnceLock::new();
-    static RE_BP_DEF: OnceLock<Regex> = OnceLock::new();
-    static RE_ROUTE_DEC: OnceLock<Regex> = OnceLock::new();
-    static RE_DJANGO_PATH: OnceLock<Regex> = OnceLock::new();
-    static RE_HTTP_CALL: OnceLock<Regex> = OnceLock::new();
-    static RE_KAFKA_PRODUCE: OnceLock<Regex> = OnceLock::new();
-    static RE_KAFKA_CONSUME_CTOR: OnceLock<Regex> = OnceLock::new();
-    static RE_KAFKA_SUB: OnceLock<Regex> = OnceLock::new();
-    static RE_TOPICS_ASSIGN: OnceLock<Regex> = OnceLock::new();
-    static RE_TABLENAME: OnceLock<Regex> = OnceLock::new();
-    static RE_ENV_READ: OnceLock<Regex> = OnceLock::new();
-    static RE_PY_CLASS: OnceLock<Regex> = OnceLock::new();
-    static RE_SQL_LIT: OnceLock<Regex> = OnceLock::new();
-
-    let re_router = RE_ROUTER_DEF.get_or_init(|| {
-        Regex::new(r#"^([A-Za-z_][A-Za-z0-9_]*)\s*=\s*APIRouter\s*\([^)]*prefix\s*=\s*['"]([^'"]+)['"]"#).unwrap()
-    });
-    let re_bp = RE_BP_DEF.get_or_init(|| {
-        Regex::new(r#"^([A-Za-z_][A-Za-z0-9_]*)\s*=\s*Blueprint\s*\([^)]*url_prefix\s*=\s*['"]([^'"]+)['"]"#).unwrap()
-    });
-    let re_dec = RE_ROUTE_DEC.get_or_init(|| {
-        Regex::new(r#"^@([A-Za-z_][A-Za-z0-9_]*)\.(get|post|put|delete|patch|route|api_route)\s*\(\s*([^,)]+)"#).unwrap()
-    });
-    let re_django = RE_DJANGO_PATH.get_or_init(|| {
-        Regex::new(r#"\bpath\s*\(\s*['"]([^'"]+)['"]\s*,"#).unwrap()
-    });
-    let re_http = RE_HTTP_CALL.get_or_init(|| {
-        Regex::new(r#"\b(?:requests|httpx|client|session|http_client|aiohttp)\.(?:get|post|put|delete|patch)\s*\(\s*((?:[^(),]+|\([^()]*\))+)"#).unwrap()
-    });
-    let re_produce = RE_KAFKA_PRODUCE.get_or_init(|| {
-        Regex::new(r#"\bproducer\.(?:send|produce|send_and_wait)\s*\(\s*([^,)]+)"#).unwrap()
-    });
-    let re_consume_ctor = RE_KAFKA_CONSUME_CTOR.get_or_init(|| {
-        Regex::new(r#"\b(?:KafkaConsumer|AIOKafkaConsumer)\s*\("#).unwrap()
-    });
-    let re_sub = RE_KAFKA_SUB.get_or_init(|| {
-        Regex::new(r#"(?:([A-Za-z_][A-Za-z0-9_.]*)\.)?subscribe\s*\("#).unwrap()
-    });
-    let re_topics_assign = RE_TOPICS_ASSIGN.get_or_init(|| {
-        Regex::new(r#"^topics\s*=\s*\[([^\]]+)\]"#).unwrap()
-    });
-    let re_tablename = RE_TABLENAME.get_or_init(|| {
-        Regex::new(r#"__tablename__\s*=\s*['"]([^'"]+)['"]"#).unwrap()
-    });
-    let re_env = RE_ENV_READ.get_or_init(|| {
-        Regex::new(r#"(?:os\.environ(?:\.get)?\s*[\[\(]\s*|os\.getenv\s*\(\s*)['"]([^'"]+)['"]"#).unwrap()
-    });
-    let re_class = RE_PY_CLASS.get_or_init(|| {
-        Regex::new(r"^class\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(([^)]+)\)\s*:").unwrap()
-    });
-    let re_sql_lit = RE_SQL_LIT.get_or_init(|| {
-        Regex::new(r#"['"]([^'"]*(?i)(?:SELECT|INSERT|UPDATE|DELETE)\s+[^'"]+)['"]"#).unwrap()
-    });
-
-    let lines: Vec<&str> = content.lines().collect();
-    let mut router_prefixes: HashMap<String, String> = HashMap::new();
-    let mut local_vars: HashMap<String, LocalVar> = HashMap::new();
-
-    for (idx, raw_line) in lines.iter().enumerate() {
-        let trimmed = raw_line.trim();
-        let line_no = idx + 1;
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            continue;
-        }
-
-        if let Some(caps) = re_router.captures(trimmed) {
-            router_prefixes.insert(
-                caps.get(1).unwrap().as_str().to_string(),
-                caps.get(2).unwrap().as_str().to_string(),
-            );
-        } else if trimmed.contains("APIRouter") && has_unclosed_paren(trimmed) {
-            let (joined, _) = join_multiline_call(&lines, idx, 6);
-            if let Some(caps) = re_router.captures(&joined) {
-                router_prefixes.insert(
-                    caps.get(1).unwrap().as_str().to_string(),
-                    caps.get(2).unwrap().as_str().to_string(),
-                );
-            }
-        }
-        if let Some(caps) = re_bp.captures(trimmed) {
-            router_prefixes.insert(
-                caps.get(1).unwrap().as_str().to_string(),
-                caps.get(2).unwrap().as_str().to_string(),
-            );
-        } else if trimmed.contains("Blueprint") && has_unclosed_paren(trimmed) {
-            let (joined, _) = join_multiline_call(&lines, idx, 6);
-            if let Some(caps) = re_bp.captures(&joined) {
-                router_prefixes.insert(
-                    caps.get(1).unwrap().as_str().to_string(),
-                    caps.get(2).unwrap().as_str().to_string(),
-                );
-            }
-        }
-
-        // Track simple local string & dynamic f-string var assignments (for 1-hop resolution within file)
-        if let Some((lhs, rhs)) = trimmed.split_once('=') {
-            let lhs = lhs.trim();
-            let rhs = rhs.trim();
-            if !lhs.is_empty()
-                && !lhs.contains(' ')
-                && !lhs.contains('.')
-                && !lhs.contains('(')
-            {
-                if (rhs.starts_with('"') && rhs.ends_with('"') && rhs.len() >= 2)
-                    || (rhs.starts_with('\'') && rhs.ends_with('\'') && rhs.len() >= 2)
-                {
-                    let val = &rhs[1..rhs.len() - 1];
-                    local_vars.insert(lhs.to_string(), LocalVar::exact(val.to_string(), None));
-                } else if (rhs.starts_with("f\"") && rhs.ends_with('"'))
-                    || (rhs.starts_with("f'") && rhs.ends_with('\''))
-                {
-                    match resolve_expr(rhs, sf, indirection, &local_vars, true) {
-                        ResolvedExpr::Exact { value, via, .. }
-                            if value.starts_with('/')
-                                || value.starts_with("http://")
-                                || value.starts_with("https://") =>
-                        {
-                            local_vars.insert(lhs.to_string(), LocalVar::exact(value, via));
-                        }
-                        ResolvedExpr::Dynamic {
-                            partial_route,
-                            reason,
-                        } => {
-                            local_vars.insert(
-                                lhs.to_string(),
-                                LocalVar::DynamicRoute {
-                                    partial_route,
-                                    reason,
-                                },
-                            );
-                        }
-                        _ => {}
-                    }
-                }
-            }
-        }
-
-        // FastAPI / Flask decorators (single-line or multi-line `@router.post(\n "/path",\n)`)
-        let (dec_line, dec_end_idx): (Cow<'_, str>, usize) = if trimmed.starts_with('@') {
-            if re_dec.is_match(trimmed) {
-                (Cow::Borrowed(trimmed), idx)
-            } else if has_unclosed_paren(trimmed) {
-                let (joined, end_i) = join_multiline_call(&lines, idx, 6);
-                (Cow::Owned(joined), end_i)
-            } else {
-                (Cow::Borrowed(trimmed), idx)
-            }
-        } else {
-            (Cow::Borrowed(trimmed), idx)
-        };
-        if let Some(caps) = re_dec.captures(&dec_line) {
-            let obj = caps.get(1).unwrap().as_str();
-            if !is_non_route_receiver(obj) {
-                let path_expr = caps.get(3).unwrap().as_str().trim();
-                let sym = find_next_method_name(&lines, dec_end_idx + 1, Lang::Python);
-                let prefix = router_prefixes.get(obj).map(|s| s.as_str()).unwrap_or("");
-                match resolve_expr(path_expr, sf, indirection, &local_vars, true) {
-                    ResolvedExpr::Exact { value, raw, via } => {
-                        if is_valid_server_route_arg(&value, !prefix.is_empty()) {
-                            let full = join_route_paths(prefix, &value);
-                            let snippet = if !prefix.is_empty() {
-                                format!("prefix=\"{}\" + {}", prefix, clean_snippet(&dec_line))
-                            } else {
-                                clean_snippet(&dec_line)
-                            };
-                            out.hits.push(Hit {
-                                role: Role::Serve,
-                                kind: ContractKind::Route,
-                                anchor: normalize_route(&full),
-                                raw_anchor: join_route_paths(prefix, &raw),
-                                lang: Lang::Python,
-                                file: sf.display_path.clone(),
-                                line: line_no,
-                                symbol: sym,
-                                snippet,
-                                via,
-                            });
-                        }
-                    }
-                    ResolvedExpr::Dynamic { partial_route, reason } => {
-                        out.unresolved.push(UnresolvedHit {
-                            role_hint: Role::Serve,
-                            kind: ContractKind::Route,
-                            partial_anchor: partial_route,
-                            lang: Lang::Python,
-                            file: sf.display_path.clone(),
-                            line: line_no,
-                            reason,
-                            snippet: clean_snippet(&dec_line),
-                        });
-                    }
-                }
-            }
-        }
-
-        // Django path(...)
-        if let Some(caps) = re_django.captures(trimmed) {
-            let p = caps.get(1).unwrap().as_str();
-            out.hits.push(Hit {
-                role: Role::Serve,
-                kind: ContractKind::Route,
-                anchor: normalize_route(p),
-                raw_anchor: p.to_string(),
-                lang: Lang::Python,
-                file: sf.display_path.clone(),
-                line: line_no,
-                symbol: None,
-                snippet: clean_snippet(trimmed),
-                via: None,
-            });
-        }
-
-        // HTTP client calls (single-line or multi-line `requests.post(\n "http://...",\n)`)
-        let http_line: Cow<'_, str> = if re_http.is_match(trimmed) {
-            Cow::Borrowed(trimmed)
-        } else if has_unclosed_paren(trimmed)
-            && (trimmed.contains("requests.")
-                || trimmed.contains("httpx.")
-                || trimmed.contains("client.")
-                || trimmed.contains("session.")
-                || trimmed.contains("http_client.")
-                || trimmed.contains("aiohttp."))
-        {
-            Cow::Owned(join_multiline_call(&lines, idx, 6).0)
-        } else {
-            Cow::Borrowed(trimmed)
-        };
-        for caps in re_http.captures_iter(&http_line) {
-            let raw_arg = caps.get(1).unwrap().as_str().trim();
-            let url_arg = raw_arg
-                .strip_prefix("url")
-                .and_then(|rest| rest.trim_start().strip_prefix('='))
-                .map(|s| s.trim())
-                .unwrap_or(raw_arg);
-            emit_http_call(url_arg, sf, line_no, &http_line, indirection, &local_vars, None, out);
-        }
-
-        // Kafka produce
-        for caps in re_produce.captures_iter(trimmed) {
-            let arg = caps.get(1).unwrap().as_str().trim();
-            emit_topic_arg(arg, Role::Produce, sf, line_no, trimmed, indirection, &local_vars, out);
-        }
-
-        // Kafka consume ctor: KafkaConsumer("t1", "t2", ...) / AIOKafkaConsumer(...)
-        if let Some(m) = re_consume_ctor.find(trimmed) {
-            let window = if trimmed[m.end()..].contains(')') {
-                trimmed[m.end()..].to_string()
-            } else {
-                let joined = lines[idx..(idx + 6).min(lines.len())].join(" ");
-                joined.find('(').map(|p| joined[p + 1..].to_string()).unwrap_or_default()
-            };
-            let args_inner = strip_outer_call_args(&window);
-            for raw_arg in split_top_level_comma(args_inner) {
-                let arg = raw_arg.trim();
-                if arg.is_empty() {
-                    continue;
-                }
-                if arg.contains('=') {
-                    break;
-                }
-                emit_topic_arg(arg, Role::Consume, sf, line_no, trimmed, indirection, &local_vars, out);
-            }
-        }
-
-        // Generic subscribe(...) including `c.subscribe([...])`, `Consumer(...).subscribe([...])`, `subscribe(["..."])`
-        if let Some(caps) = re_sub.captures(trimmed) {
-            let full_match = caps.get(0).unwrap();
-            let receiver = caps.get(1).map(|m| m.as_str()).unwrap_or("");
-            let after_open = if trimmed[full_match.end()..].contains(')') {
-                trimmed[full_match.end()..].to_string()
-            } else {
-                let joined = lines[idx..(idx + 6).min(lines.len())].join(" ");
-                if let Some(pos) = joined.find("subscribe(") {
-                    joined[pos + "subscribe(".len()..].to_string()
-                } else {
-                    trimmed[full_match.end()..].to_string()
-                }
-            };
-            let args_inner = strip_outer_call_args(&after_open);
-            let first_arg = split_top_level_comma(args_inner)
-                .into_iter()
-                .next()
-                .unwrap_or_default();
-            let raw_arg = first_arg.trim();
-            let recv_lower = receiver.to_ascii_lowercase();
-            let is_kafka_recv = recv_lower.contains("consumer")
-                || recv_lower.contains("kafka")
-                || trimmed.contains("Consumer(")
-                || raw_arg.starts_with('[')
-                || raw_arg.starts_with('"')
-                || raw_arg.starts_with('\'');
-            if is_kafka_recv && !raw_arg.is_empty() {
-                if raw_arg.starts_with('[') && raw_arg.ends_with(']') {
-                    for item in split_array_or_single(raw_arg) {
-                        emit_topic_arg(&item, Role::Consume, sf, line_no, trimmed, indirection, &local_vars, out);
-                    }
-                } else {
-                    emit_topic_arg(raw_arg, Role::Consume, sf, line_no, trimmed, indirection, &local_vars, out);
-                }
-            }
-        }
-
-        // `topics = [variable]` dynamic topic list detection!
-        if let Some(caps) = re_topics_assign.captures(trimmed) {
-            let inner = caps.get(1).unwrap().as_str();
-            for item in split_top_level_comma(inner) {
-                let it = item.trim();
-                if it.is_empty() {
-                    continue;
-                }
-                if let ResolvedExpr::Dynamic { reason, .. } =
-                    resolve_expr(it, sf, indirection, &local_vars, false)
-                {
-                    out.unresolved.push(UnresolvedHit {
-                        role_hint: Role::Consume,
-                        kind: ContractKind::Topic,
-                        partial_anchor: None,
-                        lang: Lang::Python,
-                        file: sf.display_path.clone(),
-                        line: line_no,
-                        reason: format!("dynamic topic list: {}", reason),
-                        snippet: clean_snippet(trimmed),
-                    });
-                }
-            }
-        }
-
-        // SQLAlchemy __tablename__
-        if let Some(caps) = re_tablename.captures(trimmed) {
-            let tbl = caps.get(1).unwrap().as_str();
-            out.hits.push(Hit {
-                role: Role::TableDef,
-                kind: ContractKind::Table,
-                anchor: normalize_table(tbl),
-                raw_anchor: tbl.to_string(),
-                lang: Lang::Python,
-                file: sf.display_path.clone(),
-                line: line_no,
-                symbol: None,
-                snippet: clean_snippet(trimmed),
-                via: None,
-            });
-        }
-
-        // Env reads
-        for caps in re_env.captures_iter(trimmed) {
-            let key = caps.get(1).unwrap().as_str();
-            out.hits.push(Hit {
-                role: Role::ConfigRead,
-                kind: ContractKind::Env,
-                anchor: key.to_string(),
-                raw_anchor: key.to_string(),
-                lang: Lang::Python,
-                file: sf.display_path.clone(),
-                line: line_no,
-                symbol: None,
-                snippet: clean_snippet(trimmed),
-                via: None,
-            });
-        }
-
-        // DI / Subclassing
-        if let Some(caps) = re_class.captures(trimmed) {
-            let cls = caps.get(1).unwrap().as_str();
-            let bases = caps.get(2).unwrap().as_str();
-            for base in bases.split(',') {
-                let b = base.trim().split('[').next().unwrap_or("").trim();
-                if !b.is_empty() && !STD_SKIP_INTERFACES.contains(&b) {
-                    out.hits.push(Hit {
-                        role: Role::DiImpl,
-                        kind: ContractKind::Di,
-                        anchor: b.to_string(),
-                        raw_anchor: b.to_string(),
-                        lang: Lang::Python,
-                        file: sf.display_path.clone(),
-                        line: line_no,
-                        symbol: Some(cls.to_string()),
-                        snippet: clean_snippet(trimmed),
-                        via: None,
-                    });
-                }
-            }
-        }
-
-        // Inline SQL
-        for caps in re_sql_lit.captures_iter(trimmed) {
-            extract_sql_queries_from_str(caps.get(1).unwrap().as_str(), sf, line_no, trimmed, out);
-        }
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn emit_topic_arg(
-    arg: &str,
-    role: Role,
-    sf: &SourceFile,
-    line_no: usize,
-    snippet: &str,
-    indirection: &IndirectionIndex,
-    local_vars: &HashMap<String, LocalVar>,
-    out: &mut FileExtractions,
-) {
-    match resolve_expr(arg, sf, indirection, local_vars, false) {
-        ResolvedExpr::Exact { value, raw, via } => {
-            out.hits.push(Hit {
-                role,
-                kind: ContractKind::Topic,
-                anchor: value,
-                raw_anchor: raw,
-                lang: sf.lang,
-                file: sf.display_path.clone(),
-                line: line_no,
-                symbol: None,
-                snippet: clean_snippet(snippet),
-                via,
-            });
-        }
-        ResolvedExpr::Dynamic { partial_route, reason } => {
-            out.unresolved.push(UnresolvedHit {
-                role_hint: role,
-                kind: ContractKind::Topic,
-                partial_anchor: partial_route,
-                lang: sf.lang,
-                file: sf.display_path.clone(),
-                line: line_no,
-                reason,
-                snippet: clean_snippet(snippet),
-            });
-        }
-    }
-}
-
-// ============================================================================
-// TypeScript & JavaScript Extractor
-// ============================================================================
-
-fn extract_ts_js(
-    sf: &SourceFile,
-    content: &str,
-    indirection: &IndirectionIndex,
-    out: &mut FileExtractions,
-) {
-    static RE_APP_USE: OnceLock<Regex> = OnceLock::new();
-    static RE_EXPRESS_ROUTE: OnceLock<Regex> = OnceLock::new();
-    static RE_NEST_CTRL: OnceLock<Regex> = OnceLock::new();
-    static RE_NEST_METHOD: OnceLock<Regex> = OnceLock::new();
-    static RE_FETCH: OnceLock<Regex> = OnceLock::new();
-    static RE_AXIOS_CALL: OnceLock<Regex> = OnceLock::new();
-    static RE_AXIOS_CREATE: OnceLock<Regex> = OnceLock::new();
-    static RE_KAFKAJS_PRODUCE: OnceLock<Regex> = OnceLock::new();
-    static RE_KAFKAJS_SUB: OnceLock<Regex> = OnceLock::new();
-    static RE_JS_TOPICS_ARR: OnceLock<Regex> = OnceLock::new();
-    static RE_ENTITY_TABLE: OnceLock<Regex> = OnceLock::new();
-    static RE_ENV_DOT: OnceLock<Regex> = OnceLock::new();
-    static RE_ENV_BRACKET: OnceLock<Regex> = OnceLock::new();
-    static RE_TS_IMPL: OnceLock<Regex> = OnceLock::new();
-    static RE_SQL_LIT: OnceLock<Regex> = OnceLock::new();
-    static RE_NEXT_EXPORT: OnceLock<Regex> = OnceLock::new();
-
-    let re_app_use = RE_APP_USE.get_or_init(|| {
-        Regex::new(r#"\.use\s*\(\s*['"]([^'"]+)['"]\s*,\s*([A-Za-z_][A-Za-z0-9_]*)"#).unwrap()
-    });
-    let re_express = RE_EXPRESS_ROUTE.get_or_init(|| {
-        Regex::new(r#"\b([A-Za-z_][A-Za-z0-9_]*)\.(get|post|put|delete|patch|all)\s*\(\s*(['"`][^'"`]+['"`])(\s*,)?"#).unwrap()
-    });
-    let re_nest_ctrl = RE_NEST_CTRL.get_or_init(|| {
-        Regex::new(r#"@Controller\s*\(\s*['"]([^'"]+)['"]\s*\)"#).unwrap()
-    });
-    let re_nest_method = RE_NEST_METHOD.get_or_init(|| {
-        Regex::new(r#"@(Get|Post|Put|Delete|Patch)\s*\(\s*(?:['"]([^'"]*)['"])?\s*\)"#).unwrap()
-    });
-    let re_fetch = RE_FETCH.get_or_init(|| {
-        Regex::new(r#"\bfetch\s*\(\s*((?:[^(),]+|\([^()]*\))+)"#).unwrap()
-    });
-    let re_axios_call = RE_AXIOS_CALL.get_or_init(|| {
-        Regex::new(r#"\b(axios|api|client|http|httpClient|ky|got)\.(get|post|put|delete|patch)\s*(?:<[^>]*>)?\s*\(\s*((?:[^(),]+|\([^()]*\))+)"#).unwrap()
-    });
-    let re_axios_create = RE_AXIOS_CREATE.get_or_init(|| {
-        Regex::new(r#"(?:const|let|var)\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*axios\.create\s*\([^)]*baseURL\s*:\s*['"]([^'"]+)['"]"#).unwrap()
-    });
-    let re_kafka_produce = RE_KAFKAJS_PRODUCE.get_or_init(|| {
-        Regex::new(r#"producer\.send\s*\(\s*\{[^}]*topic\s*:\s*([^,}]+)"#).unwrap()
-    });
-    let re_kafka_sub = RE_KAFKAJS_SUB.get_or_init(|| {
-        Regex::new(r#"consumer\.subscribe\s*\(\s*\{[^}]*topics?\s*:\s*(\[[^\]]+\]|[^,}\s]+)"#).unwrap()
-    });
-    let re_js_topics_arr = RE_JS_TOPICS_ARR.get_or_init(|| {
-        Regex::new(r#"\btopics\s*[:=]\s*\[([^\]]+)\]"#).unwrap()
-    });
-    let re_entity = RE_ENTITY_TABLE.get_or_init(|| {
-        Regex::new(r#"(?:@Entity|pgTable|mysqlTable|sqliteTable)\s*\(\s*['"]([^'"]+)['"]"#).unwrap()
-    });
-    let re_env_dot = RE_ENV_DOT.get_or_init(|| {
-        Regex::new(r"\b(?:process\.env|import\.meta\.env)\.([A-Za-z_][A-Za-z0-9_]*)").unwrap()
-    });
-    let re_env_br = RE_ENV_BRACKET.get_or_init(|| {
-        Regex::new(r#"\bprocess\.env\s*\[\s*['"]([^'"]+)['"]\s*\]"#).unwrap()
-    });
-    let re_ts_impl = RE_TS_IMPL.get_or_init(|| {
-        Regex::new(r"\bclass\s+([A-Za-z_][A-Za-z0-9_]*)[^{]*\bimplements\s+([A-Za-z0-9_,\s<>]+)").unwrap()
-    });
-    let re_sql_lit = RE_SQL_LIT.get_or_init(|| {
-        Regex::new(r#"['"`]([^'"`]*(?i)(?:SELECT|INSERT|UPDATE|DELETE)\s+[^'"`]+)['"`]"#).unwrap()
-    });
-    let re_next_export = RE_NEXT_EXPORT.get_or_init(|| {
-        Regex::new(r"\bexport\s+(?:async\s+)?function\s+(GET|POST|PUT|DELETE|PATCH)\b|\bexport\s+default\b").unwrap()
-    });
-
-    let lines: Vec<&str> = content.lines().collect();
-    let mut router_prefixes: HashMap<String, String> = HashMap::new();
-    let mut client_base_urls: HashMap<String, String> = HashMap::new();
-    let mut local_vars: HashMap<String, LocalVar> = HashMap::new();
-
-    // Check Next.js App Router / Pages API file-based routes
-    if let Some(next_route) = derive_nextjs_api_route(&sf.display_path) {
-        for (idx, line) in lines.iter().enumerate() {
-            if let Some(caps) = re_next_export.captures(line) {
-                let sym = caps.get(1).map(|m| m.as_str().to_string());
-                out.hits.push(Hit {
-                    role: Role::Serve,
-                    kind: ContractKind::Route,
-                    anchor: normalize_route(&next_route),
-                    raw_anchor: next_route.clone(),
-                    lang: sf.lang,
-                    file: sf.display_path.clone(),
-                    line: idx + 1,
-                    symbol: sym,
-                    snippet: clean_snippet(line),
-                    via: Some("Next.js file route".to_string()),
-                });
-            }
-        }
-    }
-
-    // Pass 1: collect router prefixes (`app.use("/api/v1/orders", router)`), axios.create baseURLs
-    for (idx, line) in lines.iter().enumerate() {
-        let trimmed = line.trim();
-        if let Some(caps) = re_app_use.captures(trimmed) {
-            router_prefixes.insert(
-                caps.get(2).unwrap().as_str().to_string(),
-                caps.get(1).unwrap().as_str().to_string(),
-            );
-        }
-        if let Some(caps) = re_axios_create.captures(trimmed) {
-            client_base_urls.insert(
-                caps.get(1).unwrap().as_str().to_string(),
-                caps.get(2).unwrap().as_str().to_string(),
-            );
-        } else if trimmed.contains("axios.create(") && has_unclosed_paren(trimmed) {
-            let (joined, _) = join_multiline_call(&lines, idx, 6);
-            if let Some(caps) = re_axios_create.captures(&joined) {
-                client_base_urls.insert(
-                    caps.get(1).unwrap().as_str().to_string(),
-                    caps.get(2).unwrap().as_str().to_string(),
-                );
-            }
-        }
-    }
-
-    let mut nest_ctrl_prefix: Option<String> = None;
-
-    static RE_LOCAL_BINDING: OnceLock<Regex> = OnceLock::new();
-    let re_local_binding = RE_LOCAL_BINDING.get_or_init(|| {
-        Regex::new(r#"^(?:export\s+)?(?:const|let|var)\s+([A-Za-z_][A-Za-z0-9_]*)(?:\s*:\s*[^=]+)?\s*=\s*(.+?)\s*;?\s*$"#).unwrap()
-    });
-
-    static RE_FETCH_OPEN: OnceLock<Regex> = OnceLock::new();
-    let re_fetch_open = RE_FETCH_OPEN.get_or_init(|| Regex::new(r"\bfetch\s*\(").unwrap());
-
-    // Multi-line helper for KafkaJS `producer.send({\n topic: ... \n})`
-    let mut i = 0;
-    while i < lines.len() {
-        let raw_line = lines[i];
-        let trimmed = raw_line.trim();
-        let line_no = i + 1;
-        if trimmed.is_empty() || trimmed.starts_with("//") || trimmed.starts_with('*') {
-            i += 1;
-            continue;
-        }
-
-        // Local string, template literal (`const endpoint = `${getApiBase()}/orders/${action}``), or route concat binding
-        if let Some(caps) = re_local_binding.captures(trimmed) {
-            let var_name = caps.get(1).unwrap().as_str();
-            let rhs = caps.get(2).unwrap().as_str().trim();
-            if (rhs.starts_with('"') && rhs.ends_with('"') && rhs.len() >= 2)
-                || (rhs.starts_with('\'') && rhs.ends_with('\'') && rhs.len() >= 2)
-            {
-                local_vars.insert(
-                    var_name.to_string(),
-                    LocalVar::exact(rhs[1..rhs.len() - 1].to_string(), None),
-                );
-            } else if rhs.starts_with('`') && rhs.ends_with('`') && rhs.len() >= 2 {
-                if !rhs.contains("${") {
-                    local_vars.insert(
-                        var_name.to_string(),
-                        LocalVar::exact(rhs[1..rhs.len() - 1].to_string(), None),
-                    );
-                } else {
-                    match resolve_expr(rhs, sf, indirection, &local_vars, true) {
-                        ResolvedExpr::Exact { value, via, .. }
-                            if value.starts_with('/')
-                                || value.starts_with("http://")
-                                || value.starts_with("https://") =>
-                        {
-                            local_vars.insert(var_name.to_string(), LocalVar::exact(value, via));
-                        }
-                        ResolvedExpr::Dynamic {
-                            partial_route,
-                            reason,
-                        } => {
-                            local_vars.insert(
-                                var_name.to_string(),
-                                LocalVar::DynamicRoute {
-                                    partial_route,
-                                    reason,
-                                },
-                            );
-                        }
-                        _ => {}
-                    }
-                }
-            } else if rhs.contains('+') && rhs.contains('/') {
-                match resolve_expr(rhs, sf, indirection, &local_vars, true) {
-                    ResolvedExpr::Exact { value, via, .. }
-                        if value.starts_with('/')
-                            || value.starts_with("http://")
-                            || value.starts_with("https://") =>
-                    {
-                        local_vars.insert(var_name.to_string(), LocalVar::exact(value, via));
-                    }
-                    ResolvedExpr::Dynamic {
-                        partial_route: Some(pr),
-                        reason,
-                    } => {
-                        local_vars.insert(
-                            var_name.to_string(),
-                            LocalVar::DynamicRoute {
-                                partial_route: Some(pr),
-                                reason,
-                            },
-                        );
-                    }
-                    _ => {}
-                }
-            }
-        }
-
-        // NestJS @Controller + @Get/@Post...
-        if let Some(caps) = re_nest_ctrl.captures(trimmed) {
-            nest_ctrl_prefix = Some(caps.get(1).unwrap().as_str().to_string());
-        }
-        if let Some(caps) = re_nest_method.captures(trimmed) {
-            let sub = caps.get(2).map(|m| m.as_str()).unwrap_or("");
-            let prefix = nest_ctrl_prefix.as_deref().unwrap_or("");
-            let full = join_route_paths(prefix, sub);
-            let sym = find_next_method_name(&lines, i + 1, sf.lang);
-            out.hits.push(Hit {
-                role: Role::Serve,
-                kind: ContractKind::Route,
-                anchor: normalize_route(&full),
-                raw_anchor: full,
-                lang: sf.lang,
-                file: sf.display_path.clone(),
-                line: line_no,
-                symbol: sym,
-                snippet: if !prefix.is_empty() {
-                    format!("@Controller(\"{}\") + {}", prefix, clean_snippet(trimmed))
-                } else {
-                    clean_snippet(trimmed)
-                },
-                via: None,
-            });
-        }
-
-        // Express / Fastify / Hono routes (exclude HTTP clients, headers, maps, dicts, caches)
-        if let Some(caps) = re_express.captures(trimmed) {
-            let obj = caps.get(1).unwrap().as_str();
-            let has_comma = caps.get(4).is_some();
-            if !is_non_route_receiver(obj) && obj != "http" && has_comma {
-                let path_lit = caps.get(3).unwrap().as_str();
-                let inner = &path_lit[1..path_lit.len() - 1];
-                if is_valid_server_route_arg(inner, router_prefixes.contains_key(obj)) {
-                    let prefix = router_prefixes.get(obj).map(|s| s.as_str()).unwrap_or("");
-                    let full = join_route_paths(prefix, inner);
-                    out.hits.push(Hit {
-                        role: Role::Serve,
-                        kind: ContractKind::Route,
-                        anchor: normalize_route(&full),
-                        raw_anchor: full,
-                        lang: sf.lang,
-                        file: sf.display_path.clone(),
-                        line: line_no,
-                        symbol: None,
-                        snippet: clean_snippet(trimmed),
-                        via: None,
-                    });
-                }
-            }
-        }
-
-        // fetch(...) (single-line or multi-line `fetch(\n "/api/...",\n)`)
-        let fetch_line: Cow<'_, str> = if re_fetch.is_match(trimmed) {
-            Cow::Borrowed(trimmed)
-        } else if has_unclosed_paren(trimmed) && re_fetch_open.is_match(trimmed) {
-            Cow::Owned(join_multiline_call(&lines, i, 6).0)
-        } else {
-            Cow::Borrowed(trimmed)
-        };
-        for caps in re_fetch.captures_iter(&fetch_line) {
-            let url_arg = caps.get(1).unwrap().as_str().trim();
-            emit_http_call(url_arg, sf, line_no, &fetch_line, indirection, &local_vars, None, out);
-        }
-
-        // axios / api / client HTTP calls (single-line or multi-line `axios.post(\n "/api/...",\n)`)
-        let axios_line: Cow<'_, str> = if re_axios_call.is_match(trimmed) {
-            Cow::Borrowed(trimmed)
-        } else if has_unclosed_paren(trimmed)
-            && (trimmed.contains("axios.")
-                || trimmed.contains("api.")
-                || trimmed.contains("client.")
-                || trimmed.contains("http.")
-                || trimmed.contains("httpClient.")
-                || trimmed.contains("ky.")
-                || trimmed.contains("got."))
-        {
-            Cow::Owned(join_multiline_call(&lines, i, 6).0)
-        } else {
-            Cow::Borrowed(trimmed)
-        };
-        for caps in re_axios_call.captures_iter(&axios_line) {
-            let client_name = caps.get(1).unwrap().as_str();
-            let url_arg = caps.get(3).unwrap().as_str().trim();
-            let base = client_base_urls.get(client_name).map(|s| s.as_str());
-            emit_http_call(url_arg, sf, line_no, &axios_line, indirection, &local_vars, base, out);
-        }
-
-        // KafkaJS producer.send / consumer.subscribe (check window of 1..4 lines)
-        if trimmed.contains("producer.send(") {
-            let window = lines[i..(i + 4).min(lines.len())].join(" ");
-            if let Some(caps) = re_kafka_produce.captures(&window) {
-                let arg = caps.get(1).unwrap().as_str().trim();
-                emit_topic_arg(arg, Role::Produce, sf, line_no, trimmed, indirection, &local_vars, out);
-            }
-        }
-        if trimmed.contains("consumer.subscribe(") {
-            let window = lines[i..(i + 4).min(lines.len())].join(" ");
-            if let Some(caps) = re_kafka_sub.captures(&window) {
-                let arg = caps.get(1).unwrap().as_str().trim();
-                if arg.starts_with('[') && arg.ends_with(']') {
-                    for item in split_array_or_single(arg) {
-                        emit_topic_arg(&item, Role::Consume, sf, line_no, trimmed, indirection, &local_vars, out);
-                    }
-                } else {
-                    emit_topic_arg(arg, Role::Consume, sf, line_no, trimmed, indirection, &local_vars, out);
-                }
-            }
-        } else if let Some(caps) = re_js_topics_arr.captures(trimmed) {
-            let inner = caps.get(1).unwrap().as_str();
-            for item in split_top_level_comma(inner) {
-                let it = item.trim();
-                if it.is_empty() {
-                    continue;
-                }
-                if let ResolvedExpr::Dynamic { reason, .. } =
-                    resolve_expr(it, sf, indirection, &local_vars, false)
-                {
-                    out.unresolved.push(UnresolvedHit {
-                        role_hint: Role::Consume,
-                        kind: ContractKind::Topic,
-                        partial_anchor: None,
-                        lang: sf.lang,
-                        file: sf.display_path.clone(),
-                        line: line_no,
-                        reason: format!("dynamic topic list: {}", reason),
-                        snippet: clean_snippet(trimmed),
-                    });
-                }
-            }
-        }
-
-        // Table definitions (TypeORM / Drizzle)
-        if let Some(caps) = re_entity.captures(trimmed) {
-            let tbl = caps.get(1).unwrap().as_str();
-            out.hits.push(Hit {
-                role: Role::TableDef,
-                kind: ContractKind::Table,
-                anchor: normalize_table(tbl),
-                raw_anchor: tbl.to_string(),
-                lang: sf.lang,
-                file: sf.display_path.clone(),
-                line: line_no,
-                symbol: None,
-                snippet: clean_snippet(trimmed),
-                via: None,
-            });
-        }
-
-        // Env reads
-        for caps in re_env_dot.captures_iter(trimmed) {
-            let key = caps.get(1).unwrap().as_str();
-            out.hits.push(Hit {
-                role: Role::ConfigRead,
-                kind: ContractKind::Env,
-                anchor: key.to_string(),
-                raw_anchor: key.to_string(),
-                lang: sf.lang,
-                file: sf.display_path.clone(),
-                line: line_no,
-                symbol: None,
-                snippet: clean_snippet(trimmed),
-                via: None,
-            });
-        }
-        for caps in re_env_br.captures_iter(trimmed) {
-            let key = caps.get(1).unwrap().as_str();
-            out.hits.push(Hit {
-                role: Role::ConfigRead,
-                kind: ContractKind::Env,
-                anchor: key.to_string(),
-                raw_anchor: key.to_string(),
-                lang: sf.lang,
-                file: sf.display_path.clone(),
-                line: line_no,
-                symbol: None,
-                snippet: clean_snippet(trimmed),
-                via: None,
-            });
-        }
-
-        // DI implements
-        if let Some(caps) = re_ts_impl.captures(trimmed) {
-            let cls = caps.get(1).unwrap().as_str();
-            for iface in caps.get(2).unwrap().as_str().split(',') {
-                let clean = iface.trim().split('<').next().unwrap_or("").trim();
-                if !clean.is_empty() && !STD_SKIP_INTERFACES.contains(&clean) {
-                    out.hits.push(Hit {
-                        role: Role::DiImpl,
-                        kind: ContractKind::Di,
-                        anchor: clean.to_string(),
-                        raw_anchor: clean.to_string(),
-                        lang: sf.lang,
-                        file: sf.display_path.clone(),
-                        line: line_no,
-                        symbol: Some(cls.to_string()),
-                        snippet: clean_snippet(trimmed),
-                        via: None,
-                    });
-                }
-            }
-        }
-
-        // Inline SQL
-        for caps in re_sql_lit.captures_iter(trimmed) {
-            extract_sql_queries_from_str(caps.get(1).unwrap().as_str(), sf, line_no, trimmed, out);
-        }
-
-        i += 1;
-    }
-}
-
-fn derive_nextjs_api_route(display_path: &str) -> Option<String> {
-    let p = format!("/{}", display_path.replace('\\', "/").trim_start_matches('/'));
-    if let Some(idx) = p.find("/app/api/") {
-        let rest = &p[idx + 4..]; // starts with `/api/...`
-        if let Some(stripped) = rest
-            .strip_suffix("/route.ts")
-            .or_else(|| rest.strip_suffix("/route.tsx"))
-            .or_else(|| rest.strip_suffix("/route.js"))
-            .or_else(|| rest.strip_suffix("/route.jsx"))
-        {
-            return Some(stripped.to_string());
-        }
-    }
-    if let Some(idx) = p.find("/pages/api/") {
-        let rest = &p[idx + 6..]; // starts with `/api/...`
-        let without_ext = rest
-            .strip_suffix(".ts")
-            .or_else(|| rest.strip_suffix(".tsx"))
-            .or_else(|| rest.strip_suffix(".js"))
-            .or_else(|| rest.strip_suffix(".jsx"))?;
-        let cleaned = without_ext.strip_suffix("/index").unwrap_or(without_ext);
-        return Some(cleaned.to_string());
-    }
-    None
-}
-
-// ============================================================================
-// Go Extractor
-// ============================================================================
-
-fn extract_go(
-    sf: &SourceFile,
-    content: &str,
-    indirection: &IndirectionIndex,
-    out: &mut FileExtractions,
-) {
-    static RE_GROUP: OnceLock<Regex> = OnceLock::new();
-    static RE_ROUTE_CALL: OnceLock<Regex> = OnceLock::new();
-    static RE_HTTP_CLIENT: OnceLock<Regex> = OnceLock::new();
-    static RE_FMT_SPRINTF: OnceLock<Regex> = OnceLock::new();
-    static RE_GO_VAR_ASSIGN: OnceLock<Regex> = OnceLock::new();
-    static RE_GO_STR_ASSIGN: OnceLock<Regex> = OnceLock::new();
-    static RE_KAFKA_PRODUCE_OPEN: OnceLock<Regex> = OnceLock::new();
-    static RE_KAFKA_CONSUME_OPEN: OnceLock<Regex> = OnceLock::new();
-    static RE_KAFKA_TOPIC_FIELD: OnceLock<Regex> = OnceLock::new();
-    static RE_KAFKA_TOPICS_SLICE: OnceLock<Regex> = OnceLock::new();
-    static RE_SUB_TOPICS: OnceLock<Regex> = OnceLock::new();
-    static RE_TABLE_NAME: OnceLock<Regex> = OnceLock::new();
-    static RE_ENV_GO: OnceLock<Regex> = OnceLock::new();
-    static RE_SQL_GO: OnceLock<Regex> = OnceLock::new();
-
-    let re_group = RE_GROUP.get_or_init(|| {
-        Regex::new(r#"([A-Za-z_][A-Za-z0-9_]*)\s*:=\s*[A-Za-z_][A-Za-z0-9_]*\.Group\s*\(\s*"([^"]+)""#).unwrap()
-    });
-    let re_route = RE_ROUTE_CALL.get_or_init(|| {
-        Regex::new(r#"\b([A-Za-z_][A-Za-z0-9_]*)\.(HandleFunc|Handle|GET|POST|PUT|DELETE|PATCH|Get|Post|Put|Delete|Patch)\s*\(\s*"([^"]*)"(\s*,)?"#).unwrap()
-    });
-    let re_http_client = RE_HTTP_CLIENT.get_or_init(|| {
-        Regex::new(r#"\b([A-Za-z_][A-Za-z0-9_]*)\.(Get|Post|Head|PostForm|Do)\s*\("#).unwrap()
-    });
-    let re_fmt_sprintf = RE_FMT_SPRINTF.get_or_init(|| {
-        Regex::new(r#"\bfmt\.Sprintf\s*\(\s*"([^"]+)"(?:\s*,\s*([^,)]+))?"#).unwrap()
-    });
-    let re_var_assign = RE_GO_VAR_ASSIGN.get_or_init(|| {
-        Regex::new(r#"^\s*(?:var\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*:?=\s*(fmt\.Sprintf\s*\([^;]+)"#).unwrap()
-    });
-    let re_str_assign = RE_GO_STR_ASSIGN.get_or_init(|| {
-        Regex::new(r#"^\s*(?:const|var)?\s*([A-Za-z_][A-Za-z0-9_]*)(?:\s+string)?\s*:?=\s*"([^"]+)""#).unwrap()
-    });
-    let re_produce_open = RE_KAFKA_PRODUCE_OPEN.get_or_init(|| {
-        Regex::new(r"\b(?:kafka\.Writer|kafka\.Message|sarama\.ProducerMessage|ProducerConfig)\s*\{").unwrap()
-    });
-    let re_consume_open = RE_KAFKA_CONSUME_OPEN.get_or_init(|| {
-        Regex::new(r"\b(?:kafka\.ReaderConfig|kafka\.Reader|ConsumerConfig|ConsumerGroupConfig|ReaderConfig)\s*\{").unwrap()
-    });
-    let re_topic_field = RE_KAFKA_TOPIC_FIELD.get_or_init(|| {
-        Regex::new(r#"\bTopic\s*:\s*([^,}\s]+)"#).unwrap()
-    });
-    let re_topics_slice = RE_KAFKA_TOPICS_SLICE.get_or_init(|| {
-        Regex::new(r#"\bTopics\s*:\s*\[\]string\s*\{([^}]+)\}"#).unwrap()
-    });
-    let re_sub_topics = RE_SUB_TOPICS.get_or_init(|| {
-        Regex::new(r#"\bSubscribeTopics\s*\("#).unwrap()
-    });
-    let re_table_name = RE_TABLE_NAME.get_or_init(|| {
-        Regex::new(r#"TableName\s*\(\)\s*string\s*\{\s*return\s*"([^"]+)""#).unwrap()
-    });
-    let re_env_go = RE_ENV_GO.get_or_init(|| {
-        Regex::new(r#"\b(?:os\.Getenv|os\.LookupEnv|viper\.Get\w*)\s*\(\s*"([^"]+)""#).unwrap()
-    });
-    let re_sql_go = RE_SQL_GO.get_or_init(|| {
-        Regex::new(r#"["`]([^"`]*(?i)(?:SELECT|INSERT|UPDATE|DELETE)\s+[^"`]+)["`]"#).unwrap()
-    });
-    static RE_GO_CONCAT_ASSIGN: OnceLock<Regex> = OnceLock::new();
-    let re_ca = RE_GO_CONCAT_ASSIGN.get_or_init(|| {
-        Regex::new(r#"^\s*(?:var\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*:?=\s*(.+)$"#).unwrap()
-    });
-
-    let lines: Vec<&str> = content.lines().collect();
-    let mut group_prefixes: HashMap<String, String> = HashMap::new();
-    let mut local_vars: HashMap<String, LocalVar> = HashMap::new();
-    let mut kafka_role_stack: Vec<(Role, i32)> = Vec::new();
-    let mut brace_depth: i32 = 0;
-
-    for (idx, raw_line) in lines.iter().enumerate() {
-        let trimmed = raw_line.trim();
-        let line_no = idx + 1;
-        if trimmed.is_empty() || trimmed.starts_with("//") {
-            continue;
-        }
-
-        if let Some(caps) = re_group.captures(trimmed) {
-            group_prefixes.insert(
-                caps.get(1).unwrap().as_str().to_string(),
-                caps.get(2).unwrap().as_str().to_string(),
-            );
-        }
-
-        if let Some(caps) = re_str_assign.captures(trimmed) {
-            local_vars.insert(
-                caps.get(1).unwrap().as_str().to_string(),
-                LocalVar::exact(caps.get(2).unwrap().as_str().to_string(), None),
-            );
-        } else if trimmed.contains('+') && trimmed.contains('/') {
-            // Track local URL concatenation assignments like `u := baseURL + "/ingest"` for 1-hop HTTP calls
-            if let Some(caps) = re_ca.captures(trimmed) {
-                let var_name = caps.get(1).unwrap().as_str();
-                let rhs = caps.get(2).unwrap().as_str().trim();
-                match resolve_expr(rhs, sf, indirection, &local_vars, true) {
-                    ResolvedExpr::Exact { value, via, .. } if value.contains('/') => {
-                        local_vars.insert(var_name.to_string(), LocalVar::exact(value, via));
-                    }
-                    ResolvedExpr::Dynamic {
-                        partial_route: Some(suf),
-                        reason,
-                    } if reason.starts_with("dynamic URL concatenation")
-                        && route_has_literal_segment(&suf) =>
-                    {
-                        let base_via = reason.split('`').nth(1).map(|b| format!("base `{}`", b));
-                        local_vars.insert(var_name.to_string(), LocalVar::exact(suf, base_via));
-                    }
-                    _ => {}
-                }
-            }
-        }
-
-        // Track entering Kafka producer/consumer struct literals (supports multi-line structs of any length)
-        if re_produce_open.is_match(trimmed) {
-            kafka_role_stack.push((Role::Produce, brace_depth));
-        } else if re_consume_open.is_match(trimmed) {
-            kafka_role_stack.push((Role::Consume, brace_depth));
-        }
-
-        let mut line_handled_route = false;
-        if let Some(caps) = re_route.captures(trimmed) {
-            let obj = caps.get(1).unwrap().as_str();
-            let method = caps.get(2).unwrap().as_str();
-            let path = caps.get(3).unwrap().as_str();
-            let has_comma = caps.get(4).is_some();
-            let is_servemux_method = matches!(method, "HandleFunc" | "Handle");
-            let is_title_method = matches!(method, "Get" | "Post" | "Put" | "Delete" | "Patch");
-
-            let receiver_ok = is_servemux_method || !is_go_non_router_receiver(obj);
-            let arity_ok = !is_title_method || has_comma;
-            let path_ok = is_valid_server_route_arg(path, group_prefixes.contains_key(obj));
-
-            if receiver_ok && arity_ok && path_ok {
-                let prefix = group_prefixes.get(obj).map(|s| s.as_str()).unwrap_or("");
-                let full = join_route_paths(prefix, path);
-                let norm = normalize_route(&full);
-                line_handled_route = true;
-                out.hits.push(Hit {
-                    role: Role::Serve,
-                    kind: ContractKind::Route,
-                    anchor: norm,
-                    raw_anchor: if prefix.is_empty() {
-                        path.to_string()
-                    } else {
-                        full
-                    },
-                    lang: Lang::Go,
-                    file: sf.display_path.clone(),
-                    line: line_no,
-                    symbol: None,
-                    snippet: clean_snippet(trimmed),
-                    via: None,
-                });
-            }
-        }
-
-        let mut line_handled_http = false;
-        for caps in re_http_client.captures_iter(trimmed) {
-            let full_m = caps.get(0).unwrap();
-            let obj = caps.get(1).unwrap().as_str();
-            let method = caps.get(2).unwrap().as_str();
-            // Skip obvious non-HTTP-client getters (headers, query params, maps, dicts, caches, env, db)
-            let obj_lower = obj.to_ascii_lowercase();
-            let is_getter_receiver = is_non_route_receiver(obj)
-                && !matches!(obj_lower.as_str(), "client" | "httpclient" | "api");
-            if is_getter_receiver {
-                continue;
-            }
-            // If this line was already recognized as a server router registration (e.g. `r.Get("/users", handler)`), don't treat it as an HTTP client call
-            if line_handled_route && matches!(method, "Get" | "Post") {
-                continue;
-            }
-
-            let after_open = if trimmed[full_m.end()..].contains(')') {
-                trimmed[full_m.end()..].to_string()
-            } else {
-                let joined = lines[idx..(idx + 6).min(lines.len())].join(" ");
-                if let Some(pos) = joined.find(full_m.as_str()) {
-                    joined[pos + full_m.as_str().len()..].to_string()
-                } else {
-                    trimmed[full_m.end()..].to_string()
-                }
-            };
-            let args_slice = strip_outer_call_args(&after_open);
-            let args = split_top_level_comma(args_slice);
-            if args.is_empty() {
-                continue;
-            }
-
-            if method == "Do" {
-                if trimmed.contains("http.NewRequest") {
-                    continue;
-                }
-                // Only treat `<ident>.Do(...)` as a direct URL call if an argument is a URL literal or `<expr> + "/..."` concat
-                for raw_arg in &args {
-                    let a = raw_arg.trim();
-                    let is_url_expr = unquote_literal(a)
-                        .map(|s| s.starts_with("http://") || s.starts_with("https://"))
-                        .unwrap_or(false)
-                        || (a.contains('+') && a.contains('/'));
-                    if is_url_expr {
-                        line_handled_http = true;
-                        emit_go_http_call(a, sf, line_no, trimmed, indirection, &local_vars, out);
-                    }
-                }
-                continue;
-            }
-
-            let arg0 = args[0].trim();
-            let arg0_is_http_lit = unquote_literal(arg0)
-                .map(|s| s.starts_with("http://") || s.starts_with("https://"))
-                .unwrap_or(false);
-            let arg0_is_route_concat = arg0.contains('+')
-                && split_top_level_plus(arg0)
-                    .iter()
-                    .any(|p| unquote_literal(p.trim()).map(|s| s.contains('/')).unwrap_or(false));
-            let arg0_is_sprintf = arg0.starts_with("fmt.Sprintf(");
-            let looks_like_http_client = obj == "http"
-                || method == "PostForm"
-                || obj_lower.contains("http")
-                || obj_lower.contains("client")
-                || arg0_is_http_lit
-                || arg0_is_route_concat
-                || arg0_is_sprintf;
-
-            if looks_like_http_client && !arg0.is_empty() {
-                line_handled_http = true;
-                emit_go_http_call(arg0, sf, line_no, trimmed, indirection, &local_vars, out);
-            }
-        }
-        if trimmed.contains("http.NewRequest") {
-            // Handle NewRequest(method, url, body) vs NewRequestWithContext(ctx, method, url, body)
-            // (supports both single-line and multi-line calls)
-            if let Some(open) = trimmed.find("http.NewRequest") {
-                let is_ctx = trimmed[open..].starts_with("http.NewRequestWithContext");
-                if let Some(paren) = trimmed[open..].find('(') {
-                    let after_start = open + paren + 1;
-                    let after_open = if trimmed[after_start..].contains(')') {
-                        trimmed[after_start..].to_string()
-                    } else {
-                        let joined = lines[idx..(idx + 6).min(lines.len())].join(" ");
-                        let needle = if is_ctx {
-                            "http.NewRequestWithContext("
-                        } else {
-                            "http.NewRequest("
-                        };
-                        if let Some(pos) = joined.find(needle) {
-                            joined[pos + needle.len()..].to_string()
-                        } else {
-                            trimmed[after_start..].to_string()
-                        }
-                    };
-                    let args_slice = strip_outer_call_args(&after_open);
-                    let args = split_top_level_comma(args_slice);
-                    let url_idx = if is_ctx { 2 } else { 1 };
-                    if let Some(url_arg) = args.get(url_idx) {
-                        line_handled_http = true;
-                        emit_go_http_call(
-                            url_arg.trim(),
-                            sf,
-                            line_no,
-                            trimmed,
-                            indirection,
-                            &local_vars,
-                            out,
-                        );
-                    }
-                }
-            }
-        }
-
-        // Standalone Go HTTP URLs built with `fmt.Sprintf("%s/api/v1/orders/%s", baseURL, id)`
-        if !line_handled_http && trimmed.contains("fmt.Sprintf(") {
-            let assign_var = re_var_assign
-                .captures(trimmed)
-                .and_then(|c| c.get(1).map(|m| m.as_str().to_string()));
-            for caps in re_fmt_sprintf.captures_iter(trimmed) {
-                let fmt_str = caps.get(1).unwrap().as_str();
-                if is_go_sprintf_file_path(fmt_str) {
-                    continue;
-                }
-                let is_http_fmt = fmt_str.starts_with("http://")
-                    || fmt_str.starts_with("https://")
-                    || detect_dynamic_prefix_route(fmt_str)
-                        .map(|(_, suf)| {
-                            is_qualified_api_route(&suf)
-                                || assign_var
-                                    .as_deref()
-                                    .map(|v| {
-                                        let vl = v.to_ascii_lowercase();
-                                        vl.contains("url") || vl.contains("endpoint") || vl.contains("uri")
-                                    })
-                                    .unwrap_or(false)
-                        })
-                        .unwrap_or(false);
-                if is_http_fmt {
-                    let full_call = if let Some(start) = trimmed.find("fmt.Sprintf(") {
-                        let inner = strip_outer_call_args(&trimmed[start + "fmt.Sprintf(".len()..]);
-                        format!("fmt.Sprintf({})", inner)
-                    } else {
-                        caps.get(0).unwrap().as_str().to_string()
-                    };
-                    match resolve_expr(&full_call, sf, indirection, &local_vars, true) {
-                        ResolvedExpr::Exact { value, raw, via } => {
-                            let norm = normalize_route(&value);
-                            if norm.contains('*') && !route_has_literal_segment(&norm) {
-                                out.unresolved.push(UnresolvedHit {
-                                    role_hint: Role::Call,
-                                    kind: ContractKind::Route,
-                                    partial_anchor: Some(norm),
-                                    lang: Lang::Go,
-                                    file: sf.display_path.clone(),
-                                    line: line_no,
-                                    reason: format!(
-                                        "all-wildcard dynamic format URL `{}` (no literal route segments)",
-                                        raw
-                                    ),
-                                    snippet: clean_snippet(trimmed),
-                                });
-                            } else {
-                                if let Some(ref v) = assign_var {
-                                    local_vars.insert(v.clone(), LocalVar::exact(norm.clone(), via.clone()));
-                                }
-                                out.hits.push(Hit {
-                                    role: Role::Call,
-                                    kind: ContractKind::Route,
-                                    anchor: norm,
-                                    raw_anchor: raw,
-                                    lang: Lang::Go,
-                                    file: sf.display_path.clone(),
-                                    line: line_no,
-                                    symbol: None,
-                                    snippet: clean_snippet(trimmed),
-                                    via,
-                                });
-                            }
-                        }
-                        ResolvedExpr::Dynamic { partial_route, reason } => {
-                            out.unresolved.push(UnresolvedHit {
-                                role_hint: Role::Call,
-                                kind: ContractKind::Route,
-                                partial_anchor: partial_route,
-                                lang: Lang::Go,
-                                file: sf.display_path.clone(),
-                                line: line_no,
-                                reason,
-                                snippet: clean_snippet(trimmed),
-                            });
-                        }
-                    }
-                }
-            }
-        }
-
-        // Kafka Topic field (`Topic: "..."`) inside active Producer/Consumer struct OR standalone consumer config
-        let current_kafka_role = kafka_role_stack.last().map(|(r, _)| *r);
-        let inline_producer = re_produce_open.is_match(trimmed);
-        let inline_consumer = re_consume_open.is_match(trimmed);
-        if let Some(caps) = re_topic_field.captures(trimmed) {
-            let arg = caps.get(1).unwrap().as_str().trim();
-            let role = if inline_producer {
-                Role::Produce
-            } else if inline_consumer {
-                Role::Consume
-            } else if let Some(r) = current_kafka_role {
-                r
-            } else {
-                // Standalone `Topic: "..."` config defaults to CONSUME when it looks like a topic literal or const
-                Role::Consume
-            };
-            let is_contextual = inline_producer || inline_consumer || current_kafka_role.is_some();
-            if is_contextual || arg.starts_with('"') || arg.starts_with('`') || arg.starts_with("fmt.Sprintf(") {
-                emit_topic_arg(arg, role, sf, line_no, trimmed, indirection, &local_vars, out);
-            }
-        }
-
-        // `Topics: []string{"...", "..."}` (single or multi-line)
-        if trimmed.contains("Topics:") {
-            let window = if trimmed.contains('}') {
-                trimmed.to_string()
-            } else {
-                lines[idx..(idx + 8).min(lines.len())].join(" ")
-            };
-            if let Some(caps) = re_topics_slice.captures(&window) {
-                let role = if inline_producer {
-                    Role::Produce
-                } else {
-                    current_kafka_role.unwrap_or(Role::Consume)
-                };
-                for item in split_top_level_comma(caps.get(1).unwrap().as_str()) {
-                    let it = item.trim();
-                    if !it.is_empty() {
-                        emit_topic_arg(it, role, sf, line_no, trimmed, indirection, &local_vars, out);
-                    }
-                }
-            }
-        }
-
-        // `SubscribeTopics([]string{"...", "..."}, ...)` (single or multi-line, literal or variable)
-        if let Some(m) = re_sub_topics.find(trimmed) {
-            let after_open = if trimmed[m.end()..].contains(')') {
-                trimmed[m.end()..].to_string()
-            } else {
-                let joined = lines[idx..(idx + 8).min(lines.len())].join(" ");
-                if let Some(pos) = joined.find("SubscribeTopics(") {
-                    joined[pos + "SubscribeTopics(".len()..].to_string()
-                } else {
-                    trimmed[m.end()..].to_string()
-                }
-            };
-            let args_inner = strip_outer_call_args(&after_open);
-            let first_arg = split_top_level_comma(args_inner)
-                .into_iter()
-                .next()
-                .unwrap_or_default();
-            let first_trimmed = first_arg.trim();
-            if let (Some(open_b), Some(close_b)) = (first_trimmed.find('{'), first_trimmed.rfind('}')) {
-                if close_b > open_b {
-                    for item in split_top_level_comma(&first_trimmed[open_b + 1..close_b]) {
-                        let it = item.trim();
-                        if !it.is_empty() {
-                            emit_topic_arg(it, Role::Consume, sf, line_no, trimmed, indirection, &local_vars, out);
-                        }
-                    }
-                }
-            } else if !first_trimmed.is_empty() {
-                emit_topic_arg(first_trimmed, Role::Consume, sf, line_no, trimmed, indirection, &local_vars, out);
-            }
-        }
-
-        if let Some(caps) = re_table_name.captures(trimmed) {
-            let tbl = caps.get(1).unwrap().as_str();
-            out.hits.push(Hit {
-                role: Role::TableDef,
-                kind: ContractKind::Table,
-                anchor: normalize_table(tbl),
-                raw_anchor: tbl.to_string(),
-                lang: Lang::Go,
-                file: sf.display_path.clone(),
-                line: line_no,
-                symbol: None,
-                snippet: clean_snippet(trimmed),
-                via: None,
-            });
-        }
-
-        for caps in re_env_go.captures_iter(trimmed) {
-            let key = caps.get(1).unwrap().as_str();
-            out.hits.push(Hit {
-                role: Role::ConfigRead,
-                kind: ContractKind::Env,
-                anchor: key.to_string(),
-                raw_anchor: key.to_string(),
-                lang: Lang::Go,
-                file: sf.display_path.clone(),
-                line: line_no,
-                symbol: None,
-                snippet: clean_snippet(trimmed),
-                via: None,
-            });
-        }
-
-        for caps in re_sql_go.captures_iter(trimmed) {
-            extract_sql_queries_from_str(caps.get(1).unwrap().as_str(), sf, line_no, trimmed, out);
-        }
-
-        // Update brace depth and pop closed Kafka struct literals
-        for ch in raw_line.chars() {
-            if ch == '{' {
-                brace_depth += 1;
-            } else if ch == '}' {
-                brace_depth = (brace_depth - 1).max(0);
-                while let Some((_, open_d)) = kafka_role_stack.last() {
-                    if brace_depth <= *open_d {
-                        kafka_role_stack.pop();
-                    } else {
-                        break;
-                    }
-                }
-            }
-        }
-    }
-}
-
 fn is_go_sprintf_file_path(fmt_str: &str) -> bool {
     let lower = fmt_str.to_ascii_lowercase();
     [
@@ -3338,293 +1837,6 @@ fn is_go_sprintf_file_path(fmt_str: &str) -> bool {
     ]
     .iter()
     .any(|ext| lower.ends_with(ext))
-}
-
-// ============================================================================
-// Rust Extractor
-// ============================================================================
-
-fn extract_rust(
-    sf: &SourceFile,
-    content: &str,
-    indirection: &IndirectionIndex,
-    out: &mut FileExtractions,
-) {
-    static RE_AXUM_ROUTE: OnceLock<Regex> = OnceLock::new();
-    static RE_AXUM_NEST: OnceLock<Regex> = OnceLock::new();
-    static RE_ACTIX_ATTR: OnceLock<Regex> = OnceLock::new();
-    static RE_REQWEST: OnceLock<Regex> = OnceLock::new();
-    static RE_RDKAFKA_PROD: OnceLock<Regex> = OnceLock::new();
-    static RE_RDKAFKA_SUB: OnceLock<Regex> = OnceLock::new();
-    static RE_SEAORM_TBL: OnceLock<Regex> = OnceLock::new();
-    static RE_DIESEL_TBL: OnceLock<Regex> = OnceLock::new();
-    static RE_RS_ENV: OnceLock<Regex> = OnceLock::new();
-    static RE_RS_IMPL: OnceLock<Regex> = OnceLock::new();
-    static RE_SQL_RS: OnceLock<Regex> = OnceLock::new();
-
-    let re_axum_route = RE_AXUM_ROUTE.get_or_init(|| {
-        Regex::new(r#"\.route\s*\(\s*([^,)]+)"#).unwrap()
-    });
-    let re_axum_nest = RE_AXUM_NEST.get_or_init(|| {
-        Regex::new(r#"\.nest\s*\(\s*"([^"]+)"\s*,\s*([A-Za-z_][A-Za-z0-9_]*)"#).unwrap()
-    });
-    let re_actix = RE_ACTIX_ATTR.get_or_init(|| {
-        Regex::new(r#"#\[\s*(?:get|post|put|delete|patch)\s*\(\s*"([^"]+)"\s*\)\s*\]"#).unwrap()
-    });
-    let re_reqwest = RE_REQWEST.get_or_init(|| {
-        Regex::new(r#"\b(?:reqwest::get|(?:client|http_client)\.(?:get|post|put|delete|patch))\s*\(\s*((?:[^()]+|\([^()]*\))+)\)"#).unwrap()
-    });
-    let re_rdkafka_prod = RE_RDKAFKA_PROD.get_or_init(|| {
-        Regex::new(r#"\b(?:FutureRecord|BaseRecord)::to\s*\(\s*([^)]+)\)"#).unwrap()
-    });
-    let re_rdkafka_sub = RE_RDKAFKA_SUB.get_or_init(|| {
-        Regex::new(r#"\.subscribe\s*\(\s*&?\[([^\]]+)\]"#).unwrap()
-    });
-    let re_seaorm = RE_SEAORM_TBL.get_or_init(|| {
-        Regex::new(r#"table_name\s*=\s*"([^"]+)""#).unwrap()
-    });
-    let re_diesel = RE_DIESEL_TBL.get_or_init(|| {
-        Regex::new(r"\bdiesel::table!\s*\{\s*([A-Za-z_][A-Za-z0-9_]*)|\btable!\s*\{\s*([A-Za-z_][A-Za-z0-9_]*)").unwrap()
-    });
-    let re_env = RE_RS_ENV.get_or_init(|| {
-        Regex::new(r#"\b(?:std::env::var|env::var|env!|option_env!)\s*\(\s*"([^"]+)""#).unwrap()
-    });
-    let re_impl = RE_RS_IMPL.get_or_init(|| {
-        Regex::new(r"\bimpl(?:<[^>]*>)?\s+([A-Za-z_][A-Za-z0-9_]*)(?:<[^>]*>)?\s+for\s+([A-Za-z_][A-Za-z0-9_]*)").unwrap()
-    });
-    let re_sql_rs = RE_SQL_RS.get_or_init(|| {
-        Regex::new(r#""([^"]*(?i)(?:SELECT|INSERT|UPDATE|DELETE)\s+[^"]+)""#).unwrap()
-    });
-
-    let lines: Vec<&str> = content.lines().collect();
-    let local_vars: HashMap<String, LocalVar> = HashMap::new();
-
-    // Pass 1: find `.nest("/api/v1/orders", orders_router)` so routes built for `orders_router` get prefixed!
-    let mut nest_prefixes: HashMap<String, String> = HashMap::new();
-    for line in &lines {
-        if let Some(caps) = re_axum_nest.captures(line) {
-            nest_prefixes.insert(
-                caps.get(2).unwrap().as_str().to_string(),
-                caps.get(1).unwrap().as_str().to_string(),
-            );
-        }
-    }
-
-    let mut current_router_var: Option<String> = None;
-
-    for (idx, raw_line) in lines.iter().enumerate() {
-        let trimmed = raw_line.trim();
-        let line_no = idx + 1;
-        if trimmed.is_empty() || trimmed.starts_with("//") {
-            continue;
-        }
-
-        if let Some(rest) = trimmed.strip_prefix("let ") {
-            if let Some((var_part, rhs)) = rest.split_once('=') {
-                if rhs.contains("Router::new") {
-                    let var_name = var_part
-                        .trim()
-                        .trim_start_matches("mut ")
-                        .split(':')
-                        .next()
-                        .unwrap_or("")
-                        .trim();
-                    current_router_var = Some(var_name.to_string());
-                } else {
-                    current_router_var = None;
-                }
-            }
-        }
-
-        // Axum `.route(...)`
-        for caps in re_axum_route.captures_iter(trimmed) {
-            let arg = caps.get(1).unwrap().as_str().trim();
-            let prefix = current_router_var
-                .as_ref()
-                .and_then(|v| nest_prefixes.get(v))
-                .map(|s| s.as_str())
-                .unwrap_or("");
-            match resolve_expr(arg, sf, indirection, &local_vars, true) {
-                ResolvedExpr::Exact { value, raw, via } => {
-                    let full = join_route_paths(prefix, &value);
-                    out.hits.push(Hit {
-                        role: Role::Serve,
-                        kind: ContractKind::Route,
-                        anchor: normalize_route(&full),
-                        raw_anchor: join_route_paths(prefix, &raw),
-                        lang: Lang::Rust,
-                        file: sf.display_path.clone(),
-                        line: line_no,
-                        symbol: None,
-                        snippet: clean_snippet(trimmed),
-                        via,
-                    });
-                }
-                ResolvedExpr::Dynamic { partial_route, reason } => {
-                    out.unresolved.push(UnresolvedHit {
-                        role_hint: Role::Serve,
-                        kind: ContractKind::Route,
-                        partial_anchor: partial_route,
-                        lang: Lang::Rust,
-                        file: sf.display_path.clone(),
-                        line: line_no,
-                        reason,
-                        snippet: clean_snippet(trimmed),
-                    });
-                }
-            }
-        }
-
-        // Actix/Rocket #[get("/...")]
-        if let Some(caps) = re_actix.captures(trimmed) {
-            let path = caps.get(1).unwrap().as_str();
-            let sym = find_next_method_name(&lines, idx + 1, Lang::Rust);
-            out.hits.push(Hit {
-                role: Role::Serve,
-                kind: ContractKind::Route,
-                anchor: normalize_route(path),
-                raw_anchor: path.to_string(),
-                lang: Lang::Rust,
-                file: sf.display_path.clone(),
-                line: line_no,
-                symbol: sym,
-                snippet: clean_snippet(trimmed),
-                via: None,
-            });
-        }
-
-        // Reqwest calls
-        for caps in re_reqwest.captures_iter(trimmed) {
-            let arg = caps.get(1).unwrap().as_str().trim();
-            emit_http_call(arg, sf, line_no, trimmed, indirection, &local_vars, None, out);
-        }
-
-        // rdkafka produce / consume
-        for caps in re_rdkafka_prod.captures_iter(trimmed) {
-            let arg = caps.get(1).unwrap().as_str().trim();
-            emit_topic_arg(arg, Role::Produce, sf, line_no, trimmed, indirection, &local_vars, out);
-        }
-        if let Some(caps) = re_rdkafka_sub.captures(trimmed) {
-            for item in split_top_level_comma(caps.get(1).unwrap().as_str()) {
-                emit_topic_arg(item.trim(), Role::Consume, sf, line_no, trimmed, indirection, &local_vars, out);
-            }
-        }
-
-        // SeaORM / Diesel tables
-        if let Some(caps) = re_seaorm.captures(trimmed) {
-            let tbl = caps.get(1).unwrap().as_str();
-            out.hits.push(Hit {
-                role: Role::TableDef,
-                kind: ContractKind::Table,
-                anchor: normalize_table(tbl),
-                raw_anchor: tbl.to_string(),
-                lang: Lang::Rust,
-                file: sf.display_path.clone(),
-                line: line_no,
-                symbol: None,
-                snippet: clean_snippet(trimmed),
-                via: None,
-            });
-        }
-        if let Some(caps) = re_diesel.captures(trimmed) {
-            if let Some(m) = caps.get(1).or_else(|| caps.get(2)) {
-                let tbl = m.as_str();
-                out.hits.push(Hit {
-                    role: Role::TableDef,
-                    kind: ContractKind::Table,
-                    anchor: normalize_table(tbl),
-                    raw_anchor: tbl.to_string(),
-                    lang: Lang::Rust,
-                    file: sf.display_path.clone(),
-                    line: line_no,
-                    symbol: None,
-                    snippet: clean_snippet(trimmed),
-                    via: None,
-                });
-            }
-        }
-
-        // Env reads
-        for caps in re_env.captures_iter(trimmed) {
-            let key = caps.get(1).unwrap().as_str();
-            out.hits.push(Hit {
-                role: Role::ConfigRead,
-                kind: ContractKind::Env,
-                anchor: key.to_string(),
-                raw_anchor: key.to_string(),
-                lang: Lang::Rust,
-                file: sf.display_path.clone(),
-                line: line_no,
-                symbol: None,
-                snippet: clean_snippet(trimmed),
-                via: None,
-            });
-        }
-
-        // DI impl Trait for Struct
-        if let Some(caps) = re_impl.captures(trimmed) {
-            let tr = caps.get(1).unwrap().as_str();
-            let st = caps.get(2).unwrap().as_str();
-            if !STD_SKIP_INTERFACES.contains(&tr) {
-                out.hits.push(Hit {
-                    role: Role::DiImpl,
-                    kind: ContractKind::Di,
-                    anchor: tr.to_string(),
-                    raw_anchor: tr.to_string(),
-                    lang: Lang::Rust,
-                    file: sf.display_path.clone(),
-                    line: line_no,
-                    symbol: Some(st.to_string()),
-                    snippet: clean_snippet(trimmed),
-                    via: None,
-                });
-            }
-        }
-
-        // Inline SQL
-        for caps in re_sql_rs.captures_iter(trimmed) {
-            extract_sql_queries_from_str(caps.get(1).unwrap().as_str(), sf, line_no, trimmed, out);
-        }
-    }
-}
-
-// ============================================================================
-// SQL Extractor
-// ============================================================================
-
-fn extract_sql(sf: &SourceFile, content: &str, out: &mut FileExtractions) {
-    // Process statement-by-statement while preserving exact line numbers
-    let lines: Vec<&str> = content.lines().collect();
-    let mut stmt = String::new();
-    let mut stmt_start_line = 1usize;
-
-    for (idx, raw_line) in lines.iter().enumerate() {
-        let line_no = idx + 1;
-        let trimmed = raw_line.trim();
-        if trimmed.is_empty() || trimmed.starts_with("--") {
-            continue;
-        }
-        // Check line-level CREATE TABLE first for exact line number
-        extract_sql_ddl_from_str(trimmed, sf, line_no, trimmed, out);
-
-        if stmt.is_empty() {
-            stmt_start_line = line_no;
-        }
-        stmt.push(' ');
-        stmt.push_str(trimmed);
-
-        if trimmed.contains(';') {
-            if !stmt.to_ascii_uppercase().contains("CREATE TABLE")
-                && !stmt.to_ascii_uppercase().contains("CREATE TEMP")
-            {
-                extract_sql_queries_from_str(&stmt, sf, stmt_start_line, &stmt, out);
-            }
-            stmt.clear();
-        }
-    }
-    if !stmt.is_empty() && !stmt.to_ascii_uppercase().contains("CREATE TABLE") {
-        extract_sql_queries_from_str(&stmt, sf, stmt_start_line, &stmt, out);
-    }
 }
 
 // ============================================================================
@@ -3688,44 +1900,58 @@ fn extract_json(sf: &SourceFile, content: &str, out: &mut FileExtractions) {
                 .or_else(|| find_json_key_line(content, "table.whitelist"))
                 .unwrap_or(1);
 
-            for raw_tbl in table_list.split(',') {
-                let t = raw_tbl.trim();
-                if t.is_empty() {
-                    continue;
-                }
-                let norm_tbl = normalize_table(t);
-                out.hits.push(Hit {
-                    role: Role::Cdc,
-                    kind: ContractKind::Table,
-                    anchor: norm_tbl,
-                    raw_anchor: t.to_string(),
-                    lang: Lang::Json,
-                    file: sf.display_path.clone(),
-                    line,
-                    symbol: connector_name.clone(),
-                    snippet: format!("table.include.list: {}", t),
-                    via: None,
-                });
-
-                if let Some(prefix) = topic_prefix {
-                    let cdc_topic = format!("{}.{}", prefix, t);
-                    out.hits.push(Hit {
-                        role: Role::Cdc,
-                        kind: ContractKind::Topic,
-                        anchor: cdc_topic.clone(),
-                        raw_anchor: cdc_topic,
+            for raw_tbl in table_list
+                .split(',')
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+            {
+                let snippet = format!("table.include.list: {}", raw_tbl);
+                // Entries are regular expressions: `public\\.orders` is a plain name, `public\\.log_.*` is not.
+                let name = raw_tbl.replace("\\.", ".");
+                if name.contains(['*', '+', '?', '(', '[', '|', '^', '$', '\\']) {
+                    out.unresolved.push(UnresolvedHit {
+                        role_hint: Role::Cdc,
+                        kind: ContractKind::Table,
+                        partial_anchor: Some(normalize_table(
+                            &re!(r"\(.*\)|\[[^\]]*\][*+?]?|\\\w[*+?]?|\.?[*+?]")
+                                .replace_all(&name, "*"),
+                        )),
                         lang: Lang::Json,
                         file: sf.display_path.clone(),
                         line,
-                        symbol: connector_name.clone(),
-                        snippet: format!("topic.prefix ({}) + table ({})", prefix, t),
-                        via: Some("Debezium CDC topic".to_string()),
+                        reason: format!("regex table include `{}`", raw_tbl),
+                        snippet,
                     });
+                    continue;
+                }
+                let mut h = new_hit(
+                    sf,
+                    Role::Cdc,
+                    ContractKind::Table,
+                    &normalize_table(&name),
+                    line,
+                    &snippet,
+                );
+                h.raw_anchor = raw_tbl.to_string();
+                h.symbol = connector_name.clone();
+                out.hits.push(h);
+
+                if let Some(prefix) = topic_prefix {
+                    let topic = format!("{}.{}", prefix, name);
+                    let snippet = format!("topic.prefix ({}) + table ({})", prefix, name);
+                    let mut h = new_hit(sf, Role::Cdc, ContractKind::Topic, &topic, line, &snippet);
+                    h.symbol = connector_name.clone();
+                    h.via = Some("Debezium CDC topic".to_string());
+                    out.hits.push(h);
                 }
             }
         }
     }
 
+    // `topics` is an ordinary word; only a connector config makes it a Kafka topic list.
+    if connector_class.is_empty() {
+        return;
+    }
     // Kafka Connect sink/source `topics`
     if let Some(topics_str) = cfg_obj.get("topics").and_then(|v| v.as_str()) {
         let line = find_json_key_line(content, "topics").unwrap_or(1);
@@ -3745,6 +1971,7 @@ fn extract_json(sf: &SourceFile, content: &str, out: &mut FileExtractions) {
                 symbol: connector_name.clone(),
                 snippet: format!("topics: {}", t),
                 via: None,
+                host: None,
             });
         }
     }
@@ -3774,66 +2001,166 @@ fn find_json_key_line(content: &str, key: &str) -> Option<usize> {
 }
 
 // ============================================================================
+// SQL Extractor
+// ============================================================================
+
+fn extract_sql(sf: &SourceFile, content: &str, out: &mut FileExtractions) {
+    let lines: Vec<&str> = content.lines().collect();
+    let starts: Vec<usize> = std::iter::once(0)
+        .chain(
+            content
+                .bytes()
+                .enumerate()
+                .filter(|(_, b)| *b == b'\n')
+                .map(|(i, _)| i + 1),
+        )
+        .collect();
+    for r in sql::table_refs(content) {
+        let line = starts.partition_point(|&s| s <= r.start);
+        let snippet = lines.get(line - 1).copied().unwrap_or("");
+        // Migration placeholders: `${schema}.lamps` still names the table.
+        let name = re!(r"\$\{[^}]*\}|\$\([^)]*\)|\{\{.*?\}\}").replace_all(&r.name, "*");
+        let name = known_table_parts(&name);
+        if name.contains('*') || name.is_empty() {
+            out.unresolved.push(UnresolvedHit {
+                role_hint: r.role,
+                kind: ContractKind::Table,
+                partial_anchor: re!(r#"\bref\(\s*['"](\w+)"#)
+                    .captures(&r.name)
+                    .map(|c| normalize_table(&c[1]))
+                    .or_else(|| (!name.is_empty()).then(|| normalize_table(&name))),
+                lang: sf.lang,
+                file: sf.display_path.clone(),
+                line,
+                reason: "interpolated table name".to_string(),
+                snippet: clean_snippet(snippet),
+            });
+            continue;
+        }
+        let anchor = normalize_table(&name);
+        let mut h = new_hit(sf, r.role, ContractKind::Table, &anchor, line, snippet);
+        h.raw_anchor = r.name;
+        out.hits.push(h);
+    }
+}
+
+/// `*.lamps` -> `lamps`: an unknown schema does not hide the table.
+fn known_table_parts(name: &str) -> String {
+    let parts: Vec<&str> = name
+        .split('.')
+        .skip_while(|p| p.trim_matches('*').is_empty())
+        .collect();
+    parts.join(".")
+}
+
+// ============================================================================
 // Config Files Extractor (YAML, Docker Compose, Properties, .env, Dockerfile, TOML)
 // ============================================================================
 
-fn extract_config_file(
-    sf: &SourceFile,
-    content: &str,
-    _indirection: &IndirectionIndex,
-    out: &mut FileExtractions,
-) {
-    static RE_PH: OnceLock<Regex> = OnceLock::new();
-    let re_ph = RE_PH.get_or_init(|| Regex::new(r"\$\{([^}]+)\}").unwrap());
-
+fn extract_config_file(sf: &SourceFile, content: &str, out: &mut FileExtractions) {
     // Build a file-local IndirectionIndex to reuse exact line-numbered config extraction!
     let mut local_idx = IndirectionIndex::default();
     local_idx.index_file(sf, content);
-
-    let mut entries: Vec<_> = local_idx
-        .config_by_key
-        .into_values()
-        .flatten()
-        .collect();
+    let mut entries: Vec<_> = local_idx.config_by_key.values().flatten().collect();
     entries.sort_by_key(|e| e.line);
 
-    for entry in entries {
-        let display_val = mask_secret_value(&entry.key, &entry.value);
-        out.hits.push(Hit {
-            role: Role::ConfigDef,
-            kind: ContractKind::Env,
-            anchor: entry.key.clone(),
-            raw_anchor: entry.key.clone(),
-            lang: sf.lang,
-            file: sf.display_path.clone(),
-            line: entry.line,
-            symbol: None,
-            snippet: clean_snippet(&format!("{} = {}", entry.key, display_val)),
-            via: None,
-        });
-
-        // Also detect `${ENV_VAR}` references inside config values as `[CONFIG_READ]`
-        for caps in re_ph.captures_iter(&entry.value) {
-            let inner = caps.get(1).unwrap().as_str().trim();
-            let ref_key = inner
-                .split(':')
-                .next()
-                .unwrap_or(inner)
-                .trim();
-            if !ref_key.is_empty() && ref_key != entry.key {
-                out.hits.push(Hit {
-                    role: Role::ConfigRead,
-                    kind: ContractKind::Env,
-                    anchor: ref_key.to_string(),
-                    raw_anchor: format!("${{{}}}", inner),
-                    lang: sf.lang,
-                    file: sf.display_path.clone(),
-                    line: entry.line,
-                    symbol: None,
-                    snippet: clean_snippet(&format!("{} = {}", entry.key, display_val)),
-                    via: None,
-                });
+    // (line, snippet, text that may contain `${VAR}`)
+    let mut texts: Vec<(usize, String, String)> = Vec::new();
+    for entry in &entries {
+        let shown = format!(
+            "{} = {}",
+            entry.key,
+            local_idx.shown_value(entry)
+        );
+        out.hits.push(new_hit(
+            sf,
+            Role::ConfigDef,
+            ContractKind::Env,
+            &entry.key,
+            entry.line,
+            &shown,
+        ));
+        texts.push((entry.line, shown, entry.value.clone()));
+    }
+    let mut by_line: HashMap<usize, Vec<&str>> = HashMap::new();
+    for e in &entries {
+        by_line.entry(e.line).or_default().push(&e.key);
+    }
+    let numbered = || {
+        content
+            .lines()
+            .enumerate()
+            .map(|(i, l)| (i + 1, l.trim()))
+            .filter(|(_, l)| !l.starts_with('#'))
+    };
+    if is_compose_path(&sf.display_path) {
+        for (line, l) in numbered().filter(|(_, l)| l.starts_with('-')) {
+            texts.push((line, l.to_string(), l.to_string()));
+            // `- LAMP_MODE`: passed through from the host environment
+            let item = l.trim_start_matches('-').trim();
+            if by_line
+                .get(&line)
+                .is_some_and(|keys| keys.contains(&item))
+            {
+                out.hits.push(new_hit(
+                    sf,
+                    Role::ConfigRead,
+                    ContractKind::Env,
+                    item,
+                    line,
+                    l,
+                ));
             }
         }
     }
+    if sf.lang == Lang::Dockerfile {
+        for (line, l) in numbered() {
+            for caps in re!(r"\$\{?([A-Za-z_]\w*)").captures_iter(l) {
+                if entries.iter().any(|e| e.key == caps[1] && e.line != line) {
+                    out.hits.push(new_hit(
+                        sf,
+                        Role::ConfigRead,
+                        ContractKind::Env,
+                        &caps[1],
+                        line,
+                        l,
+                    ));
+                }
+            }
+        }
+    }
+
+    for (line, snippet, text) in texts {
+        for (key, raw) in placeholder_keys(&text) {
+            let mut h = new_hit(
+                sf,
+                Role::ConfigRead,
+                ContractKind::Env,
+                &key,
+                line,
+                &snippet,
+            );
+            h.raw_anchor = raw;
+            out.hits.push(h);
+        }
+    }
+}
+
+/// Keys read by `${KEY}`, `${KEY:-default}`, `${spring.key:default}` and `${{ secrets.KEY }}`, with their raw form.
+fn placeholder_keys(text: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for caps in re!(r"\$\{\{(.*?)\}\}").captures_iter(text) {
+        for m in re!(r"\b(?:secrets|vars|env)\.([A-Za-z_]\w*)").captures_iter(&caps[1]) {
+            out.push((m[1].to_string(), format!("${{{{ {} }}}}", &m[0])));
+        }
+    }
+    for caps in re!(r"\$\{\s*([A-Za-z_][\w.\-]*)[^${}]*\}?").captures_iter(text) {
+        // Shell operators `-`, `?`, `+`, `=` follow a plain variable name; Spring keys may contain hyphens.
+        let key = match re!(r"^([A-Z_][A-Z0-9_]*)-").captures(&caps[1]) {
+            Some(shell) => shell[1].to_string(),
+            None => caps[1].to_string(),
+        };
+        out.push((key, caps[0].to_string()));
+    }
+    out
 }

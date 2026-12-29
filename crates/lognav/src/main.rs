@@ -4,6 +4,7 @@ use std::io::{self, Write};
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
+    redact::quiet_panics();
     let cli = Cli::parse();
     match lognav::run(cli) {
         Ok(output) => {

@@ -95,6 +95,9 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          # The notes are the CHANGELOG section of this version; a release without one fails.
+          awk -v v="[${GITHUB_REF_NAME#v}]" '/^## /{on=($2==v); next} /^\[/{on=0} on' CHANGELOG.md > notes.md
+          grep -q '[^[:space:]]' notes.md
           if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
             gh release upload "$GITHUB_REF_NAME" \
               dist/codenav-*.tar.gz \
@@ -102,7 +105,7 @@ jobs:
               --clobber
           else
             gh release create "$GITHUB_REF_NAME" \
-              --generate-notes \
+              --notes-file notes.md \
               dist/codenav-*.tar.gz \
               dist/SHA256SUMS.txt
           fi

@@ -1,6 +1,7 @@
 use crate::model::Lang;
 use aho_corasick::{AhoCorasick, AhoCorasickBuilder};
 use ignore::{WalkBuilder, WalkState};
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -56,10 +57,7 @@ pub fn detect_lang(path: &Path) -> Option<Lang> {
     }
 
     // .env / .env.* / *.env
-    if lower_name == ".env"
-        || lower_name.starts_with(".env.")
-        || lower_name.ends_with(".env")
-    {
+    if lower_name == ".env" || lower_name.starts_with(".env.") || lower_name.ends_with(".env") {
         return Some(Lang::Env);
     }
 
@@ -113,21 +111,47 @@ impl Drop for LocalFileBatch<'_> {
     }
 }
 
+/// A name per root: the folder name, with as many parent folders as it takes to tell the roots apart.
+fn root_labels(roots: &[PathBuf]) -> Vec<String> {
+    let canonical: Vec<PathBuf> = roots
+        .iter()
+        .map(|r| fs::canonicalize(r).unwrap_or_else(|_| r.clone()))
+        .collect();
+    let tail = |p: &Path, n: usize| {
+        let parts: Vec<_> = p.iter().map(|s| s.to_string_lossy()).collect();
+        parts[parts.len().saturating_sub(n)..].join("/")
+    };
+    let short = |i: usize| {
+        let name = roots[i].file_name().and_then(|s| s.to_str());
+        name.unwrap_or(".").to_string()
+    };
+    (0..roots.len())
+        .map(|i| {
+            let same = |n: usize| {
+                (0..roots.len()).any(|j| {
+                    canonical[j] != canonical[i] && tail(&canonical[j], n) == tail(&canonical[i], n)
+                })
+            };
+            match (1..32).find(|&n| !same(n)) {
+                Some(n) if n > 1 => tail(&canonical[i], n).trim_start_matches('/').to_string(),
+                _ => short(i),
+            }
+        })
+        .collect()
+}
+
 /// Walk one or more roots using parallel `ignore::WalkBuilder`, respecting `.gitignore` and skipping heavy build dirs.
-pub fn walk_roots(roots: &[PathBuf]) -> Vec<SourceFile> {
+/// Also returns the source files that are too big to read.
+pub fn walk_roots(roots: &[PathBuf]) -> (Vec<SourceFile>, Vec<String>) {
+    let too_big: Mutex<Vec<String>> = Mutex::new(Vec::new());
     let collected: Mutex<Vec<SourceFile>> = Mutex::new(Vec::new());
     let multi_root = roots.len() > 1;
     let threads = std::thread::available_parallelism()
         .map(|n| n.get().min(8))
         .unwrap_or(4);
 
-    for root in roots {
+    for (root, root_label) in roots.iter().zip(root_labels(roots)) {
         let canonical_root = fs::canonicalize(root).unwrap_or_else(|_| root.clone());
-        let root_label = root
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or(".")
-            .to_string();
 
         let mut builder = WalkBuilder::new(&canonical_root);
         builder
@@ -157,6 +181,7 @@ pub fn walk_roots(roots: &[PathBuf]) -> Vec<SourceFile> {
             };
             let canonical_root = canonical_root.clone();
             let root_label = root_label.clone();
+            let too_big = &too_big;
             Box::new(move |entry_res| {
                 if let Ok(entry) = entry_res {
                     if entry.file_type().map(|ft| ft.is_file()).unwrap_or(false) {
@@ -166,17 +191,24 @@ pub fn walk_roots(roots: &[PathBuf]) -> Vec<SourceFile> {
                                 .metadata()
                                 .map(|m| m.len() <= MAX_FILE_BYTES)
                                 .unwrap_or(true);
-                            if within_cap {
-                                let rel = path
-                                    .strip_prefix(&canonical_root)
-                                    .unwrap_or(path)
-                                    .to_string_lossy()
-                                    .replace('\\', "/");
-                                let display_path = if multi_root {
-                                    format!("{}/{}", root_label, rel)
-                                } else {
-                                    rel
-                                };
+                            let rel = path
+                                .strip_prefix(&canonical_root)
+                                .unwrap_or(path)
+                                .to_string_lossy()
+                                .replace('\\', "/");
+                            let display_path = if multi_root {
+                                format!("{}/{}", root_label, rel)
+                            } else {
+                                rel
+                            };
+                            if !within_cap {
+                                // Big JSON is data, not a connector config.
+                                if lang != Lang::Json {
+                                    if let Ok(mut names) = too_big.lock() {
+                                        names.push(display_path);
+                                    }
+                                }
+                            } else {
                                 batch.buf.push(SourceFile {
                                     abs_path: path.to_path_buf(),
                                     display_path,
@@ -193,18 +225,52 @@ pub fn walk_roots(roots: &[PathBuf]) -> Vec<SourceFile> {
 
     let mut files = collected.into_inner().unwrap_or_default();
     files.sort_by(|a, b| a.display_path.cmp(&b.display_path));
-    files.dedup_by(|a, b| a.abs_path == b.abs_path);
-    files
+    let mut seen = HashSet::new();
+    files.retain(|f| seen.insert(f.abs_path.clone()));
+    let mut too_big = too_big.into_inner().unwrap_or_default();
+    too_big.sort();
+    (files, too_big)
 }
 
-/// Read a UTF-8 text file safely, skipping binary files.
+/// Apply `f` to every file on a few threads; results keep the order of `files`.
+pub fn par_map<T: Send>(
+    files: &[SourceFile],
+    f: impl Fn(&SourceFile) -> Option<T> + Sync,
+) -> Vec<T> {
+    if files.len() <= 2 {
+        return files.iter().filter_map(f).collect();
+    }
+    let threads = std::thread::available_parallelism()
+        .map(|n| n.get().min(8))
+        .unwrap_or(4);
+    let f = &f;
+    std::thread::scope(|s| {
+        let handles: Vec<_> = files
+            .chunks(files.len().div_ceil(threads))
+            .map(|chunk| s.spawn(move || chunk.iter().filter_map(f).collect::<Vec<T>>()))
+            .collect();
+        handles
+            .into_iter()
+            .flat_map(|h| h.join().unwrap_or_default())
+            .collect()
+    })
+}
+
+/// Read a text file safely, skipping binary files. A byte that is not UTF-8 (a Latin-1 comment) does not hide the file.
 pub fn read_text_file(path: &Path) -> Option<String> {
     let bytes = fs::read(path).ok()?;
     let probe_len = bytes.len().min(512);
     if bytes[..probe_len].contains(&0) {
         return None;
     }
-    String::from_utf8(bytes).ok()
+    let text = match String::from_utf8(bytes) {
+        Ok(text) => text,
+        Err(e) => String::from_utf8_lossy(e.as_bytes()).into_owned(),
+    };
+    match text.strip_prefix('\u{feff}') {
+        Some(rest) => Some(rest.to_string()),
+        None => Some(text),
+    }
 }
 
 /// Precompiled SIMD zero-allocation ASCII case-insensitive multi-needle matcher for Stage 1 prefiltering.

@@ -1,4 +1,5 @@
 use serde_json::Value;
+use std::cmp::Ordering;
 
 pub const TS_FIELD_CANDIDATES: &[&str] = &[
     "time",
@@ -10,41 +11,49 @@ pub const TS_FIELD_CANDIDATES: &[&str] = &[
     "t",
     "logged_at",
     "created_at",
+    "asctime",
+    "@t",
+    "Timestamp",
+    "eventTime",
+    "__REALTIME_TIMESTAMP",
 ];
 
-/// Extract timestamp from a JSON object, returning `(epoch_ms, has_year, field_name)`.
-pub fn extract_json_timestamp(val: &Value) -> Option<(i64, bool, String)> {
-    let obj = val.as_object()?;
-    for &key in TS_FIELD_CANDIDATES {
-        if let Some(v) = obj.get(key) {
-            if let Some((ms, has_year)) = parse_json_ts_value(v) {
-                return Some((ms, has_year, key.to_string()));
-            }
-        }
-    }
-    None
+/// What a parsed timestamp actually says. Two kinds are never subtracted from each other:
+/// `17:00` without an offset may or may not be the same instant as `10:00Z`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TsKind {
+    /// Epoch, `Z` or an explicit offset: a real instant.
+    Zoned,
+    /// Full date without an offset: wall-clock time as written.
+    Naive,
+    /// Logcat, syslog, klog: stored in reference year 2000.
+    NoYear,
 }
 
-pub fn parse_json_ts_value(v: &Value) -> Option<(i64, bool)> {
-    match v {
-        Value::Number(n) => {
-            if let Some(i) = n.as_i64() {
-                normalize_epoch_int(i).map(|ms| (ms, true))
-            } else if let Some(u) = n.as_u64() {
-                if u <= i64::MAX as u64 {
-                    normalize_epoch_int(u as i64).map(|ms| (ms, true))
-                } else {
-                    None
-                }
-            } else if let Some(f) = n.as_f64() {
-                normalize_epoch_float(f).map(|ms| (ms, true))
-            } else {
-                None
-            }
-        }
-        Value::String(s) => parse_timestamp_str(s),
+/// `(epoch_ms, kind)`; for `Naive`/`NoYear` the ms is the wall clock read as if it were UTC.
+pub type Ts = (i64, TsKind);
+
+/// Extract timestamp from a JSON object, returning `(ts, field_name)`.
+pub fn extract_json_timestamp(val: &Value) -> Option<(Ts, String)> {
+    let obj = val.as_object()?;
+    TS_FIELD_CANDIDATES.iter().find_map(|&key| {
+        let ts = parse_json_ts_value(obj.get(key)?)?;
+        Some((ts, key.to_string()))
+    })
+}
+
+pub fn parse_json_ts_value(v: &Value) -> Option<Ts> {
+    let ms = match v {
+        Value::Number(n) => match n.as_i64() {
+            Some(i) => normalize_epoch_int(i),
+            None => normalize_epoch_float(n.as_f64()?),
+        },
+        Value::String(s) => return parse_timestamp_str(s),
+        // MongoDB extended JSON: {"t": {"$date": "2026-..."}}
+        Value::Object(m) => return parse_json_ts_value(m.get("$date")?),
         _ => None,
-    }
+    };
+    ms.map(|ms| (ms, TsKind::Zoned))
 }
 
 /// Normalize an epoch integer (s / ms / us / ns) into milliseconds.
@@ -86,300 +95,306 @@ pub fn normalize_epoch_float(f: f64) -> Option<i64> {
     }
 }
 
-/// Parse an ISO-8601 string, epoch string, or logcat `MM-DD HH:MM:SS.mmm` timestamp.
-/// Returns `(ms, has_year)`.
-pub fn parse_timestamp_str(s: &str) -> Option<(i64, bool)> {
+/// Parse an epoch string or any timestamp `ts_at` knows at the start of `s`.
+pub fn parse_timestamp_str(s: &str) -> Option<Ts> {
     let s = s.trim();
-    if s.is_empty() {
-        return None;
+    if !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
+        let ms = match s.parse::<i64>() {
+            Ok(v) => normalize_epoch_int(v),
+            Err(_) => normalize_epoch_float(s.parse().ok()?),
+        };
+        return ms.map(|ms| (ms, TsKind::Zoned));
     }
-    // Pure numeric epoch string
-    if s.bytes().all(|b| b.is_ascii_digit()) {
-        if let Ok(v) = s.parse::<i64>() {
-            return normalize_epoch_int(v).map(|ms| (ms, true));
-        }
-    }
-    if s.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
-        if let Ok(f) = s.parse::<f64>() {
-            return normalize_epoch_float(f).map(|ms| (ms, true));
-        }
-    }
-
-    // ISO-8601: YYYY-MM-DD[T ]HH:MM:SS[.fff][Z|+HH:MM|-HH:MM]
-    if let Some(ms) = parse_iso8601(s) {
-        return Some((ms, true));
-    }
-
-    // Logcat: MM-DD HH:MM:SS.mmm
-    if let Some(ms) = parse_logcat_ts(s) {
-        return Some((ms, false));
-    }
-
-    None
+    ts_at(s).map(|(_, ts)| ts)
 }
 
-/// Extract a timestamp from the start (or near the start, first 96 chars) of a plaintext line.
-pub fn extract_text_timestamp(line: &str) -> Option<(i64, bool)> {
-    let trimmed = line.trim_start();
-    // Skip optional leading '['
-    let candidate = trimmed.strip_prefix('[').unwrap_or(trimmed);
-    if candidate.len() >= 19 {
-        let bytes = candidate.as_bytes();
-        // YYYY-MM-DD[T ]HH:MM:SS...
-        if is_iso8601_start(bytes, 0) {
-            let end = iso8601_token_end(candidate, 0);
-            if let Some(ms) = parse_iso8601(&candidate[..end]) {
-                return Some((ms, true));
-            }
+/// Like `parse_timestamp_str`, but the whole string must be the timestamp.
+pub fn parse_exact_timestamp(s: &str) -> Option<Ts> {
+    let s = s.trim();
+    match ts_at(s) {
+        Some((end, ts)) => (end == s.len()).then_some(ts),
+        None => parse_timestamp_str(s),
+    }
+}
+
+fn digits(b: &[u8], i: usize, n: usize) -> Option<i64> {
+    let s = b.get(i..i + n)?;
+    s.iter().try_fold(0i64, |acc, c| {
+        c.is_ascii_digit().then(|| acc * 10 + (c - b'0') as i64)
+    })
+}
+
+fn month_at(b: &[u8], i: usize) -> Option<i64> {
+    const MONTHS: [&[u8; 3]; 12] = [
+        b"Jan", b"Feb", b"Mar", b"Apr", b"May", b"Jun", b"Jul", b"Aug", b"Sep", b"Oct", b"Nov",
+        b"Dec",
+    ];
+    let m = b.get(i..i + 3)?;
+    MONTHS.iter().position(|k| *k == m).map(|p| p as i64 + 1)
+}
+
+/// `HH:MM:SS[.fraction]` at byte `i`: `(end, ms_of_day)`.
+fn clock_at(b: &[u8], i: usize) -> Option<(usize, i64)> {
+    let (h, m, s) = (digits(b, i, 2)?, digits(b, i + 3, 2)?, digits(b, i + 6, 2)?);
+    if b[i + 2] != b':' || b[i + 5] != b':' || h > 23 || m > 59 || s > 60 {
+        return None;
+    }
+    let mut end = i + 8;
+    let mut ms = 0;
+    if matches!(b.get(end), Some(b'.' | b',')) && b.get(end + 1).is_some_and(u8::is_ascii_digit) {
+        end += 1;
+        let mut scale = 100;
+        while let Some(d) = b.get(end).filter(|d| d.is_ascii_digit()) {
+            ms += (d - b'0') as i64 * scale;
+            scale /= 10;
+            end += 1;
         }
     }
-    if candidate.len() >= 18 {
-        let bytes = candidate.as_bytes();
-        // MM-DD HH:MM:SS.mmm
-        if bytes[2] == b'-'
-            && bytes[5] == b' '
-            && bytes[8] == b':'
-            && bytes[11] == b':'
-            && candidate.is_char_boundary(18)
+    Some((end, ((h * 60 + m) * 60 + s) * 1_000 + ms))
+}
+
+/// Bare `HH:MM:SS[.fraction]` at the start of `s`; returns its end.
+pub fn clock_end(s: &str) -> Option<usize> {
+    let (end, _) = clock_at(s.as_bytes(), 0)?;
+    let next = s.as_bytes().get(end);
+    next.map_or(true, |c| {
+        c.is_ascii_whitespace() || matches!(c, b']' | b'|')
+    })
+    .then_some(end)
+}
+
+/// `Z`, `UTC`, `GMT`, `+07:00`, `+0700` or `+07`, optionally after one space: `(end, offset_ms)`.
+fn zone_at(b: &[u8], i: usize) -> Option<(usize, i64)> {
+    let j = if b.get(i) == Some(&b' ') { i + 1 } else { i };
+    let (end, offset_min) = match b.get(j)? {
+        b'Z' | b'z' => (j + 1, 0),
+        b'U' | b'G' if matches!(b.get(j..j + 3), Some(b"UTC" | b"GMT")) => (j + 3, 0),
+        sign @ (b'+' | b'-') => {
+            let h = digits(b, j + 1, 2)?;
+            let (m, end) = if b.get(j + 3) == Some(&b':') {
+                (digits(b, j + 4, 2)?, j + 6)
+            } else if let Some(m) = digits(b, j + 3, 2) {
+                (m, j + 5)
+            } else {
+                (0, j + 3)
+            };
+            if h > 14 || m > 59 {
+                return None;
+            }
+            (end, (h * 60 + m) * if *sign == b'+' { 1 } else { -1 })
+        }
+        _ => return None,
+    };
+    (!b.get(end).is_some_and(u8::is_ascii_alphanumeric)).then_some((end, offset_min * 60_000))
+}
+
+fn date_ms(y: i64, m: i64, d: i64, ms_of_day: i64) -> Option<i64> {
+    ((1..=12).contains(&m) && (1..=31).contains(&d))
+        .then(|| days_from_civil(y, m as u32, d as u32) * 86_400_000 + ms_of_day)
+}
+
+/// Parse a timestamp at the very start of `s`, returning `(end_byte, ts)`.
+///
+/// ISO-8601, `2026/12/29 17:00:56` (Go, nginx), `29/Dec/2026:17:00:00 +0700` (access logs),
+/// `29 Dec 2026 …` (Redis), `29-Dec-2026 …` (PHP), `Dec 29 17:00:00` (syslog),
+/// `Tue Dec 29 17:00:00 2026` (ctime, Apache), `12-29 17:00:00` (logcat), `E1229 17:00:00` (klog).
+pub fn ts_at(s: &str) -> Option<(usize, Ts)> {
+    let b = s.as_bytes();
+    let dated = |y: i64, m: i64, d: i64, clock_start: usize| {
+        let (end, tod) = clock_at(b, clock_start)?;
+        let ms = date_ms(y, m, d, tod)?;
+        Some(match zone_at(b, end) {
+            Some((end, offset)) => (end, (ms - offset, TsKind::Zoned)),
+            None => (end, (ms, TsKind::Naive)),
+        })
+    };
+    let yearless = |m: i64, d: i64, clock_start: usize| {
+        let (end, tod) = clock_at(b, clock_start)?;
+        Some((end, (date_ms(2000, m, d, tod)?, TsKind::NoYear)))
+    };
+
+    let first = *b.first()?;
+    if first.is_ascii_digit() {
+        if let (Some(y), Some(m), Some(d)) = (digits(b, 0, 4), digits(b, 5, 2), digits(b, 8, 2)) {
+            let sep_ok = matches!(b[4], b'-' | b'/') && b[7] == b[4];
+            return (sep_ok && matches!(b.get(10), Some(b'T' | b't' | b' ')))
+                .then(|| dated(y, m, d, 11))?;
+        }
+        if let (Some(d), Some(m), Some(y)) = (digits(b, 0, 2), month_at(b, 3), digits(b, 7, 4)) {
+            let sep_ok = matches!(b[2], b'/' | b'-' | b' ') && b[6] == b[2];
+            return (sep_ok && matches!(b.get(11), Some(b':' | b' ')))
+                .then(|| dated(y, m, d, 12))?;
+        }
+        let (m, d) = (digits(b, 0, 2)?, digits(b, 3, 2)?);
+        return (b[2] == b'-' && b.get(5) == Some(&b' ')).then(|| yearless(m, d, 6))?;
+    }
+
+    if matches!(first, b'I' | b'W' | b'E' | b'F') {
+        if let (Some(m), Some(d), Some(b' ')) = (digits(b, 1, 2), digits(b, 3, 2), b.get(5)) {
+            return yearless(m, d, 6);
+        }
+    }
+
+    let i = if b.get(3) == Some(&b' ') && month_at(b, 4).is_some() {
+        4
+    } else {
+        0
+    };
+    let m = month_at(b, i)?;
+    if b.get(i + 3) != Some(&b' ') || b.get(i + 6) != Some(&b' ') {
+        return None;
+    }
+    let d = digits(b, i + 4, 2).or_else(|| (b[i + 4] == b' ').then(|| digits(b, i + 5, 1))?)?;
+    let (end, tod) = clock_at(b, i + 7)?;
+    if let (Some(b' '), Some(y)) = (b.get(end), digits(b, end + 1, 4)) {
+        if (1970..2200).contains(&y) && !b.get(end + 5).is_some_and(u8::is_ascii_alphanumeric) {
+            return Some((end + 5, (date_ms(y, m, d, tod)?, TsKind::Naive)));
+        }
+    }
+    yearless(m, d, i + 7)
+}
+
+/// Find the record's own timestamp in the line header, returning `(start, end, ts)`.
+///
+/// Only header-looking tokens may come before it (`api-1 |`, `[main]`, `INFO`, an IP, `time=`),
+/// so a time mentioned inside the message is never taken for the time of the record.
+pub fn leading_ts(line: &str) -> Option<(usize, usize, Ts)> {
+    let b = line.as_bytes();
+    let mut i = 0;
+    let mut prev = "";
+    // `api-7d9f api 2026-…Z msg`, `https 2026-…Z app/lb/…`: one container or protocol name
+    let mut plain_words = 0;
+    for n in 0..10 {
+        while b
+            .get(i)
+            .is_some_and(|c| matches!(c, b' ' | b'\t' | b'|' | b'('))
         {
-            if let Some(ms) = parse_logcat_ts(&candidate[..18]) {
-                return Some((ms, false));
+            i += 1;
+        }
+        let bracketed = b.get(i) == Some(&b'[');
+        let at = i + usize::from(bracketed);
+        if at >= b.len() || at > 120 {
+            return None;
+        }
+        if let Some((len, ts)) = ts_at(&line[at..]) {
+            // `Expires 2027-01-01T00:00:00Z` is a statement about that date
+            let message = line[at + len..].trim_matches([' ', ']', ')', '.']);
+            return (plain_words == 0 || !message.is_empty()).then_some((at, at + len, ts));
+        }
+        let tail = &line[at..];
+        let mut end = i + line[i..].find([' ', '\t']).unwrap_or(line.len() - i);
+        let tok = &line[i..end];
+        if n == 0 {
+            let num = tail.split([' ', '\t', ']']).next().unwrap_or("");
+            let epoch = num.len() == 13 || (num.len() > 11 && num.as_bytes()[10] == b'.');
+            if epoch && num.bytes().all(|c| c.is_ascii_digit() || c == b'.') {
+                return Some((at, at + num.len(), parse_timestamp_str(num)?));
             }
         }
-    }
-
-    // Scan first 96 chars for embedded ISO-8601 timestamp (e.g. Docker Compose `api-1 | 2026-...`,
-    // Kubernetes `[pod] 2026-...`, Java/Spring logs).
-    let scan_end = line
-        .char_indices()
-        .nth(96)
-        .map(|(idx, _)| idx)
-        .unwrap_or(line.len());
-    let bytes = line.as_bytes();
-    if bytes.len() >= 19 {
-        let max_start = scan_end.min(bytes.len() - 19);
-        for i in 0..=max_start {
-            if !line.is_char_boundary(i) {
-                continue;
+        if bracketed {
+            end = at + tail.find(']').filter(|p| *p <= 80)? + 1;
+        } else if let Some((key, val)) = tok.split_once('=') {
+            let quoted = val.starts_with('"');
+            let start = i + key.len() + 1 + usize::from(quoted);
+            let len = if quoted {
+                line[start..].find('"')?
+            } else {
+                val.len()
+            };
+            if TS_FIELD_CANDIDATES.contains(&key) {
+                let ts = parse_timestamp_str(&line[start..start + len])?;
+                return Some((start, start + len, ts));
             }
-            if i > 0 && bytes[i - 1].is_ascii_alphanumeric() {
-                continue;
-            }
-            if is_iso8601_start(bytes, i) {
-                let end = iso8601_token_end(line, i);
-                if let Some(ms) = parse_iso8601(&line[i..end]) {
-                    return Some((ms, true));
+            end = start + len + usize::from(quoted);
+        } else {
+            let next = line[end..].trim_start().as_bytes().first();
+            let bare = tok.trim_end_matches([':', ',']);
+            let header_like = tok == "-"
+                || next == Some(&b'|')
+                || tok.bytes().any(|c| c.is_ascii_digit())
+                || (tok.is_ascii() && tok.contains(['-', '_', '.', '/', '@']))
+                || crate::model::Level::from_word(bare).is_some()
+                || (bare.len() == 1 && tok.ends_with(','))
+                // access logs: `203.0.113.9 - alice [29/Dec/2026:…]`
+                || (prev == "-" && next == Some(&b'['));
+            if !header_like {
+                // `job name<TAB>step name<TAB>2026-…Z msg` (gh run view --log)
+                if n == 0 && line[end..].contains('\t') {
+                    if let Some(found) = ts_in_third_column(line) {
+                        return Some(found);
+                    }
+                }
+                plain_words += 1;
+                let name = tok
+                    .bytes()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit());
+                if plain_words > 1 || n > 1 || !name {
+                    return None;
                 }
             }
         }
+        prev = tok;
+        i = end;
     }
-
-    // Also check logcat timestamp after a `service | ` prefix within first 64 chars
-    let mut pipe_limit = scan_end.min(64);
-    while pipe_limit > 0 && !line.is_char_boundary(pipe_limit) {
-        pipe_limit -= 1;
-    }
-    if let Some(pipe_pos) = line[..pipe_limit].find('|') {
-        let after = line[pipe_pos + 1..].trim_start();
-        if after.len() >= 18 {
-            let ab = after.as_bytes();
-            if ab[2] == b'-'
-                && ab[5] == b' '
-                && ab[8] == b':'
-                && ab[11] == b':'
-                && after.is_char_boundary(18)
-            {
-                if let Some(ms) = parse_logcat_ts(&after[..18]) {
-                    return Some((ms, false));
-                }
-            }
-        }
-    }
-
     None
 }
 
-fn is_iso8601_start(b: &[u8], i: usize) -> bool {
-    i + 19 <= b.len()
-        && b[i].is_ascii_digit()
-        && b[i + 1].is_ascii_digit()
-        && b[i + 2].is_ascii_digit()
-        && b[i + 3].is_ascii_digit()
-        && b[i + 4] == b'-'
-        && b[i + 5].is_ascii_digit()
-        && b[i + 6].is_ascii_digit()
-        && b[i + 7] == b'-'
-        && b[i + 8].is_ascii_digit()
-        && b[i + 9].is_ascii_digit()
-        && matches!(b[i + 10], b'T' | b't' | b' ')
-        && b[i + 11].is_ascii_digit()
-        && b[i + 12].is_ascii_digit()
-        && b[i + 13] == b':'
-        && b[i + 14].is_ascii_digit()
-        && b[i + 15].is_ascii_digit()
-        && b[i + 16] == b':'
-        && b[i + 17].is_ascii_digit()
-        && b[i + 18].is_ascii_digit()
+fn ts_in_third_column(line: &str) -> Option<(usize, usize, Ts)> {
+    let (second_tab, _) = line.match_indices('\t').nth(1)?;
+    let at = second_tab + 1;
+    let (len, ts) = ts_at(line.get(at..)?.trim_start_matches('\u{feff}'))?;
+    let at = at
+        + if line[at..].starts_with('\u{feff}') {
+            3
+        } else {
+            0
+        };
+    Some((at, at + len, ts))
 }
 
-fn iso8601_token_end(s: &str, start: usize) -> usize {
-    let b = s.as_bytes();
-    let mut pos = start + 19;
-    if pos < b.len() && (b[pos] == b'.' || b[pos] == b',') {
-        let frac_start = pos + 1;
-        if frac_start < b.len() && b[frac_start].is_ascii_digit() {
-            pos = frac_start;
-            while pos < b.len() && b[pos].is_ascii_digit() {
-                pos += 1;
-            }
-        }
-    }
-    if pos < b.len() {
-        match b[pos] {
-            b'Z' | b'z' => {
-                pos += 1;
-            }
-            b'+' | b'-' => {
-                let tz = &b[pos + 1..];
-                if tz.len() >= 5
-                    && tz[0].is_ascii_digit()
-                    && tz[1].is_ascii_digit()
-                    && tz[2] == b':'
-                    && tz[3].is_ascii_digit()
-                    && tz[4].is_ascii_digit()
-                {
-                    pos += 6;
-                } else if tz.len() >= 4
-                    && tz[0].is_ascii_digit()
-                    && tz[1].is_ascii_digit()
-                    && tz[2].is_ascii_digit()
-                    && tz[3].is_ascii_digit()
-                {
-                    pos += 5;
-                } else if tz.len() >= 2 && tz[0].is_ascii_digit() && tz[1].is_ascii_digit() {
-                    pos += 3;
-                }
-            }
-            _ => {}
-        }
-    }
-    pos
+pub fn extract_text_timestamp(line: &str) -> Option<Ts> {
+    leading_ts(line).map(|(_, _, ts)| ts)
 }
 
-pub fn parse_iso8601(s: &str) -> Option<i64> {
-    let b = s.as_bytes();
-    if b.len() < 19 {
-        return None;
-    }
-    if b[4] != b'-' || b[7] != b'-' || (b[10] != b'T' && b[10] != b't' && b[10] != b' ') {
-        return None;
-    }
-    if b[13] != b':' || b[16] != b':' {
-        return None;
-    }
-    let year: i64 = s.get(0..4)?.parse().ok()?;
-    let month: u32 = s.get(5..7)?.parse().ok()?;
-    let day: u32 = s.get(8..10)?.parse().ok()?;
-    let hour: u32 = s.get(11..13)?.parse().ok()?;
-    let min: u32 = s.get(14..16)?.parse().ok()?;
-    let sec: u32 = s.get(17..19)?.parse().ok()?;
-
-    if !(1..=12).contains(&month)
-        || !(1..=31).contains(&day)
-        || hour > 23
-        || min > 59
-        || sec > 60
-    {
-        return None;
-    }
-
-    let mut pos = 19;
-    let mut millis: i64 = 0;
-    if pos < b.len() && (b[pos] == b'.' || b[pos] == b',') {
-        pos += 1;
-        let start = pos;
-        while pos < b.len() && b[pos].is_ascii_digit() {
-            pos += 1;
-        }
-        let frac = &s[start..pos];
-        if !frac.is_empty() {
-            let mut val: i64 = 0;
-            let mut digits = 0;
-            for ch in frac.bytes().take(3) {
-                val = val * 10 + (ch - b'0') as i64;
-                digits += 1;
-            }
-            while digits < 3 {
-                val *= 10;
-                digits += 1;
-            }
-            millis = val;
-        }
-    }
-
-    let mut tz_offset_sec: i64 = 0;
-    if pos < b.len() {
-        match b[pos] {
-            b'Z' | b'z' => {}
-            b'+' | b'-' => {
-                let sign: i64 = if b[pos] == b'+' { 1 } else { -1 };
-                pos += 1;
-                let rest = &s[pos..];
-                let (tz_h, tz_m) = if rest.len() >= 5 && rest.as_bytes()[2] == b':' {
-                    (
-                        rest[0..2].parse::<i64>().ok()?,
-                        rest[3..5].parse::<i64>().ok()?,
-                    )
-                } else if rest.len() >= 4 {
-                    (
-                        rest[0..2].parse::<i64>().ok()?,
-                        rest[2..4].parse::<i64>().ok()?,
-                    )
-                } else if rest.len() >= 2 {
-                    (rest[0..2].parse::<i64>().ok()?, 0)
-                } else {
-                    return None;
-                };
-                tz_offset_sec = sign * (tz_h * 3600 + tz_m * 60);
-            }
-            _ => {}
-        }
-    }
-
-    let days = days_from_civil(year, month, day);
-    let secs = days * 86_400 + hour as i64 * 3600 + min as i64 * 60 + sec as i64 - tz_offset_sec;
-    Some(secs * 1_000 + millis)
+fn in_ref_year(ms: i64) -> i64 {
+    let days = ms.div_euclid(86_400_000);
+    let (_, m, d) = civil_from_days(days);
+    days_from_civil(2000, m, d) * 86_400_000 + ms.rem_euclid(86_400_000)
 }
 
-pub fn parse_logcat_ts(s: &str) -> Option<i64> {
-    let b = s.as_bytes();
-    if b.len() < 14 {
-        return None;
+/// Compare a record time with a time the user typed. A missing year on either side drops the
+/// year from both; a missing offset compares the clocks as written.
+pub fn cmp_typed(rec: Ts, typed: Ts) -> Ordering {
+    let (a, b) = align_typed(rec, typed);
+    a.cmp(&b)
+}
+
+/// Bring a record time and a typed time onto the same scale (see `cmp_typed`).
+pub fn align_typed(rec: Ts, typed: Ts) -> (i64, i64) {
+    if rec.1 == TsKind::NoYear || typed.1 == TsKind::NoYear {
+        let (a, b) = (in_ref_year(rec.0), in_ref_year(typed.0));
+        (a + new_year_shift(a, b), b)
+    } else {
+        (rec.0, typed.0)
     }
-    if b[2] != b'-' || b[5] != b' ' || b[8] != b':' || b[11] != b':' {
-        return None;
+}
+
+const REF_YEAR_MS: i64 = 366 * 86_400_000;
+
+/// Without a year, `Jan 1` right after `Dec 31` is the next year, not 365 days back. Returns what
+/// to add to `ms` to bring it next to `other`.
+pub fn new_year_shift(ms: i64, other: i64) -> i64 {
+    const FAR: i64 = 300 * 86_400_000;
+    match ms - other {
+        d if d < -FAR => REF_YEAR_MS,
+        d if d > FAR => -REF_YEAR_MS,
+        _ => 0,
     }
-    let month: u32 = s.get(0..2)?.parse().ok()?;
-    let day: u32 = s.get(3..5)?.parse().ok()?;
-    let hour: u32 = s.get(6..8)?.parse().ok()?;
-    let min: u32 = s.get(9..11)?.parse().ok()?;
-    let sec: u32 = s.get(12..14)?.parse().ok()?;
-    if !(1..=12).contains(&month)
-        || !(1..=31).contains(&day)
-        || hour > 23
-        || min > 59
-        || sec > 60
-    {
-        return None;
-    }
-    let mut millis: i64 = 0;
-    if b.len() >= 18 && b[14] == b'.' {
-        millis = s.get(15..18)?.parse().ok()?;
-    }
-    // Use leap-year reference 2000 so 02-29 is valid and deltas are exact within a year
-    let days = days_from_civil(2000, month, day);
-    let secs = days * 86_400 + hour as i64 * 3600 + min as i64 * 60 + sec as i64;
-    Some(secs * 1_000 + millis)
+}
+
+/// Distance between two record times, or `None` when they are not on the same scale.
+pub fn ts_distance(a: Ts, b: Ts) -> Option<u64> {
+    (a.1 == b.1).then(|| a.0.abs_diff(b.0))
 }
 
 /// Howard Hinnant's civil-to-days algorithm (days since 1970-01-01).
@@ -409,19 +424,17 @@ pub fn civil_from_days(z: i64) -> (i64, u32, u32) {
     (year, m as u32, d as u32)
 }
 
-pub fn format_ts_ms(ms: i64, has_year: bool) -> String {
-    let total_secs = ms.div_euclid(1_000);
-    let rem_ms = ms.rem_euclid(1_000);
-    let days = total_secs.div_euclid(86_400);
-    let sod = total_secs.rem_euclid(86_400);
-    let hour = sod / 3600;
-    let min = (sod % 3600) / 60;
-    let sec = sod % 60;
+pub fn format_ts((ms, kind): Ts) -> String {
+    let days = ms.div_euclid(86_400_000);
+    let tod = ms.rem_euclid(86_400_000);
+    let (sod, rem_ms) = (tod / 1_000, tod % 1_000);
+    let (hour, min, sec) = (sod / 3600, (sod % 3600) / 60, sod % 60);
     let (year, month, day) = civil_from_days(days);
-    if has_year {
-        format!("{year:04}-{month:02}-{day:02}T{hour:02}:{min:02}:{sec:02}.{rem_ms:03}Z")
-    } else {
-        format!("{month:02}-{day:02} {hour:02}:{min:02}:{sec:02}.{rem_ms:03}")
+    let clock = format!("{hour:02}:{min:02}:{sec:02}.{rem_ms:03}");
+    match kind {
+        TsKind::Zoned => format!("{year:04}-{month:02}-{day:02}T{clock}Z"),
+        TsKind::Naive => format!("{year:04}-{month:02}-{day:02}T{clock}"),
+        TsKind::NoYear => format!("{month:02}-{day:02} {clock}"),
     }
 }
 

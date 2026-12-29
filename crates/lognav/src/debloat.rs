@@ -6,6 +6,20 @@ pub const MAX_TEXT_LINE_DEBLOAT: usize = 400;
 pub const MATCH_EXCERPT_THRESHOLD_CHARS: usize = 300;
 pub const MATCH_EXCERPT_RADIUS_CHARS: usize = 120;
 
+const READABLE_KEYS: &[&str] = &[
+    "msg",
+    "message",
+    "err",
+    "error",
+    "exception",
+    "reason",
+    "detail",
+    "MESSAGE",
+    "@m",
+    "Body",
+    "textPayload",
+];
+
 /// Compute fat fields (`name`, `serialized_bytes`) for top-level JSON object fields > 160B.
 /// Called BEFORE any pruning/de-bloating.
 pub fn measure_fat_fields(val: &Value) -> Vec<(String, usize)> {
@@ -76,7 +90,19 @@ pub fn debloat_json_with_match(val: &Value, match_re: Option<&Regex>) -> Value {
                             continue;
                         }
                     }
-                    out.insert(k.clone(), Value::String(format!("<{k} {sz}B>")));
+                    // The message is what the reader came for: show its start
+                    let shown = match v {
+                        Value::String(s) if READABLE_KEYS.contains(&k.as_str()) => {
+                            let s = s.trim();
+                            let end = s.char_indices().nth(FAT_FIELD_THRESHOLD);
+                            match end {
+                                Some((end, _)) => format!("{}... <{k} {sz}B>", &s[..end]),
+                                None => s.to_string(),
+                            }
+                        }
+                        _ => format!("<{k} {sz}B>"),
+                    };
+                    out.insert(k.clone(), Value::String(shown));
                 } else {
                     out.insert(k.clone(), debloat_json_with_match(v, match_re));
                 }

@@ -1,3 +1,5 @@
+#[cfg(test)]
+mod e2e_tests;
 mod scanner;
 mod slots;
 mod variants;
@@ -10,7 +12,7 @@ use std::process::ExitCode;
 use clap::{Parser, Subcommand};
 use serde::Serialize;
 
-use crate::scanner::scan_repo;
+use crate::scanner::{scan_repo, ScanResult};
 use crate::slots::{build_slots, Slot};
 use crate::variants::{expand_feature, VariantPattern};
 
@@ -109,6 +111,72 @@ struct CompareOutput {
     consensus_slots: Vec<Slot>,
     missing_slot_ids: Vec<String>,
     other_slots: Vec<Slot>,
+    /// What the scan left out, so that `?` and "none" are not read as proof.
+    notes: Vec<String>,
+}
+
+const NOTE_LIST_BYTES: usize = 300;
+
+/// Join as many items as fit in `max_bytes` and count the rest.
+fn join_bounded(items: &[&str], max_bytes: usize) -> String {
+    let mut out = String::new();
+    for (i, item) in items.iter().enumerate() {
+        if out.len() + item.len() + 2 > max_bytes {
+            out.push_str(&format!("{}{} more", if i > 0 { ", +" } else { "" }, items.len() - i));
+            break;
+        }
+        if i > 0 {
+            out.push_str(", ");
+        }
+        out.push_str(item);
+    }
+    out
+}
+
+fn scan_notes(scan: &ScanResult, total_hits: usize, slots: &[Slot]) -> Vec<String> {
+    let mut notes = Vec::new();
+    if !scan.skipped_dirs.is_empty() {
+        let dirs: Vec<&str> = scan.skipped_dirs.iter().map(String::as_str).collect();
+        notes.push(format!(
+            "Skipped folders (build output or dependencies by name): {}",
+            join_bounded(&dirs, NOTE_LIST_BYTES)
+        ));
+    }
+    if !scan.feature_dirs.is_empty() {
+        let dirs: Vec<&str> = scan.feature_dirs.iter().map(String::as_str).collect();
+        notes.push(format!(
+            "Scanned {}: named like a feature, but the name is often build output or dependencies",
+            join_bounded(&dirs, NOTE_LIST_BYTES)
+        ));
+    }
+    let used: usize = slots.iter().flat_map(|s| s.evidence.values()).map(Vec::len).sum();
+    if total_hits > used {
+        notes.push(format!(
+            "{} mention(s) of one feature inside another feature's own file not counted as evidence",
+            total_hits - used
+        ));
+    }
+    if !scan.unsearched.is_empty() {
+        let mut types: Vec<_> = scan.unsearched.iter().collect();
+        types.sort_by_key(|(_, n)| std::cmp::Reverse(**n));
+        let types: Vec<String> = types.iter().map(|(ext, n)| format!("{n} .{ext}")).collect();
+        let types: Vec<&str> = types.iter().map(String::as_str).collect();
+        notes.push(format!(
+            "Not searched, but naming a feature: {} file(s)",
+            join_bounded(&types, NOTE_LIST_BYTES)
+        ));
+    }
+    if scan.keyword_uses > 0 {
+        notes.push(format!(
+            "{} use(s) of a feature name as a bare language keyword not counted as evidence",
+            scan.keyword_uses
+        ));
+    }
+    notes
+}
+
+fn format_notes(notes: &[String]) -> String {
+    notes.iter().map(|n| format!("Note: {n}\n")).collect()
 }
 
 fn validate_root(root: &Path) -> Result<(), AppError> {
@@ -209,17 +277,21 @@ fn collect_patterns(refs: &[String], target: &str) -> Vec<VariantPattern> {
 fn format_cell(slot: &Slot, feature: &str, is_target: bool) -> String {
     match slot.evidence.get(feature) {
         Some(hits) if !hits.is_empty() => {
-            let first = &hits[0];
-            if hits.len() == 1 {
-                format!("✓ :{}", first.line)
+            let place = if hits[0].path_match {
+                "path".to_string()
             } else {
-                format!("✓ :{} (+{})", first.line, hits.len() - 1)
+                format!(":{}", hits[0].line)
+            };
+            if hits.len() == 1 {
+                format!("✓ {place}")
+            } else {
+                format!("✓ {place} (+{})", hits.len() - 1)
             }
         }
         _ if is_target && slot.is_consensus => {
             if let Some(ex) = slot.reference_examples.first() {
                 let short_file = ex.file.rsplit('/').next().unwrap_or(&ex.file);
-                format!("? (ref: {short_file}:{})", ex.line)
+                format!("? (ref: {})", ex.location(short_file))
             } else {
                 "?".to_string()
             }
@@ -299,7 +371,7 @@ fn format_compare_markdown(out: &CompareOutput, budget_bytes: usize, full: bool)
         String::new()
     };
     let header = format!(
-        "# TwinGrep Parity: {} vs `{}`\nScanned {} files in {}ms{} | {} hits | {} consensus slots | {} missing evidence\n\n",
+        "# TwinGrep Parity: {} vs `{}`\nScanned {} files in {}ms{} | {} hits | {} consensus slots | {} missing evidence\n{}\n",
         out.refs.join(", "),
         out.target,
         out.files_scanned,
@@ -307,7 +379,8 @@ fn format_compare_markdown(out: &CompareOutput, budget_bytes: usize, full: bool)
         skipped_note,
         out.total_hits,
         out.consensus_slots.len(),
-        out.missing_slot_ids.len()
+        out.missing_slot_ids.len(),
+        format_notes(&out.notes)
     );
 
     if out.consensus_slots.is_empty() {
@@ -369,16 +442,20 @@ fn format_compare_markdown(out: &CompareOutput, budget_bytes: usize, full: bool)
             let refs_str = slot
                 .reference_examples
                 .iter()
-                .map(|ex| format!("{} (`{}:{}`)", ex.feature, ex.file, ex.line))
+                .map(|ex| format!("{} (`{}`)", ex.feature, ex.location(&ex.file)))
                 .collect::<Vec<_>>()
                 .join(", ");
+            let mentioned = slot.mentioned_in.as_ref().map(|place| {
+                format!("; `{}` is mentioned in `{place}`", out.target)
+            });
             body_lines.push(format!(
-                "- `?` **`{}`** [{}]: seen in {}/{} refs — inspect {}",
+                "- `?` **`{}`** [{}]: seen in {}/{} refs — inspect {}{}",
                 slot.id,
                 slot.layer,
                 slot.ref_count,
                 out.refs.len(),
-                refs_str
+                refs_str,
+                mentioned.unwrap_or_default()
             ));
         }
     }
@@ -414,8 +491,9 @@ fn find_slot<'a>(slots: &'a [Slot], query: &str) -> Result<&'a Slot, AppError> {
         1 => Ok(matches[0]),
         0 => Err(AppError::runtime(format!("slot `{query}` not found"))),
         _ => Err(AppError::runtime(format!(
-            "slot `{query}` is ambiguous; matches: {}",
-            matches.iter().map(|s| s.id.as_str()).collect::<Vec<_>>().join(", ")
+            "slot `{query}` is ambiguous; {} matches: {}",
+            matches.len(),
+            join_bounded(&matches.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), 1024)
         ))),
     }
 }
@@ -425,11 +503,12 @@ fn format_slot_markdown(
     refs: &[String],
     target: &str,
     scan_ms: u64,
+    notes: &[String],
     budget_bytes: usize,
     full: bool,
 ) -> String {
     let header = format!(
-        "# Slot `{}` [{}]\nPath: `{}` | Status: `{}` | Consensus: {} ({}/{}) | {}ms\n\n",
+        "# Slot `{}` [{}]\nPath: `{}` | Status: `{}` | Consensus: {} ({}/{}) | {}ms\n{}\n",
         slot.id,
         slot.layer,
         slot.normalized_path,
@@ -437,7 +516,8 @@ fn format_slot_markdown(
         slot.is_consensus,
         slot.ref_count,
         refs.len(),
-        scan_ms
+        scan_ms,
+        format_notes(notes)
     );
 
     let mut lines: Vec<String> = Vec::new();
@@ -451,10 +531,14 @@ fn format_slot_markdown(
             Some(hits) if !hits.is_empty() => {
                 lines.push(format!("## {label} — ✓ ({} hit(s))", hits.len()));
                 for hit in hits.iter().take(10) {
-                    lines.push(format!(
-                        "- `{}:{}` (`{}`): `{}`",
-                        hit.file, hit.line, hit.matched_text, hit.snippet
-                    ));
+                    lines.push(if hit.path_match {
+                        format!("- `{}` (`{}`): file path", hit.file, hit.matched_text)
+                    } else {
+                        format!(
+                            "- `{}:{}` (`{}`): `{}`",
+                            hit.file, hit.line, hit.matched_text, hit.snippet
+                        )
+                    });
                 }
                 if hits.len() > 10 {
                     lines.push(format!("- _... and {} more hit(s)_", hits.len() - 10));
@@ -462,6 +546,9 @@ fn format_slot_markdown(
             }
             _ => {
                 lines.push(format!("## {label} — ? (no matching evidence)"));
+                if let Some(place) = slot.mentioned_in.as_ref().filter(|_| feat == target) {
+                    lines.push(format!("- mentioned in another feature's file: `{place}`"));
+                }
             }
         }
         lines.push(String::new());
@@ -491,9 +578,10 @@ fn run_cli(cli: Cli) -> Result<String, AppError> {
         } => {
             validate_root(&root)?;
             let patterns = validate_and_collect_patterns(&refs, &target, 2)?;
-            let scan = scan_repo(&root, &patterns).map_err(AppError::runtime)?;
+            let mut scan = scan_repo(&root, &patterns).map_err(AppError::runtime)?;
             let total_hits = scan.hits.len();
-            let all_slots = build_slots(scan.hits, &refs, &target, &patterns);
+            let all_slots = build_slots(std::mem::take(&mut scan.hits), &refs, &target, &patterns);
+            let notes = scan_notes(&scan, total_hits, &all_slots);
 
             let consensus_slots: Vec<Slot> = all_slots
                 .iter()
@@ -521,6 +609,7 @@ fn run_cli(cli: Cli) -> Result<String, AppError> {
                 consensus_slots,
                 missing_slot_ids,
                 other_slots,
+                notes,
             };
 
             if json {
@@ -543,8 +632,10 @@ fn run_cli(cli: Cli) -> Result<String, AppError> {
         } => {
             validate_root(&root)?;
             let patterns = validate_and_collect_patterns(&refs, &target, 1)?;
-            let scan = scan_repo(&root, &patterns).map_err(AppError::runtime)?;
-            let all_slots = build_slots(scan.hits, &refs, &target, &patterns);
+            let mut scan = scan_repo(&root, &patterns).map_err(AppError::runtime)?;
+            let total_hits = scan.hits.len();
+            let all_slots = build_slots(std::mem::take(&mut scan.hits), &refs, &target, &patterns);
+            let notes = scan_notes(&scan, total_hits, &all_slots);
             let slot = find_slot(&all_slots, &slot_id)?;
 
             if json {
@@ -552,11 +643,13 @@ fn run_cli(cli: Cli) -> Result<String, AppError> {
                 struct ShowOut<'a> {
                     scan_ms: u64,
                     skipped_files: usize,
+                    notes: Vec<String>,
                     slot: &'a Slot,
                 }
                 let mut rendered = serde_json::to_string_pretty(&ShowOut {
                     scan_ms: scan.scan_ms,
                     skipped_files: scan.skipped_files,
+                    notes,
                     slot,
                 })
                 .map_err(|e| AppError::runtime(e.to_string()))?;
@@ -568,6 +661,7 @@ fn run_cli(cli: Cli) -> Result<String, AppError> {
                     &refs,
                     &target,
                     scan.scan_ms,
+                    &notes,
                     budget_bytes,
                     full,
                 ))
@@ -583,6 +677,7 @@ fn run() -> Result<(), AppError> {
 }
 
 fn main() -> ExitCode {
+    redact::quiet_panics();
     match run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
@@ -885,6 +980,7 @@ mod tests {
                 is_consensus: true,
                 target_present: false,
                 status: "missing_evidence".to_string(),
+                mentioned_in: None,
                 evidence: std::collections::BTreeMap::new(),
                 reference_examples: Vec::new(),
             });
@@ -900,6 +996,7 @@ mod tests {
             consensus_slots,
             missing_slot_ids,
             other_slots: Vec::new(),
+            notes: Vec::new(),
         };
 
         let full_md = format_compare_markdown(&out, 400, true);
@@ -935,11 +1032,13 @@ mod tests {
                 is_consensus: true,
                 target_present: false,
                 status: "missing_evidence".to_string(),
+                mentioned_in: None,
                 evidence: std::collections::BTreeMap::new(),
                 reference_examples: Vec::new(),
             }],
             missing_slot_ids: vec!["svc/Order.java".to_string()],
             other_slots: Vec::new(),
+            notes: Vec::new(),
         };
 
         let val: serde_json::Value = serde_json::to_value(&out).unwrap();

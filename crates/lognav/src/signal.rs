@@ -1,6 +1,7 @@
-use crate::model::{Level, Signal};
+use crate::model::{lookup_dot_path, Level, Signal};
+use crate::timestamp::{clock_end, leading_ts, ts_at, TS_FIELD_CANDIDATES};
 use regex::Regex;
-use serde_json::Value;
+use serde_json::{Map, Value};
 use std::sync::OnceLock;
 
 struct SignalRegexes {
@@ -18,25 +19,41 @@ struct SignalRegexes {
     norm_num: Regex,
     norm_any_num: Regex,
     norm_ws: Regex,
+    norm_digit_groups: Regex,
+    norm_id: Regex,
+    norm_long_token: Regex,
+    access: Regex,
+    trailing_attrs: Regex,
+    attr: Regex,
+    rails_done: Regex,
 }
 
 fn regexes() -> &'static SignalRegexes {
     static RE: OnceLock<SignalRegexes> = OnceLock::new();
     RE.get_or_init(|| SignalRegexes {
+        // Words that look like a failure but say there was none: `0 errors`, `# fail 0`,
+        // `CRITICAL: 0`, `Failed requests: 0`, `failed=false`, `fail-fast`, `status = 'FAILED'`
         benign_zero_err: Regex::new(
-            r"(?i)(?:\b0\s+(?:errors?|fails?|failed|failures?|exceptions?)\b|\b(?:errors?|err|fails?|failed|failures?|error_count|err_count)\s*[:=]\s*0\b|\bno\s+errors?\b|\bwithout\s+errors?\b)",
+            r"(?ix)
+            \b0\s+(?:[a-z]+(?:s|\(s\))\s+)?(?:errors?|fails?|failed|failures?|exceptions?|critical|fatal)\b
+            |\b(?:errors?|err|fails?|failed|failures?|critical|fatal|error_count|err_count)
+              (?:\s+[a-z]+s)?\s*(?:[:=]\s*|\s)0\b
+            |\b(?:errors?|err|failed|failures?)=(?:false|none|null|nil|no)\b
+            |\bno\s+errors?\b|\bwithout\s+errors?\b
+            |\bfail-[a-z]|\bon-failure\b|\bcontinue-on-error\b
+            |(?:=|\bIN\s*\(|,)\s*'(?:fail|failed|failure|error)'",
         )
         .unwrap(),
         exc_name: Regex::new(
-            r"\b(?:[A-Za-z_][A-Za-z0-9_]*\.)*([A-Z][A-Za-z0-9_]*(?:Exception|Error|Fault|Panic))\b",
+            r"\b(?:[A-Za-z_][A-Za-z0-9_]*\.)*([A-Z][A-Za-z0-9_]*(?:Exception|Error|Fault|Panic))\b|\b(?:java\.lang\.|Uncaught )(Exception|Error)\b",
         )
         .unwrap(),
         fatal_kw: Regex::new(
-            r"\b(?:FATAL|CRITICAL|PANIC|OOMKilled|SIGSEGV|SIGKILL)\b|Segmentation fault|panicked at",
+            r"\b(?:FATAL|CRITICAL|PANIC|OOMKilled|SIGSEGV|SIGKILL)\b|Segmentation fault|panicked at|^fatal error: |\(core dumped\)|^terminate called after|\bOut of memory: Kill|\boom-kill\b|PHP Fatal error:",
         )
         .unwrap(),
         error_kw: Regex::new(
-            r"(?:^\s*(?:\[?ERROR\]?|\bERROR\s*[-:\]])|\bERROR\b|Traceback \(most recent call last\):|Assertion failed)",
+            r"(?:^\s*(?:\[?ERROR\]?|\bERROR\s*[-:\]])|\bERROR\b|Traceback \(most recent call last\):|Assertion failed|\bI/O error\b|\bERR_PNPM_)",
         )
         .unwrap(),
         fail_kw: Regex::new(r"(?i)\b(?:FAIL|FAILED|FAILURE)\b").unwrap(),
@@ -47,15 +64,46 @@ fn regexes() -> &'static SignalRegexes {
         norm_hex: Regex::new(r"\b0x[0-9a-fA-F]+\b|\b[0-9a-fA-F]{12,}\b").unwrap(),
         ipv6_cand: Regex::new(r"[0-9a-fA-F:]{3,39}").unwrap(),
         norm_ip: Regex::new(r"\b\d{1,3}(?:\.\d{1,3}){3}(?::\d+)?\b").unwrap(),
-        norm_ts: Regex::new(r"\b\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:[.,]\d+)?(?:Z|[+-]\d{2}:?\d{2})?\b").unwrap(),
-        norm_dur: Regex::new(r"\b\d+(?:\.\d+)?(?:ms|us|ns|s)\b").unwrap(),
+        norm_ts: Regex::new(r"\b(?:\d{4}[-/]\d{2}[-/]\d{2}[T ]|\d{2}/[A-Z][a-z]{2}/\d{4}:)\d{2}:\d{2}:\d{2}(?:[.,]\d+)?(?:Z| ?[+-]\d{2}:?\d{2})?\b").unwrap(),
+        norm_dur: Regex::new(r"\b(?:\d+(?:\.\d+)?(?:ms|us|µs|ns|s|m|h))+\b").unwrap(),
         norm_num: Regex::new(r"\b\d{2,}\b").unwrap(),
         norm_any_num: Regex::new(r"\b\d+\b").unwrap(),
         norm_ws: Regex::new(r"\s+").unwrap(),
+        // `123_456`: one id, not two numbers
+        norm_digit_groups: Regex::new(r"\b\d+(?:_\d+)+\b").unwrap(),
+        // `order_12345`; short suffixes such as `x86_64` or `worker_1` stay
+        norm_id: Regex::new(r"_\d{4,}(?:_\d+)*\b").unwrap(),
+        norm_long_token: Regex::new(r"\b[A-Za-z0-9]{8,}\b").unwrap(),
+        // `"GET /x HTTP/1.1" 500`, `GET /x 500`, `GET https://x "HTTP/1.1 500`
+        access: Regex::new(
+            r#"\b(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)\s+"?([^\s"]+)"?(\s+HTTP/[\d.]+")?\s+("HTTP/[\d.]+\s+)?(\d{3})\b"#,
+        )
+        .unwrap(),
+        trailing_attrs: Regex::new(
+            r#"(?:\s+[A-Za-z_][\w.\-]*=(?:"(?:[^"\\]|\\.)*"|[^\s"]+))+\s*$"#,
+        )
+        .unwrap(),
+        rails_done: Regex::new(r"\bCompleted (\d{3}) [A-Z][a-z]").unwrap(),
+        attr: Regex::new(r#"([A-Za-z_][\w.\-]*)=("(?:[^"\\]|\\.)*"|[^\s"]+)"#).unwrap(),
     })
 }
 
-const LEVEL_KEYS: &[&str] = &["level", "lvl", "severity", "log_level", "logLevel"];
+const LEVEL_KEYS: &[&str] = &[
+    "level",
+    "lvl",
+    "severity",
+    "log_level",
+    "logLevel",
+    "levelname",
+    "log.level",
+    "@l",
+    "Level",
+    "LogLevel",
+    // OpenTelemetry
+    "SeverityText",
+    "severityText",
+    "severity_text",
+];
 const ERR_KEYS: &[&str] = &[
     "err",
     "error",
@@ -70,26 +118,129 @@ const ERR_KEYS: &[&str] = &[
     "stacktrace",
     "traceback",
 ];
-const STATUS_KEYS: &[&str] = &["status", "statusCode", "status_code", "http_status"];
-const MSG_KEYS: &[&str] = &[
-    "msg", "message", "text", "reason", "why", "detail", "details", "summary",
+const STATUS_KEYS: &[&str] = &[
+    "status",
+    "statusCode",
+    "status_code",
+    "http_status",
+    "res.statusCode",
+    "response.status",
+    "response.statusCode",
+    "httpRequest.status",
+    "http.status_code",
+    "http.response.status_code",
+    "elb_status_code",
+    "target_status_code",
 ];
+/// Attributes whose value says what went wrong, so it stays in the signature.
+const TELLING_ATTRS: &[&str] = &[
+    "err",
+    "error",
+    "exception",
+    "cause",
+    "reason",
+    "code",
+    "status",
+    "kind",
+    "type",
+    "state",
+];
+const MSG_KEYS: &[&str] = &[
+    "msg",
+    "message",
+    "text",
+    "reason",
+    "why",
+    "detail",
+    "details",
+    "summary",
+    "MESSAGE",
+    "@m",
+    "@mt",
+    "Message",
+    "MessageTemplate",
+    "RenderedMessage",
+    "short_message",
+    "log",
+    "desc",
+    // OpenTelemetry, Google Cloud, Azure, Rust tracing
+    "Body",
+    "body",
+    "textPayload",
+    "jsonPayload.message",
+    "properties.message",
+    "fields.message",
+];
+
+/// Level written in a JSON value: a name, or a pino/bunyan number.
+pub fn level_of_value(v: &Value) -> Option<Level> {
+    if let Some(s) = v.as_str() {
+        return Level::parse_str(s);
+    }
+    match v.as_i64()? {
+        10 => Some(Level::Trace),
+        20 => Some(Level::Debug),
+        30 => Some(Level::Info),
+        40 => Some(Level::Warn),
+        50 => Some(Level::Error),
+        60 => Some(Level::Fatal),
+        _ => None,
+    }
+}
 
 /// Extract severity level from a JSON object (before any pruning).
 pub fn detect_json_level(val: &Value) -> Level {
     let Some(obj) = val.as_object() else {
         return Level::Unknown;
     };
-    for &k in LEVEL_KEYS {
-        if let Some(v) = obj.get(k) {
-            if let Some(s) = v.as_str() {
-                if let Some(lvl) = Level::parse_str(s) {
-                    return lvl;
-                }
-            }
+    let int = |k: &str| {
+        let v = obj.get(k)?;
+        v.as_i64().or_else(|| v.as_str()?.parse().ok())
+    };
+    // GELF and journald use syslog numbers
+    if obj.contains_key("short_message") || obj.contains_key("PRIORITY") {
+        if let Some(l) = int("PRIORITY")
+            .or_else(|| int("level"))
+            .and_then(Level::from_syslog)
+        {
+            return l;
         }
     }
-    Level::Unknown
+    if let Some(l) = LEVEL_KEYS
+        .iter()
+        .find_map(|k| lookup_dot_path(val, k).and_then(level_of_value))
+    {
+        return l;
+    }
+    // MongoDB `"s":"E"`; Heroku router `at=error`
+    let mongo = obj
+        .get("s")
+        .filter(|_| obj.contains_key("c") && obj.contains_key("t"));
+    let otel = || match int("SeverityNumber").or_else(|| int("severityNumber"))? {
+        1..=4 => Some(Level::Trace),
+        5..=8 => Some(Level::Debug),
+        9..=12 => Some(Level::Info),
+        13..=16 => Some(Level::Warn),
+        17..=20 => Some(Level::Error),
+        21..=24 => Some(Level::Fatal),
+        _ => None,
+    };
+    // Datadog writes the level to `status`
+    let word = |k: &str| Level::from_word(obj.get(k)?.as_str()?);
+    mongo
+        .and_then(level_of_value)
+        .or_else(otel)
+        .or_else(|| word("at"))
+        .or_else(|| word("status"))
+        .unwrap_or(Level::Unknown)
+}
+
+fn http_status(val: &Value) -> Option<i64> {
+    STATUS_KEYS.iter().find_map(|k| {
+        let v = lookup_dot_path(val, k)?;
+        let code = v.as_i64().or_else(|| v.as_str()?.parse().ok())?;
+        (100..=599).contains(&code).then_some(code)
+    })
 }
 
 /// Signal-Before-Prune: inspect the FULL JSON value before any de-bloating/pruning.
@@ -122,7 +273,7 @@ pub fn detect_json_signal(val: &Value) -> (Level, Option<Signal>, bool) {
     let mut err_field_val: Option<(String, String)> = None;
     for &k in ERR_KEYS {
         if let Some(v) = obj.get(k) {
-            if let Some(desc) = non_empty_error_value(v) {
+            if let Some(desc) = error_field(k, v) {
                 err_field_val = Some((k.to_string(), desc));
                 break;
             }
@@ -134,7 +285,7 @@ pub fn detect_json_signal(val: &Value) -> (Level, Option<Signal>, bool) {
             if let Some(child_obj) = parent_v.as_object() {
                 for &k in ERR_KEYS {
                     if let Some(v) = child_obj.get(k) {
-                        if let Some(desc) = non_empty_error_value(v) {
+                        if let Some(desc) = error_field(k, v) {
                             err_field_val = Some((format!("{parent_k}.{k}"), desc));
                             break;
                         }
@@ -148,40 +299,42 @@ pub fn detect_json_signal(val: &Value) -> (Level, Option<Signal>, bool) {
     }
 
     // 3. HTTP status codes
-    let mut http_5xx: Option<i64> = None;
-    let mut is_4xx = false;
-    for &k in STATUS_KEYS {
-        if let Some(code) = obj.get(k).and_then(Value::as_i64) {
-            if (500..=599).contains(&code) {
-                http_5xx = Some(code);
-                break;
-            } else if (400..=499).contains(&code) {
-                is_4xx = true;
-            }
-        }
-    }
+    let status = http_status(val);
+    let http_5xx = status.filter(|c| *c >= 500);
+    let is_4xx = status.is_some_and(|c| (400..=499).contains(&c));
 
     // Prioritize strongest structured signal
     if let Some((ek, ev)) = err_field_val {
-        let sig_lvl = if level >= Level::Error {
-            level
-        } else {
-            Level::Error
+        // A logger that wrote WARN or INFO next to an error field meant it
+        let sig_lvl = match level {
+            Level::Unknown => Level::Error,
+            l if l >= Level::Error => l,
+            Level::Warn => Level::Warn,
+            _ if bool_fail || http_5xx.is_some() => Level::Error,
+            _ => Level::Warn,
         };
         let norm = normalize_signature(&ev);
-        let sig = if ctx_prefix.is_empty() {
-            format!("{ek}={norm}")
-        } else {
-            format!("{ctx_prefix} {ek}={norm}")
+        let msg = first_msg_str(val).map(|m| normalize_signature(&m));
+        let head = match msg {
+            Some(m) if !m.is_empty() && m != norm => truncate_clean(&m, 90),
+            _ => String::new(),
         };
+        let base = [ctx_prefix.as_str(), head.as_str()]
+            .iter()
+            .filter(|p| !p.is_empty())
+            .copied()
+            .collect::<Vec<_>>()
+            .join(" ");
+        let sig = format!("{base} {ek}={norm}").trim_start().to_string();
         let sample = truncate_clean(&format!("{ek}={ev}"), 140);
         return (
             sig_lvl,
             Some(Signal {
                 level: sig_lvl,
                 kind: "err",
-                signature: sig,
+                signature: truncate_clean(&sig, 160),
                 sample,
+                group: (!head.is_empty()).then(|| format!("{} {base}", sig_lvl.as_name())),
             }),
             is_4xx,
         );
@@ -193,7 +346,7 @@ pub fn detect_json_signal(val: &Value) -> (Level, Option<Signal>, bool) {
         } else {
             Level::Error
         };
-        let msg_hint = first_msg_str(obj).unwrap_or_default();
+        let msg_hint = first_msg_str(val).unwrap_or_default();
         let sig = if ctx_prefix.is_empty() {
             if msg_hint.is_empty() {
                 format!("HTTP {code}")
@@ -210,6 +363,7 @@ pub fn detect_json_signal(val: &Value) -> (Level, Option<Signal>, bool) {
                 kind: "http_5xx",
                 signature: sig,
                 sample: format!("status={code} {msg_hint}").trim().to_string(),
+                group: None,
             }),
             is_4xx,
         );
@@ -221,7 +375,7 @@ pub fn detect_json_signal(val: &Value) -> (Level, Option<Signal>, bool) {
         } else {
             Level::Error
         };
-        let msg_hint = first_msg_str(obj).unwrap_or_default();
+        let msg_hint = first_msg_str(val).unwrap_or_default();
         let sig = if !msg_hint.is_empty() {
             let norm = normalize_signature(&msg_hint);
             if ctx_prefix.is_empty() {
@@ -241,6 +395,7 @@ pub fn detect_json_signal(val: &Value) -> (Level, Option<Signal>, bool) {
                 kind: "ok=false",
                 signature: sig,
                 sample: truncate_clean(&format!("ok=false {msg_hint}"), 140),
+                group: None,
             }),
             is_4xx,
         );
@@ -248,7 +403,7 @@ pub fn detect_json_signal(val: &Value) -> (Level, Option<Signal>, bool) {
 
     // 4. Structured level ERROR / FATAL
     if level >= Level::Error {
-        let msg_hint = first_msg_str(obj).unwrap_or_default();
+        let msg_hint = first_msg_str(val).unwrap_or_default();
         let sig = if !msg_hint.is_empty() {
             let norm = normalize_signature(&msg_hint);
             if ctx_prefix.is_empty() {
@@ -268,31 +423,30 @@ pub fn detect_json_signal(val: &Value) -> (Level, Option<Signal>, bool) {
                 kind: "level",
                 signature: sig,
                 sample: truncate_clean(&msg_hint, 140),
+                group: None,
             }),
             is_4xx,
         );
     }
 
-    // 5. Inspect message fields for embedded exceptions/failures (even when level is missing or INFO)
-    for &k in MSG_KEYS {
-        if let Some(s) = obj.get(k).and_then(Value::as_str) {
-            if let Some((sig_lvl, kind, raw_sig)) = match_failure_in_text(s, level) {
-                let final_lvl = if sig_lvl > level { sig_lvl } else { level };
-                let sig = if ctx_prefix.is_empty() {
-                    raw_sig
-                } else {
-                    format!("{ctx_prefix} {raw_sig}")
-                };
-                return (
-                    final_lvl,
-                    Some(Signal {
-                        level: sig_lvl,
-                        kind,
-                        signature: sig,
-                        sample: truncate_clean(s, 140),
-                    }),
-                    is_4xx,
-                );
+    // 5. No level field: the message may be a complete log line of its own (`INFO …`, nested
+    // JSON), as in Docker's `log` or CloudWatch's `message`
+    if level == Level::Unknown {
+        for &k in MSG_KEYS {
+            let Some(s) = lookup_dot_path(val, k).and_then(Value::as_str) else {
+                continue;
+            };
+            let (l, sig, _) = analyze_text(s, Level::Unknown);
+            if let Some(mut sig) = sig {
+                if !ctx_prefix.is_empty() {
+                    sig.signature = format!("{ctx_prefix} {}", sig.signature);
+                    sig.group = sig.group.map(|g| format!("{ctx_prefix} {g}"));
+                }
+                return (l, Some(sig), is_4xx);
+            }
+            if l != Level::Unknown {
+                level = l;
+                break;
             }
         }
     }
@@ -313,6 +467,7 @@ pub fn detect_json_signal(val: &Value) -> (Level, Option<Signal>, bool) {
                     format!("{ctx_prefix} HTTP 4xx")
                 },
                 sample: "HTTP 4xx".to_string(),
+                group: None,
             }),
             true,
         );
@@ -320,7 +475,7 @@ pub fn detect_json_signal(val: &Value) -> (Level, Option<Signal>, bool) {
 
     // 7. Structured WARN level
     if level == Level::Warn {
-        let msg_hint = first_msg_str(obj).unwrap_or_default();
+        let msg_hint = first_msg_str(val).unwrap_or_default();
         let norm = normalize_signature(&msg_hint);
         let sig = if ctx_prefix.is_empty() {
             format!("WARN: {norm}")
@@ -336,6 +491,7 @@ pub fn detect_json_signal(val: &Value) -> (Level, Option<Signal>, bool) {
                 kind: "warn",
                 signature: sig,
                 sample: truncate_clean(&msg_hint, 140),
+                group: None,
             }),
             false,
         );
@@ -344,96 +500,432 @@ pub fn detect_json_signal(val: &Value) -> (Level, Option<Signal>, bool) {
     (level, None, false)
 }
 
+/// Level, signal and embedded fields of a plaintext record.
+pub fn analyze_text(text: &str, known_level: Level) -> (Level, Option<Signal>, Option<Value>) {
+    let first = first_line(text);
+    let (attrs, whole) = match embedded_fields(first) {
+        Some((v, whole)) => (Some(v), whole),
+        None => (None, false),
+    };
+    if let (Some(v), true) = (&attrs, whole) {
+        let (level, mut signal, _) = detect_json_signal(v);
+        if let (Some(sig), (Some(svc), _)) = (signal.as_mut(), extract_service_prefix(first)) {
+            sig.signature = format!("{svc} {}", sig.signature);
+            sig.group = sig.group.take().map(|g| format!("{svc} {g}"));
+        }
+        return (level, signal, attrs);
+    }
+    let (level, signal) = detect_text_signal(text, known_level);
+    (level, signal, attrs)
+}
+
+/// Fields written inside a text line, and whether they are the whole record (a JSON object
+/// behind a transport prefix, or logfmt) rather than extras after a message.
+fn embedded_fields(line: &str) -> Option<(Value, bool)> {
+    let body = strip_transport(line);
+    if body.starts_with('{') {
+        if let Ok(v @ Value::Object(_)) = serde_json::from_str(body) {
+            return Some((v, true));
+        }
+    }
+    if line.contains('=') {
+        let map = logfmt_fields(line);
+        let has = |keys: &[&str]| keys.iter().any(|k| map.contains_key(*k));
+        let level = has(LEVEL_KEYS);
+        let whole = map
+            .get("at")
+            .and_then(Value::as_str)
+            .is_some_and(|v| Level::from_word(v).is_some())
+            || (has(&["msg", "message"]) && (level || has(ERR_KEYS) || has(TS_FIELD_CANDIDATES)))
+            || (map.len() >= 4 && level);
+        // `ERROR player died level=3 hp=0`: the logger's own level is in front
+        let whole = whole && detect_text_level(line) == Level::Unknown;
+        if whole || map.len() >= 2 {
+            return Some((Value::Object(map), whole));
+        }
+    }
+    // `message {"id":1}`
+    let start = line.find(" {\"")? + 1;
+    let mut values = serde_json::Deserializer::from_str(&line[start..]).into_iter::<Value>();
+    match values.next() {
+        Some(Ok(v @ Value::Object(_))) => Some((v, false)),
+        _ => None,
+    }
+}
+
+/// Drop what log shippers put before the application's own line: `svc |`, timestamps,
+/// `stdout F`, `[pod/name]`.
+fn strip_transport(line: &str) -> &str {
+    let (_, mut rest) = extract_service_prefix(line);
+    for _ in 0..4 {
+        rest = rest.trim_start();
+        if let Some(end) = ts_at(rest).map(|(end, _)| end).or_else(|| clock_end(rest)) {
+            rest = &rest[end..];
+        } else if let Some(after) = ["stdout F ", "stderr F ", "stdout P ", "stderr P "]
+            .iter()
+            .find_map(|p| rest.strip_prefix(p))
+        {
+            rest = after;
+        } else if let Some(pos) = rest.strip_prefix('[').and_then(|r| r.find("] {")) {
+            rest = &rest[pos + 2..];
+        } else {
+            break;
+        }
+    }
+    rest.trim()
+}
+
+/// `key=value key="quoted value"` pairs; words that are not pairs are skipped.
+fn logfmt_fields(line: &str) -> Map<String, Value> {
+    let mut map = Map::new();
+    for c in regexes().attr.captures_iter(line) {
+        let raw = &c[2];
+        let value = if let Some(q) = raw.strip_prefix('"') {
+            // Go's %q is close enough to a JSON string; fall back to the text between the quotes
+            serde_json::from_str(raw)
+                .unwrap_or_else(|_| Value::String(q.trim_end_matches('"').to_string()))
+        } else {
+            match raw {
+                "null" | "nil" | "<nil>" => Value::Null,
+                "true" => Value::Bool(true),
+                "false" => Value::Bool(false),
+                _ => match raw.parse::<i64>() {
+                    Ok(n) if n.to_string() == raw => Value::from(n),
+                    _ => Value::String(raw.to_string()),
+                },
+            }
+        };
+        map.entry(c[1].to_string()).or_insert(value);
+    }
+    map
+}
+
+/// `(method, path, status, is_access_log_line)` of an HTTP request logged as text.
+pub fn http_access(line: &str) -> Option<(&str, &str, i64, bool)> {
+    let c = regexes().access.captures(line)?;
+    let code: i64 = c[5].parse().ok()?;
+    let path = c.get(2)?.as_str();
+    (100..=599).contains(&code).then_some((
+        c.get(1)?.as_str(),
+        path.split('?').next().unwrap_or(path),
+        code,
+        c.get(3).is_some() || c.get(4).is_some(),
+    ))
+}
+
 /// Detect level and signal from a plaintext or logcat record.
 pub fn detect_text_signal(text: &str, known_level: Level) -> (Level, Option<Signal>) {
-    let mut level = known_level;
-    if level == Level::Unknown {
-        level = detect_text_level(text);
-    }
-
-    // Check explicit failure keywords/exceptions first (even if level is INFO or Unknown)
-    if let Some((sig_lvl, kind, sig)) = match_failure_in_text(text, level) {
-        let final_lvl = if sig_lvl > level { sig_lvl } else { level };
-        return (
-            final_lvl,
-            Some(Signal {
-                level: sig_lvl,
-                kind,
-                signature: sig,
-                sample: truncate_clean(first_line(text), 140),
-            }),
-        );
-    }
-
-    if level >= Level::Error {
-        let first = first_line(text);
-        let sig = format!("{}: {}", level.as_name(), normalize_signature(first));
-        return (
+    let first = first_line(text);
+    let level = if known_level == Level::Unknown {
+        detect_text_level(text)
+    } else {
+        known_level
+    };
+    let signal = |level: Level, kind: &'static str, signature: String| {
+        let sig = Signal {
             level,
-            Some(Signal {
-                level,
-                kind: "level",
-                signature: sig,
-                sample: truncate_clean(first, 140),
-            }),
-        );
+            kind,
+            signature,
+            sample: truncate_clean(first, 140),
+            group: None,
+        };
+        (level, Some(sig))
+    };
+
+    if let Some((method, path, code, access_log)) = http_access(first) {
+        let svc = extract_service_prefix(first).0;
+        let svc = svc.map(|s| format!("{s} ")).unwrap_or_default();
+        if code >= 500 && level < Level::Error {
+            let sig = normalize_tokens(&format!("{svc}HTTP {code} {method} {path}"), 140).replacen(
+                "HTTP <n>",
+                &format!("HTTP {code}"),
+                1,
+            );
+            return signal(Level::Error, "http_5xx", sig);
+        }
+        if code >= 400 && level < Level::Warn {
+            return signal(Level::Warn, "http_4xx", format!("{svc}HTTP {code}"));
+        }
+        if access_log && level < Level::Warn {
+            return (level, None);
+        }
+    }
+    let rails = first
+        .contains("Completed ")
+        .then(|| regexes().rails_done.captures(first));
+    if let Some(c) = rails.flatten() {
+        if c[1].starts_with('5') && level < Level::Error {
+            let rest = &first[c.get(0).map_or(0, |m| m.start())..];
+            let sig = format!("HTTP {}: {}", &c[1], normalize_tokens(rest, 120));
+            return signal(Level::Error, "http_5xx", sig);
+        }
+    }
+    if is_test_progress(strip_leading_ts(first)) {
+        return (level, None);
     }
 
-    if level == Level::Warn {
-        let first = first_line(text);
-        let sig = format!("WARN: {}", normalize_signature(first));
-        return (
-            level,
-            Some(Signal {
-                level: Level::Warn,
-                kind: "warn",
-                signature: sig,
-                sample: truncate_clean(first, 140),
-            }),
-        );
+    // A level the application wrote wins over failure words in the message. Only an attached
+    // stack trace can raise it.
+    let multi_line = text.trim_end().contains('\n');
+    let has_stack = level < Level::Warn && multi_line;
+    if level == Level::Unknown || level >= Level::Error || has_stack {
+        if let Some((found, kind, sig)) = match_failure_in_text(text) {
+            // `ERROR charge failed` + traceback: keep the message next to the exception
+            let sig = if level >= Level::Error
+                && multi_line
+                && !is_dotnet_header(first)
+                && match_failure_in_text(first).map_or(true, |(_, k, _)| k != kind)
+            {
+                truncate_clean(&format!("{}: {sig}", normalize_signature(first)), 200)
+            } else {
+                sig
+            };
+            return signal(found.max(level), kind, sig);
+        }
     }
-
+    if level >= Level::Warn {
+        let head = if is_dotnet_header(first) {
+            text.split_whitespace().collect::<Vec<_>>().join(" ")
+        } else {
+            first.to_string()
+        };
+        let kind = if level == Level::Warn {
+            "warn"
+        } else {
+            "level"
+        };
+        let sig = format!("{}: {}", level.as_name(), normalize_signature(&head));
+        return signal(level, kind, sig);
+    }
     (level, None)
 }
 
+/// `=== RUN TestError`, `ok 1 - throws TypeError`, `test_error PASSED`: a test name or a commit
+/// subject is not a failure.
+fn is_test_progress(line: &str) -> bool {
+    [
+        "=== RUN",
+        "=== PAUSE",
+        "=== CONT",
+        "--- PASS",
+        "--- SKIP",
+        "PASS ",
+        "ok  \t",
+        "✓ ",
+        "✔ ",
+        "HEAD is now at ",
+    ]
+    .iter()
+    .any(|p| line.starts_with(p))
+        || line.ends_with(" PASSED")
+        || line.contains(" PASSED ")
+        || line
+            .strip_prefix("ok ")
+            .is_some_and(|r| r.starts_with(|c: char| c.is_ascii_digit()))
+}
+
+/// `fail: Shop.PayController[0]`: the message is on the next, indented line.
+pub fn is_dotnet_header(line: &str) -> bool {
+    ["trce: ", "dbug: ", "info: ", "warn: ", "fail: ", "crit: "]
+        .iter()
+        .any(|p| line.starts_with(p))
+        && line.trim_end().ends_with(']')
+}
+
+/// Frames that tools draw around an error (`│ Error: …`, ` ⨯ Error: …`).
+fn strip_decoration(line: &str) -> &str {
+    line.trim_start_matches([
+        ' ', '│', '╷', '╵', '┃', '⨯', '✖', '✗', '✘', '×', '❌', '●', '▲',
+    ])
+}
+
+/// Level written in the header of a text line, before the message starts.
+///
+/// Walks over header tokens (times, PIDs, `[thread]`, `logger.name`). A few plain words are
+/// skipped too (host, container or job name), but after one only an uppercase level name counts.
 pub fn detect_text_level(line: &str) -> Level {
-    let first = first_line(line).trim_start();
-    // Strip optional Docker Compose / k8s `service | ` prefix
-    let (_, without_svc) = extract_service_prefix(first);
-    let prefix: String = without_svc.chars().take(80).collect();
-    // Strip leading timestamp if present
-    let after_ts = strip_leading_ts(&prefix);
-    let trimmed = after_ts.trim_start_matches(['[', '(', ' ', '\t', '|', '-']);
-    let tok_len = trimmed
-        .bytes()
-        .take_while(|b| b.is_ascii_alphabetic())
-        .count();
-    let tok = &trimmed[..tok_len];
-    let after_tok = trimmed.as_bytes().get(tok_len).copied();
-    match tok {
-        "FATAL" | "CRITICAL" | "CRIT" | "PANIC" | "EMERG" => Level::Fatal,
-        "ERROR" | "ERR" | "SEVERE" => Level::Error,
-        "WARN" | "WARNING" => Level::Warn,
-        "INFO" | "NOTICE" => Level::Info,
-        "DEBUG" => Level::Debug,
-        "TRACE" | "VERBOSE" => Level::Trace,
-        _ => {
-            // Recognize compiler/tool lowercase prefixes like `warning: deprecated`, `error[E0308]: ...`
-            if matches!(after_tok, Some(b':' | b'[' | b']' | b'(')) {
-                match tok.to_ascii_uppercase().as_str() {
-                    "FATAL" | "CRITICAL" | "PANIC" => Level::Fatal,
-                    "ERROR" | "ERR" => Level::Error,
-                    "WARN" | "WARNING" => Level::Warn,
-                    "INFO" => Level::Info,
-                    "DEBUG" => Level::Debug,
-                    "TRACE" => Level::Trace,
-                    _ => Level::Unknown,
-                }
-            } else {
-                Level::Unknown
-            }
+    let (_, line) = extract_service_prefix(first_line(line));
+    let mut rest = strip_decoration(line);
+    let mut fallback = Level::Unknown;
+    // syslog `<PRI>`, optionally followed by the RFC 5424 version
+    if let Some((pri, after)) = rest.strip_prefix('<').and_then(|r| r.split_once('>')) {
+        if let Some(l) = pri
+            .parse::<i64>()
+            .ok()
+            .and_then(|p| Level::from_syslog(p & 7))
+        {
+            fallback = l;
+            rest = after.strip_prefix("1 ").unwrap_or(after);
         }
     }
+    if rest.starts_with("ERR_PNPM_") {
+        return Level::Error;
+    }
+    let mut after_ts = false;
+    let mut skipped = 0;
+    let mut prev = "";
+    for n in 0..14 {
+        rest = rest.trim_start_matches([' ', '\t', '|', '#', ']', ',']);
+        let inner = rest.strip_prefix('[').unwrap_or(rest);
+        if let Some((end, _)) = ts_at(inner) {
+            // klog: `E1229 17:00:00.123456`
+            let b = inner.as_bytes();
+            if b[1].is_ascii_digit() && !b[0].is_ascii_digit() {
+                return Level::parse_str(&inner[..1]).unwrap_or(fallback);
+            }
+            let syslog = b[0].is_ascii_alphabetic();
+            rest = &inner[end..];
+            if syslog && !rest.starts_with(']') {
+                // `Dec 29 17:00:00 myhost app[1]:`: the host may be any word
+                if let Some((host, after)) = rest.trim_start().split_once(' ') {
+                    if level_token(host, false).is_none() && !host.ends_with(':') {
+                        rest = after;
+                    }
+                }
+            }
+            (after_ts, skipped, prev) = (true, 0, "");
+            continue;
+        }
+        if let Some(end) = clock_end(inner) {
+            rest = &inner[end..];
+            after_ts = true;
+            continue;
+        }
+        let end = if rest.starts_with('[') {
+            rest.find(']').filter(|p| *p <= 80).map(|p| p + 1)
+        } else {
+            None
+        };
+        let end = end.unwrap_or_else(|| rest.find([' ', '\t', '|', ',']).unwrap_or(rest.len()));
+        let (tok, tail) = rest.split_at(end);
+        // Keys of a JSON body are not header words: `10:01:02 {"ok": true, "err": null}`
+        if tok.is_empty() || tok == "{" || tok.starts_with("{\"") {
+            break;
+        }
+        let next = tail.trim_start();
+        // `# ERROR: 0`, `(HIGH: 0, CRITICAL: 0)` are counts
+        let after_number = next.trim_start_matches(|c: char| c.is_ascii_digit());
+        let counts = tok.ends_with(':')
+            && after_number.len() < next.len()
+            && (after_number.trim().is_empty() || after_number.starts_with([')', ',']));
+        if !counts {
+            // What makes a lowercase or capitalised word a level and not part of a sentence
+            let column = after_ts && (tail.starts_with('\t') || tail.starts_with("  "));
+            let located = prev.bytes().any(|b| b.is_ascii_digit())
+                && (prev.ends_with(':')
+                    || prev
+                        .split_once(':')
+                        .is_some_and(|(l, c)| is_number(l) && is_number(c)));
+            let first_word =
+                n == 0 && next.starts_with(|c: char| c.is_ascii_uppercase() || c == '"');
+            let marked =
+                column || located || prev == "npm" || prev == "-" || (first_word && tok == "error");
+            let level = if skipped == 0 {
+                level_token(tok, marked)
+            } else {
+                strict_level(tok)
+            };
+            if let Some(l) = level
+                .or_else(|| (skipped == 0).then(|| letter_level(n, tok, next, prev, after_ts))?)
+            {
+                return l;
+            }
+        }
+        let header_like = tok.starts_with(['[', '<'])
+            || tok.bytes().any(|b| b.is_ascii_digit())
+            || tok.contains(['-', '_', '.', '/', '@', '$', ':'])
+            || matches!(tok, "npm" | "stdout" | "stderr" | "F" | "P")
+            // `ts - logger - LEVEL - msg`, `logger | LEVEL`, `ts,LEVEL,logger`
+            || (prev == "-" && next.starts_with("- "))
+            || tail.starts_with(',')
+            || next.starts_with('|');
+        if !header_like {
+            skipped += 1;
+            // `job name<TAB>step name<TAB>2026-…Z ##[error]…`
+            if skipped > 3 {
+                match leading_ts(line).filter(|(start, ..)| *start > line.len() - rest.len()) {
+                    Some((start, ..)) => rest = &line[start..],
+                    None => break,
+                }
+                continue;
+            }
+        }
+        prev = tok;
+        rest = tail;
+    }
+    fallback
+}
+
+fn is_number(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// Full level names in capitals, for places where a sentence may already have started.
+fn strict_level(tok: &str) -> Option<Level> {
+    let word = tok.trim_matches(|c: char| "[](){}<>:-*".contains(c));
+    matches!(
+        word,
+        "FATAL" | "CRITICAL" | "SEVERE" | "ERROR" | "WARN" | "WARNING" | "INFO" | "DEBUG" | "TRACE"
+    )
+    .then(|| Level::from_word(word))?
+}
+
+/// Levels written as one letter.
+fn letter_level(n: usize, tok: &str, next: &str, prev: &str, after_ts: bool) -> Option<Level> {
+    let letter = tok.get(..1)?;
+    let level = Level::parse_str(letter).filter(|_| letter != "A" && letter != "a")?;
+    let upper = letter.as_bytes()[0].is_ascii_uppercase();
+    let found = match &tok[1..] {
+        // Android and MongoDB: `… 1234 1235 E Tag:`, `<ts> I NETWORK`
+        "" => after_ts && prev.bytes().all(|b| b.is_ascii_digit()),
+        // apt `E: Unable to locate`, kotlinc `e: file:///…`
+        ":" => {
+            n == 0
+                && matches!(letter, "E" | "W" | "e" | "w")
+                && (upper || next.starts_with("file:"))
+        }
+        // logcat `E/Tag( 123): …`, `E/Tag: …`
+        t if t.starts_with('/') && t.len() > 1 => {
+            upper
+                && (n == 0 || after_ts)
+                && (next.starts_with(['(', ':']) || t.contains('(') || t.ends_with(':'))
+        }
+        _ => false,
+    };
+    found.then_some(level)
+}
+
+/// Read one header token as a level: `ERROR`, `[error]`, `<Error>:`, `[core:error]`,
+/// `production.ERROR:`, `ERRO[0002]`, `INFO/MainProcess]`, `WARNING:logger:message`, `error:`.
+/// Lowercase needs something to mark it as a level.
+fn level_token(tok: &str, marked: bool) -> Option<Level> {
+    // PostgreSQL: the statement it logs is not an event
+    if matches!(
+        tok,
+        "LOG:" | "STATEMENT:" | "DETAIL:" | "HINT:" | "CONTEXT:"
+    ) {
+        return Some(Level::Info);
+    }
+    let bracketed = tok.starts_with(['[', '<']);
+    let core = tok.trim_matches(|c: char| "[](){}<>|,;\"*-!:".contains(c));
+    let end = core.find([':', '[', '/', ',']).unwrap_or(core.len());
+    let word = &core[..end];
+    if let Some(level) = Level::from_word(word) {
+        // `fail:` is .NET's error; `Alert` or `notice` alone are just words
+        let delimited =
+            core[end..].starts_with([':', '[']) || tok.trim_end_matches(')').ends_with(':');
+        if marked || bracketed || delimited || word.bytes().all(|b| b.is_ascii_uppercase()) {
+            return Some(level);
+        }
+    }
+    let last = if bracketed {
+        core.rsplit_once(':')?.1
+    } else if tok.ends_with(':') {
+        core.rsplit_once('.')?.1
+    } else {
+        return None;
+    };
+    Level::from_word(last).filter(|_| bracketed || last.bytes().all(|b| b.is_ascii_uppercase()))
 }
 
 /// Extract optional Docker Compose / k8s leading `service | <rest>` tag.
@@ -466,79 +958,42 @@ pub fn extract_service_prefix(line: &str) -> (Option<&str>, &str) {
 }
 
 fn strip_leading_ts(s: &str) -> &str {
-    let trimmed = s.trim_start();
-    let (had_bracket, cand) = match trimmed.strip_prefix('[') {
-        Some(rest) => (true, rest),
-        None => (false, trimmed),
+    let trimmed = strip_decoration(s);
+    let (start, end) = match leading_ts(trimmed) {
+        // Not the value of `time="…"`
+        Some((start, end, _)) if !trimmed[..start].ends_with(['=', '"']) => (start, end),
+        _ => {
+            let start = usize::from(trimmed.starts_with('['));
+            match clock_end(&trimmed[start..]) {
+                Some(len) => (start, start + len),
+                None => return trimmed,
+            }
+        }
     };
-    let b = cand.as_bytes();
-    if b.len() >= 19
-        && b[4] == b'-'
-        && b[7] == b'-'
-        && matches!(b[10], b'T' | b't' | b' ')
-        && b[13] == b':'
-        && b[16] == b':'
-    {
-        let mut pos = 19;
-        if pos < b.len() && (b[pos] == b'.' || b[pos] == b',') {
-            pos += 1;
-            while pos < b.len() && b[pos].is_ascii_digit() {
-                pos += 1;
-            }
-        }
-        if pos < b.len() && matches!(b[pos], b'Z' | b'z') {
-            pos += 1;
-        } else if pos < b.len() && matches!(b[pos], b'+' | b'-') {
-            pos += 1;
-            while pos < b.len() && (b[pos].is_ascii_digit() || b[pos] == b':') {
-                pos += 1;
-            }
-        }
-        if had_bracket && pos < b.len() && b[pos] == b']' {
-            pos += 1;
-        }
-        return cand[pos..].trim_start();
-    }
-    if b.len() >= 18 && b[2] == b'-' && b[5] == b' ' && b[8] == b':' && b[11] == b':' {
-        let mut pos = 18;
-        if had_bracket && pos < b.len() && b[pos] == b']' {
-            pos += 1;
-        }
-        return cand.get(pos..).unwrap_or("").trim_start();
-    }
-    // Bare HH:MM:SS[.fff]
-    if b.len() >= 8
-        && b[0].is_ascii_digit()
-        && b[1].is_ascii_digit()
-        && b[2] == b':'
-        && b[3].is_ascii_digit()
-        && b[4].is_ascii_digit()
-        && b[5] == b':'
-        && b[6].is_ascii_digit()
-        && b[7].is_ascii_digit()
-    {
-        let mut pos = 8;
-        if pos < b.len() && (b[pos] == b'.' || b[pos] == b',') {
-            pos += 1;
-            while pos < b.len() && b[pos].is_ascii_digit() {
-                pos += 1;
-            }
-        }
-        if had_bracket && pos < b.len() && b[pos] == b']' {
-            pos += 1;
-        }
-        if pos == b.len() || b[pos].is_ascii_whitespace() {
-            return cand[pos..].trim_start();
-        }
-    }
-    s
+    let rest = &trimmed[end..];
+    // `[ts]`, but also `[ts: INFO/MainProcess]` and `[ts #123]`
+    let close = if trimmed[..start].ends_with('[') {
+        rest.find(']').filter(|p| *p <= 48)
+    } else {
+        None
+    };
+    rest[close.map_or(0, |p| p + 1)..].trim_start_matches([' ', '\t', ',', '|'])
 }
 
 /// Strip leading `<ts> LEVEL [pid ---] [thread] logger - ` boilerplate from plaintext log lines
 /// while keeping the core error/exception class and message intact.
-fn strip_log_boilerplate(s: &str) -> &str {
-    let mut cur = s.trim_start();
-    let after_ts = strip_leading_ts(cur);
+pub fn strip_log_boilerplate(s: &str) -> &str {
+    let mut cur = strip_decoration(s);
+    if let Some((pri, after)) = cur.strip_prefix('<').and_then(|r| r.split_once('>')) {
+        if !pri.is_empty() && pri.bytes().all(|b| b.is_ascii_digit()) {
+            cur = after.strip_prefix("1 ").unwrap_or(after);
+        }
+    }
+    let mut after_ts = strip_leading_ts(cur);
+    for p in ["stdout F ", "stderr F ", "stdout P ", "stderr P "] {
+        after_ts = after_ts.strip_prefix(p).unwrap_or(after_ts);
+    }
+    after_ts = strip_leading_ts(after_ts.trim_start_matches("##"));
     let stripped_ts = after_ts.len() < cur.len();
     cur = after_ts.trim_start();
 
@@ -556,22 +1011,15 @@ fn strip_log_boilerplate(s: &str) -> &str {
             .take_while(|b| b.is_ascii_alphabetic())
             .count();
         let tok = &inner[..tok_len];
-        let is_lvl = matches!(
-            tok,
-            "FATAL"
-                | "CRITICAL"
-                | "CRIT"
-                | "ERROR"
-                | "ERR"
-                | "SEVERE"
-                | "WARN"
-                | "WARNING"
-                | "INFO"
-                | "NOTICE"
-                | "DEBUG"
-                | "TRACE"
-                | "VERBOSE"
-        );
+        let level = Level::from_word(tok);
+        let is_lvl = match tok {
+            "PANIC" | "FAIL" => false,
+            _ if tok.bytes().all(|b| b.is_ascii_uppercase()) => level.is_some(),
+            _ => {
+                let marked = bracketed || inner[tok_len..].starts_with([':', '\t']);
+                marked && level.is_some_and(|l| l <= Level::Error)
+            }
+        };
         if is_lvl {
             let after = &inner[tok_len..];
             let next_rest = if bracketed {
@@ -581,13 +1029,15 @@ fn strip_log_boilerplate(s: &str) -> &str {
                 || after.starts_with('\t')
                 || after.starts_with(':')
                 || after.starts_with('-')
+                || after.starts_with('|')
+                || after.starts_with(',')
             {
                 Some(after)
             } else {
                 None
             };
             if let Some(rest) = next_rest {
-                let candidate = rest.trim_start();
+                let candidate = rest.trim_start_matches([' ', '\t', '|', ',']);
                 let keep_fatal_exc = tok == "FATAL"
                     && candidate
                         .get(..9)
@@ -638,6 +1088,21 @@ fn strip_log_boilerplate(s: &str) -> &str {
 
     // Strip bare leading `- ` or `: ` left after timestamp/level stripping
     if stripped_ts || stripped_level {
+        // `- logger - LEVEL - message`, `| LEVEL | module - message`
+        for sep in [" - ", " | "] {
+            let head_end = cur.char_indices().nth(80).map_or(cur.len(), |(i, _)| i);
+            let lead = cur.trim_start_matches(['-', '|', ' ']);
+            let offset = cur.len() - lead.len();
+            let mut pos = offset;
+            for part in cur[offset..head_end].split(sep).take(3) {
+                let end = pos + part.len();
+                if Level::from_word(part.trim()).is_some() && cur[end..].starts_with(sep) {
+                    cur = cur[end + sep.len()..].trim_start();
+                    break;
+                }
+                pos = end + sep.len();
+            }
+        }
         if let Some(rest) = cur.strip_prefix("- ").or_else(|| cur.strip_prefix(": ")) {
             let cand = rest.trim_start();
             if !cand.is_empty() {
@@ -680,8 +1145,9 @@ fn strip_log_boilerplate(s: &str) -> &str {
 fn find_padded_spring_colon(s: &str) -> Option<usize> {
     // Matches Spring Boot padded logger column like `o.a.c.c.C.[.[.[/].[dispatcherServlet]    : msg`
     let bytes = s.as_bytes();
-    (2..bytes.len())
-        .find(|&i| bytes[i] == b':' && bytes[i - 1] == b' ' && i + 1 < bytes.len() && bytes[i + 1] == b' ')
+    (2..bytes.len()).find(|&i| {
+        bytes[i] == b':' && bytes[i - 1] == b' ' && i + 1 < bytes.len() && bytes[i + 1] == b' '
+    })
 }
 
 fn is_logger_token(tok: &str) -> bool {
@@ -706,7 +1172,7 @@ fn is_logger_token(tok: &str) -> bool {
     })
 }
 
-fn match_failure_in_text(text: &str, known_level: Level) -> Option<(Level, &'static str, String)> {
+fn match_failure_in_text(text: &str) -> Option<(Level, &'static str, String)> {
     let re = regexes();
     let first = first_line(text);
     let (first_svc, _) = extract_service_prefix(first);
@@ -739,19 +1205,25 @@ fn match_failure_in_text(text: &str, known_level: Level) -> Option<(Level, &'sta
     }
 
     // 2. Named Exception / Error class (e.g. SocketTimeoutException, ValueError, OutOfMemoryError)
-    if let Some(caps) = re.exc_name.captures(haystack) {
-        let exc = &caps[1];
-        if !is_benign_exception_word(exc) {
-            let focus = find_line_containing(haystack, exc).unwrap_or(first);
-            let full_exc = caps.get(0).map(|m| m.as_str());
-            let norm = normalize_signal_focus(focus, first_svc, full_exc);
-            let sig = if norm.contains(exc) {
-                norm
-            } else {
-                format!("{exc}: {norm}")
-            };
-            return Some((Level::Error, "exc", sig));
+    for caps in re.exc_name.captures_iter(haystack) {
+        let Some(name) = caps.get(1).or(caps.get(2)) else {
+            continue;
+        };
+        let exc = name.as_str();
+        // `GET /ErrorBoundaryError.js` names a file, not a failure
+        let in_path = haystack[..name.start()].ends_with('/')
+            && haystack[name.end()..].starts_with(['.', '/', '?', ' ']);
+        if in_path || is_benign_exception_word(exc) {
+            continue;
         }
+        let focus = find_line_containing(haystack, exc).unwrap_or(first);
+        let norm = normalize_signal_focus(focus, first_svc, caps.get(0).map(|m| m.as_str()));
+        let sig = if norm.contains(exc) {
+            norm
+        } else {
+            format!("{exc}: {norm}")
+        };
+        return Some((Level::Error, "exc", sig));
     }
 
     // 3. Explicit ERROR / Traceback / Assertion failed
@@ -764,11 +1236,8 @@ fn match_failure_in_text(text: &str, known_level: Level) -> Option<(Level, &'sta
         ));
     }
 
-    // 4. Explicit FAIL / FAILED / FAILURE (skip if line is DEBUG/TRACE or benign)
-    if known_level != Level::Debug
-        && known_level != Level::Trace
-        && re.fail_kw.is_match(haystack)
-    {
+    // 4. Explicit FAIL / FAILED / FAILURE
+    if re.fail_kw.is_match(haystack) {
         let focus = find_best_signal_line(haystack, &re.fail_kw).unwrap_or(first);
         return Some((
             Level::Error,
@@ -780,7 +1249,11 @@ fn match_failure_in_text(text: &str, known_level: Level) -> Option<(Level, &'sta
     None
 }
 
-fn normalize_signal_focus(focus: &str, fallback_svc: Option<&str>, exc_anchor: Option<&str>) -> String {
+fn normalize_signal_focus(
+    focus: &str,
+    fallback_svc: Option<&str>,
+    exc_anchor: Option<&str>,
+) -> String {
     let (svc, rest) = extract_service_prefix(focus);
     let svc = svc.or(fallback_svc);
     let mut core = strip_log_boilerplate(rest);
@@ -800,7 +1273,7 @@ fn normalize_signal_focus(focus: &str, fallback_svc: Option<&str>, exc_anchor: O
         Some(tag) => tag.to_string(),
         None => core.to_string(),
     };
-    normalize_tokens(&combined, 140)
+    normalize_tokens(&mask_trailing_attrs(&combined), 140)
 }
 
 fn is_benign_exception_word(w: &str) -> bool {
@@ -833,9 +1306,18 @@ fn find_line_containing<'a>(text: &'a str, needle: &str) -> Option<&'a str> {
     found
 }
 
+/// `stack: "prod-eu"` names a deployment; only a real trace counts as an error.
+fn error_field(key: &str, v: &Value) -> Option<String> {
+    if let ("stack" | "stacktrace" | "traceback", Some(s)) = (key, v.as_str()) {
+        let trace = s.contains('\n') || s.contains("Error") || s.contains("Exception");
+        return trace.then(|| non_empty_error_value(v))?;
+    }
+    non_empty_error_value(v)
+}
+
 /// Returns `Some(description)` ONLY if the value represents a genuine non-empty error.
 /// Explicitly rejects `null`, `""`, `false`, `0`, `"0"`, `"null"`, `"none"`, `"ok"`, `[]`, `{}`.
-fn non_empty_error_value(v: &Value) -> Option<String> {
+pub fn non_empty_error_value(v: &Value) -> Option<String> {
     match v {
         Value::Null => None,
         Value::Bool(false) => None,
@@ -905,16 +1387,20 @@ fn build_json_context_prefix(obj: &serde_json::Map<String, Value>) -> String {
     parts.join("/")
 }
 
-fn first_msg_str(obj: &serde_json::Map<String, Value>) -> Option<String> {
+pub fn first_msg_str(val: &Value) -> Option<String> {
     for &k in MSG_KEYS {
-        if let Some(s) = obj.get(k).and_then(Value::as_str) {
+        if let Some(s) = lookup_dot_path(val, k).and_then(Value::as_str) {
             let t = first_line(s).trim();
             if !t.is_empty() {
                 return Some(t.to_string());
             }
         }
     }
-    None
+    // structlog puts the message in `event`; short ones are already the context prefix
+    val.get("event")
+        .and_then(Value::as_str)
+        .filter(|s| s.len() > 32)
+        .map(|s| first_line(s).to_string())
 }
 
 fn first_line(s: &str) -> &str {
@@ -925,7 +1411,7 @@ fn first_line(s: &str) -> &str {
 pub fn normalize_signature(raw: &str) -> String {
     let line = first_line(raw);
     let (svc, rest) = extract_service_prefix(line);
-    let core = strip_log_boilerplate(rest);
+    let core = mask_trailing_attrs(strip_log_boilerplate(rest));
     let combined = match svc {
         Some(tag) if !core.is_empty() => format!("{tag} {core}"),
         Some(tag) => tag.to_string(),
@@ -934,15 +1420,46 @@ pub fn normalize_signature(raw: &str) -> String {
     normalize_tokens(&combined, 140)
 }
 
+/// `connect failed host=a port=1 err=refused` -> `connect failed host=<v> port=<v> err=refused`:
+/// attributes vary per record, the message does not.
+fn mask_trailing_attrs(s: &str) -> std::borrow::Cow<'_, str> {
+    let re = regexes();
+    let Some(m) = re.trailing_attrs.find(s).filter(|m| m.start() > 0) else {
+        return s.into();
+    };
+    let masked = re.attr.replace_all(m.as_str(), |c: &regex::Captures| {
+        if TELLING_ATTRS.contains(&&c[1]) {
+            c[0].to_string()
+        } else {
+            format!("{}=<v>", &c[1])
+        }
+    });
+    format!("{}{masked}", &s[..m.start()]).into()
+}
+
 fn normalize_tokens(input: &str, max_bytes: usize) -> String {
     let re = regexes();
+    // Only the start is kept anyway; a dumped payload can be megabytes long
+    let input = &input[..floor_boundary(input, 2048)];
     let s = re.norm_ts.replace_all(input, "<ts>");
     let s = re.norm_uuid.replace_all(&s, "<uuid>");
     let s = re.norm_ip.replace_all(&s, "<ip>");
     let s = mask_ipv6(&s, &re.ipv6_cand);
     let s = re.norm_dur.replace_all(&s, "<dur>");
-    let s = re.norm_hex.replace_all(&s, "<hex>");
+    let s = re.norm_digit_groups.replace_all(&s, "<n>");
+    let s = re.norm_id.replace_all(&s, "_<n>");
     let s = mask_numbers_preserving_locs(&s, &re.norm_num);
+    let s = re.norm_hex.replace_all(&s, "<hex>");
+    let s = re.norm_long_token.replace_all(&s, |c: &regex::Captures| {
+        let tok = &c[0];
+        let digits = tok.bytes().filter(u8::is_ascii_digit).count();
+        let hex = tok.bytes().all(|b| b.is_ascii_hexdigit());
+        if (tok.len() >= 16 && digits >= 3) || (hex && digits >= 2) {
+            "<id>".to_string()
+        } else {
+            tok.to_string()
+        }
+    });
     let s = re.norm_ws.replace_all(&s, " ");
     truncate_clean(s.trim(), max_bytes)
 }
@@ -982,13 +1499,13 @@ fn is_preceded_by_source_loc(s: &str, colon_idx: usize) -> bool {
     } else {
         prefix
     };
-    let lower = before.to_ascii_lowercase();
+    let lower = before.as_bytes()[before.len().saturating_sub(6)..].to_ascii_lowercase();
     [
         ".rs", ".py", ".java", ".kt", ".kts", ".ts", ".tsx", ".js", ".jsx", ".go", ".c", ".cc",
         ".cpp", ".h", ".rb", ".php", ".cs", ".swift",
     ]
     .iter()
-    .any(|ext| lower.ends_with(ext))
+    .any(|ext| lower.ends_with(ext.as_bytes()))
 }
 
 /// Mask genuine IPv6 addresses while NEVER misclassifying code locations like `file.rs:142:9:`
@@ -1071,8 +1588,21 @@ fn is_real_ipv6(bytes: &[u8], start: usize, end: usize, tok: &str) -> bool {
 /// Aggressive template normalization (also collapses single digits) for `--no-noise` clustering.
 pub fn normalize_template(raw: &str) -> String {
     let re = regexes();
-    let sig = normalize_signature(raw);
+    let line = first_line(raw);
+    let (svc, rest) = extract_service_prefix(line);
+    let core = strip_log_boilerplate(rest);
+    // Attribute values stay: `via=backup` among 300 `via=primary` is not noise
+    let sig = normalize_tokens(&format!("{} {core}", svc.unwrap_or("")), 140);
     re.norm_any_num.replace_all(&sig, "<n>").into_owned()
+}
+
+/// Largest char boundary that is not after `max`.
+pub fn floor_boundary(s: &str, max: usize) -> usize {
+    let mut end = max.min(s.len());
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    end
 }
 
 pub fn truncate_clean(s: &str, max_bytes: usize) -> String {

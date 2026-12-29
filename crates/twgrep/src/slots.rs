@@ -1,9 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::path::Path;
 
 use serde::Serialize;
 
-use crate::variants::{valid_boundaries, VariantPattern};
+use crate::variants::{split_words, Match, Matcher, VariantPattern};
 
 #[derive(Debug, Clone, Serialize)]
 pub struct Hit {
@@ -13,6 +12,8 @@ pub struct Hit {
     pub matched_text: String,
     pub pattern: String,
     pub snippet: String,
+    /// The file path names the feature and its content does not; `line` is then 1.
+    pub path_match: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -21,6 +22,18 @@ pub struct ReferenceExample {
     pub file: String,
     pub line: usize,
     pub snippet: String,
+    pub path_match: bool,
+}
+
+impl ReferenceExample {
+    /// `file:line`, or just the file when only its path matched.
+    pub fn location(&self, file: &str) -> String {
+        if self.path_match {
+            file.to_string()
+        } else {
+            format!("{file}:{}", self.line)
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -32,66 +45,38 @@ pub struct Slot {
     pub is_consensus: bool,
     pub target_present: bool,
     pub status: String,
+    /// Where the target is mentioned in another feature's file of this slot (`file:line`). That is
+    /// no evidence of a file of its own, but worth a look before calling the slot missing.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mentioned_in: Option<String>,
     pub evidence: BTreeMap<String, Vec<Hit>>,
     pub reference_examples: Vec<ReferenceExample>,
 }
 
-/// Normalize a relative path by replacing boundary-valid matched feature token variants with
-/// `<FEATURE>`, and normalizing SQL migration prefixes like `V101__` to `V*__`.
 #[cfg(test)]
 pub fn normalize_path(rel_path: &str, patterns: &[VariantPattern]) -> String {
-    let sorted = sort_patterns_longest_first(patterns);
-    normalize_path_sorted(rel_path, &sorted)
+    feature_path(rel_path, &Matcher::new(patterns).unwrap()).0
 }
 
-fn sort_patterns_longest_first(patterns: &[VariantPattern]) -> Vec<&VariantPattern> {
-    let mut sorted: Vec<&VariantPattern> = patterns
-        .iter()
-        .filter(|vp| vp.pattern.len() >= 4)
-        .collect();
-    sorted.sort_by(|a, b| {
-        b.pattern
-            .len()
-            .cmp(&a.pattern.len())
-            .then_with(|| a.pattern.cmp(&b.pattern))
-    });
-    sorted
-}
-
-fn normalize_path_sorted(rel_path: &str, sorted_patterns: &[&VariantPattern]) -> String {
+/// Replace feature names in a relative path with `<FEATURE>` and version prefixes with `*`
+/// (`V101__` to `V*__`). Also returns the features the file belongs to: those named by the
+/// innermost placeholder, so `order/user.ts` belongs to User and not to Order.
+pub fn feature_path<'m>(rel_path: &str, matcher: &'m Matcher) -> (String, Vec<Match<'m>>) {
     let normalized = rel_path.replace('\\', "/");
     let bytes = normalized.as_bytes();
 
-    // Find non-overlapping boundary-valid spans on the original string (longest first)
-    // so e.g. `orders.refunded` replaces before `refund` and `amarin` never corrupts `amarintv`.
+    // Longest names first, so `orders.refunded` is replaced before `refund`.
+    let mut matches = matcher.matches(bytes);
+    matches.sort_by_key(|m| (std::cmp::Reverse(m.end - m.start), m.start));
     let mut spans: Vec<(usize, usize)> = Vec::new();
-    let mut occupied = vec![false; bytes.len()];
-
-    for vp in sorted_patterns {
-        let pat_len = vp.pattern.len();
-        if pat_len > bytes.len() {
-            continue;
-        }
-        let mut search_from = 0usize;
-        while let Some(rel_pos) = normalized[search_from..].find(vp.pattern.as_str()) {
-            let start = search_from + rel_pos;
-            let end = start + pat_len;
-            search_from = start + 1;
-            while search_from < bytes.len() && !normalized.is_char_boundary(search_from) {
-                search_from += 1;
-            }
-            if occupied[start..end].iter().any(|&used| used) {
-                continue;
-            }
-            if !valid_boundaries(bytes, start, end, vp.kind) {
-                continue;
-            }
-            for flag in &mut occupied[start..end] {
-                *flag = true;
-            }
-            spans.push((start, end));
+    for m in &matches {
+        if spans.iter().all(|&(start, end)| m.end <= start || end <= m.start) {
+            spans.push((m.start, m.end));
         }
     }
+    let innermost = spans.iter().max().copied();
+    matches.retain(|m| Some((m.start, m.end)) == innermost);
+    matches.dedup_by(|a, b| a.variant.feature == b.variant.feature);
 
     let mut out = if spans.is_empty() {
         normalized
@@ -113,20 +98,20 @@ fn normalize_path_sorted(rel_path: &str, sorted_patterns: &[&VariantPattern]) ->
         out = out.replace("<FEATURE><FEATURE>", "<FEATURE>");
     }
 
-    // Normalize Flyway/Liquibase-style version prefixes in migration filenames
-    let parts: Vec<&str> = out.split('/').collect();
-    if let Some(last) = parts.last() {
-        if last.contains("<FEATURE>") && last.ends_with(".sql") {
-            let new_last = normalize_migration_prefix(last);
-            if new_last != *last {
-                let mut rebuilt = parts[..parts.len() - 1].to_vec();
-                rebuilt.push(&new_last);
-                return rebuilt.join("/");
+    // Numbered migrations: `001_create_order.sql`, `20240101_create_order/migration.sql`
+    let out = out
+        .split('/')
+        .map(|part| {
+            if part.contains("<FEATURE>") {
+                normalize_migration_prefix(part)
+            } else {
+                part.to_string()
             }
-        }
-    }
+        })
+        .collect::<Vec<_>>()
+        .join("/");
 
-    out
+    (out, matches)
 }
 
 fn normalize_migration_prefix(filename: &str) -> String {
@@ -141,37 +126,60 @@ fn normalize_migration_prefix(filename: &str) -> String {
             i += 1;
         }
     }
-    // 20240101_foo.sql
-    let mut digits = 0;
-    while digits < bytes.len() && bytes[digits].is_ascii_digit() {
-        digits += 1;
+    // 20240101_foo.sql, 001_foo.sql, 1700000000000-Foo.ts, 2024-01-02-120000_foo
+    let mut number_end = 0;
+    let mut i = 0;
+    while bytes.get(i).is_some_and(u8::is_ascii_digit) {
+        while bytes.get(i).is_some_and(u8::is_ascii_digit) {
+            i += 1;
+        }
+        if matches!(bytes.get(i), Some(b'_' | b'-')) {
+            number_end = i;
+            i += 1;
+        }
     }
-    if digits >= 4 && digits < bytes.len() && (bytes[digits] == b'_' || bytes[digits] == b'-') {
-        return format!("*{}", &filename[digits..]);
+    if number_end > 0 {
+        return format!("*{}", &filename[number_end..]);
     }
     filename.to_string()
 }
 
-/// Infer architectural layer / role from a file path.
+/// Infer architectural layer / role from a file path. Roles come from whole words, so
+/// `report` is not a `repo` and `author` is not `auth`.
 pub fn infer_layer(rel_path: &str) -> &'static str {
     let lower = rel_path.to_ascii_lowercase();
-    let filename = Path::new(&lower)
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or(&lower);
+    let filename = rel_path.rsplit('/').next().unwrap_or(rel_path);
+    let stem = filename.rsplit_once('.').map_or(filename, |(stem, _)| stem);
+    let words = split_words(stem);
+    let in_dir = |names: &[&str]| lower.split('/').rev().skip(1).any(|dir| names.contains(&dir));
+    // Words may be compounds without a word break, like Go's `orderhandler.go`.
+    let has = |roles: &[&str]| {
+        words.iter().any(|word| {
+            let lookalike = ["identity", "prevent", "restore"].contains(&word.as_str())
+                || ["report", "reposit", "storefront", "eventual", "guardian"]
+                    .iter()
+                    .any(|w| word.starts_with(w) && !word.starts_with("repositor"))
+                || (word.starts_with("author") && !word.starts_with("authori"));
+            let singular = word.strip_suffix('s').unwrap_or(word);
+            !lookalike && roles.iter().any(|r| word.starts_with(r) || singular.ends_with(r))
+        })
+    };
+    let is_test = |word: Option<&String>| {
+        word.is_some_and(|w| ["test", "tests", "conftest", "unittest", "unittests"].contains(&w.as_str()))
+    };
 
-    if filename.starts_with("test_")
-        || filename.contains("_test.")
-        || filename.contains(".test.")
-        || filename.contains(".spec.")
-        || filename.contains("test.")
-        || lower.contains("/test/")
-        || lower.contains("/tests/")
-        || lower.contains("__tests__")
+    if is_test(words.first())
+        || is_test(words.last())
+        || lower.contains(".test.")
+        || lower.contains(".spec.")
+        || in_dir(&["test", "tests", "__tests__"])
     {
         return "test";
     }
-    if lower.ends_with(".sql") || lower.contains("migration") || lower.contains("/db/") {
+    if lower.ends_with(".sql")
+        || in_dir(&["db"])
+        || split_words(rel_path).iter().any(|w| w == "migration" || w == "migrations")
+    {
         return "db";
     }
     if lower.ends_with(".yml")
@@ -179,32 +187,33 @@ pub fn infer_layer(rel_path: &str) -> &'static str {
         || lower.ends_with(".json")
         || lower.ends_with(".jsonc")
         || lower.ends_with(".toml")
-        || lower.contains("/config/")
+        || in_dir(&["config"])
     {
         return "config";
     }
-    if filename.contains("guard") || filename.contains("permission") || filename.contains("auth") || filename.contains("policy") {
+    if has(&["guard", "permission", "auth", "oauth", "policy", "policie"]) {
         return "guard";
     }
-    if filename.contains("producer") || filename.contains("publisher") || filename.contains("kafka") || filename.contains("event") || filename.contains("consumer") || filename.contains("listener") {
+    if has(&["producer", "publisher", "kafka", "event", "consumer", "listener"]) {
         return "messaging";
     }
-    if filename.contains("controller") || filename.contains("route") || filename.contains("endpoint") || filename.contains("resolver") || filename.contains("handler") {
+    if has(&["controller", "route", "router", "endpoint", "resolver", "handler"]) {
         return "api";
     }
-    if filename.contains("repo") || filename.contains("dao") || filename.contains("store") || filename.contains("entity") || filename.contains("model") {
+    if has(&["repo", "repository", "repositorie", "dao", "store", "entity", "entitie", "model"]) {
         return "data";
     }
-    if filename.contains("service") || filename.contains("usecase") || filename.contains("manager") {
+    if has(&["service", "usecase", "manager"]) || words.windows(2).any(|w| w == ["use", "case"]) {
         return "service";
     }
     if lower.ends_with(".ts")
         || lower.ends_with(".tsx")
         || lower.ends_with(".js")
         || lower.ends_with(".jsx")
-        || lower.contains("/web")
-        || lower.contains("/ui")
         || lower.contains("/apps/")
+        || lower.split('/').rev().skip(1).any(|dir| {
+            dir == "webapp" || split_words(dir).iter().any(|w| w == "web" || w == "ui")
+        })
     {
         return "web";
     }
@@ -223,7 +232,8 @@ pub fn infer_layer(rel_path: &str) -> &'static str {
 /// Produce a stable, compact human-readable slot ID from `(normalized_path, layer)`.
 pub fn make_slot_id(normalized_path: &str) -> String {
     let parts: Vec<&str> = normalized_path.split('/').collect();
-    if parts.len() <= 2 {
+    if parts.len() <= 2 || parts[1..parts.len() - 1].iter().any(|dir| dir.contains("<FEATURE>")) {
+        // Dropping the feature folder would leave an id that looks like a real file.
         normalized_path.to_string()
     } else {
         // Keep top service/module folder (skipping leading `services`/`apps` if present) + filename
@@ -237,7 +247,9 @@ pub fn make_slot_id(normalized_path: &str) -> String {
     }
 }
 
-/// Build the Parity Matrix slots from collected raw hits.
+/// Build the Parity Matrix slots from collected raw hits. Where each feature has its own file,
+/// a mention of another feature inside that file is left out: it does not show that the other
+/// feature has a file of its own.
 pub fn build_slots(
     hits: Vec<Hit>,
     refs: &[String],
@@ -245,36 +257,61 @@ pub fn build_slots(
     patterns: &[VariantPattern],
 ) -> Vec<Slot> {
     let ref_set: BTreeSet<&str> = refs.iter().map(String::as_str).collect();
-    let sorted_patterns = sort_patterns_longest_first(patterns);
-    let mut norm_cache: HashMap<String, (String, String)> = HashMap::new();
-    let mut grouped: BTreeMap<(String, String), BTreeMap<String, Vec<Hit>>> = BTreeMap::new();
-
-    for hit in hits {
-        let (norm_path, layer) = norm_cache
+    let matcher = Matcher::new(patterns).expect("the scan built the same automaton");
+    let mut paths: HashMap<String, (String, Vec<Match>)> = HashMap::new();
+    let mut slot_owners: HashMap<String, BTreeSet<&str>> = HashMap::new();
+    let mut mixed_files: BTreeSet<String> = BTreeSet::new();
+    for hit in &hits {
+        let (slot, owners) = paths
             .entry(hit.file.clone())
-            .or_insert_with(|| {
-                let np = normalize_path_sorted(&hit.file, &sorted_patterns);
-                let l = infer_layer(&np).to_string();
-                (np, l)
-            })
-            .clone();
-        grouped
-            .entry((norm_path, layer))
-            .or_default()
-            .entry(hit.feature.clone())
-            .or_default()
-            .push(hit);
+            .or_insert_with(|| feature_path(&hit.file, &matcher));
+        let slot_owners = slot_owners.entry(slot.clone()).or_default();
+        slot_owners.extend(owners.iter().map(|m| m.variant.feature.as_str()));
+        if !owners.is_empty() && !owned_by(owners, &hit.feature) {
+            mixed_files.insert(hit.file.clone());
+        }
+    }
+
+    let mut grouped: BTreeMap<String, BTreeMap<String, Vec<Hit>>> = BTreeMap::new();
+    let mut mentioned: BTreeMap<String, String> = BTreeMap::new();
+    for hit in hits {
+        let (slot, owners) = &paths[&hit.file];
+        let norm_path = if !mixed_files.contains(&hit.file) {
+            slot
+        } else if slot_owners[slot].len() == 1 {
+            // `order/permissions.ts` with no sibling is a shared file that happens to sit in
+            // one feature's folder, so compare its content under its real path.
+            &hit.file
+        } else if owned_by(owners, &hit.feature) {
+            slot
+        } else {
+            if hit.feature == target {
+                let place = || format!("{}:{}", hit.file, hit.line);
+                mentioned.entry(slot.clone()).or_insert_with(place);
+            }
+            continue;
+        };
+        if !grouped.contains_key(norm_path) {
+            grouped.insert(norm_path.clone(), BTreeMap::new());
+        }
+        let by_feature = grouped.get_mut(norm_path).expect("inserted above");
+        match by_feature.get_mut(&hit.feature) {
+            Some(list) => list.push(hit),
+            None => {
+                by_feature.insert(hit.feature.clone(), vec![hit]);
+            }
+        }
     }
 
     // Disambiguate slot IDs if two different normalized paths share the same short ID
     let mut id_counts: BTreeMap<String, usize> = BTreeMap::new();
-    for (norm_path, _) in grouped.keys() {
+    for norm_path in grouped.keys() {
         *id_counts.entry(make_slot_id(norm_path)).or_insert(0) += 1;
     }
 
     let mut slots: Vec<Slot> = grouped
         .into_iter()
-        .map(|((norm_path, layer), mut evidence)| {
+        .map(|(norm_path, mut evidence)| {
             // Sort hits inside each feature deterministically by file, line
             for vec in evidence.values_mut() {
                 vec.sort_by(|a, b| a.file.cmp(&b.file).then_with(|| a.line.cmp(&b.line)));
@@ -297,6 +334,7 @@ pub fn build_slots(
                             file: first.file.clone(),
                             line: first.line,
                             snippet: first.snippet.clone(),
+                            path_match: first.path_match,
                         });
                     }
                 }
@@ -319,8 +357,9 @@ pub fn build_slots(
 
             Slot {
                 id,
+                layer: infer_layer(&norm_path).to_string(),
+                mentioned_in: mentioned.remove(&norm_path).filter(|_| !target_present),
                 normalized_path: norm_path,
-                layer,
                 ref_count,
                 is_consensus,
                 target_present,
@@ -347,6 +386,10 @@ pub fn build_slots(
     });
 
     slots
+}
+
+fn owned_by(owners: &[Match], feature: &str) -> bool {
+    owners.iter().any(|m| m.variant.feature == feature)
 }
 
 #[cfg(test)]
@@ -395,26 +438,62 @@ mod tests {
     }
 
     #[test]
+    fn layers_come_from_whole_words_not_substrings() {
+        for (path, layer) in [
+            ("src/report.service.ts", "service"),
+            ("src/author.ts", "web"),
+            ("src/latest.ts", "web"),
+            ("src/identity.go", "go-svc"),
+            ("src/prevent.ts", "web"),
+            ("services/webhooks/main.go", "go-svc"),
+            ("tests/orders.py", "test"),
+            ("db/seed.py", "db"),
+            // Names that already worked, including lowercase compounds.
+            ("src/routes.ts", "api"),
+            ("src/UserRepository.java", "data"),
+            ("src/userRepositories.kt", "data"),
+            ("src/OrderDAOImpl.java", "data"),
+            ("src/OrderEntity.java", "data"),
+            ("src/CreateOrderUseCase.kt", "service"),
+            ("src/orderhandler.go", "api"),
+            ("src/orderrepo.go", "data"),
+            ("src/eventbus.go", "messaging"),
+            ("src/authmiddleware.go", "guard"),
+            ("src/oauth2.py", "guard"),
+            ("src/authorization.py", "guard"),
+            ("src/policies.py", "guard"),
+            ("src/OrderTest.java", "test"),
+            ("src/order.test.ts", "test"),
+            ("src/order.spec.ts", "test"),
+            ("src/conftest.py", "test"),
+            ("src/test/java/Order.java", "test"),
+            ("apps/web-ts/src/main.go", "web"),
+        ] {
+            assert_eq!(infer_layer(path), layer, "{path}");
+        }
+    }
+
+    #[test]
     fn normalize_path_respects_token_boundaries() {
-        let pats = expand_feature("amarin");
+        let pats = expand_feature("ledger");
         assert_eq!(
-            normalize_path("apps/web/amarintv.ts", &pats),
-            "apps/web/amarintv.ts"
+            normalize_path("apps/web/ledgertv.ts", &pats),
+            "apps/web/ledgertv.ts"
         );
         assert_eq!(
-            normalize_path("apps/web/myamarin.ts", &pats),
-            "apps/web/myamarin.ts"
+            normalize_path("apps/web/myledger.ts", &pats),
+            "apps/web/myledger.ts"
         );
         assert_eq!(
-            normalize_path("apps/web/amarin.ts", &pats),
+            normalize_path("apps/web/ledger.ts", &pats),
             "apps/web/<FEATURE>.ts"
         );
         assert_eq!(
-            normalize_path("apps/web/amarin-handler.ts", &pats),
+            normalize_path("apps/web/ledger-handler.ts", &pats),
             "apps/web/<FEATURE>-handler.ts"
         );
         assert_eq!(
-            normalize_path("apps/web/amarinHandler.ts", &pats),
+            normalize_path("apps/web/ledgerHandler.ts", &pats),
             "apps/web/<FEATURE>Handler.ts"
         );
     }

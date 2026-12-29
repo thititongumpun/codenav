@@ -1,0 +1,200 @@
+# Changelog
+
+All notable changes to `wire`, `twgrep`, `cw` and `lognav`. The four tools share one version.
+
+## [0.2.1] - 2026-12-29
+
+### Security
+
+- All four tools mask credentials with one set of rules, before a text is shortened, grouped or
+  printed, in every mode (`--json`, `--full`, `show`). In 0.2.0 `twgrep` and `cw` masked nothing,
+  and `wire` and `lognav` missed most kinds. If you ran 0.2.0 on files with real credentials, they
+  may be in the transcripts of your agent.
+- Masked: values whose name says that they are secret (`DB_PASS`, `clientSecret`, `X-API-Key`,
+  `Cookie`, `--token x`), passwords in URLs and connection strings, tokens in query strings, private
+  keys, tokens with a known provider prefix (AWS, GitHub, GitLab, Google, OpenAI, Anthropic, Slack,
+  Stripe, JWT and others), and card and Thai citizen numbers in their printed form. Names,
+  references such as `${DB_PASSWORD}`, and counts such as `max_tokens: 4096` stay readable.
+- Also masked where the name stands apart from the value: `name: DB_PASSWORD` beside `value: x`,
+  `jwt:` above `key: x`, `password for bob: x`, `API key provided: x`, "Your new password is:" above
+  the password, SQL `INSERT`/`UPDATE` columns and their bound values (also when the log prints the
+  parameters on the next line), constructors and calls such as
+  `new SecretKeySpec("x")` and `getenv("TOKEN").orElse("x")`, command lines (`mysql -px`,
+  `echo x | docker login`), and text with `%22`, `\u0022` or `&quot;` in place of quotes.
+- If a tool crashes, it prints the place in its own code and not the text it was reading.
+- `lognav` does not open credential files (`.env`, `*.pem`, `id_rsa`, `credentials.json`, a
+  Kubernetes `Secret`) and says how many it skipped. `wire` lists the names in them.
+- `lognav --no-redact` works only when a person runs it in a terminal. Through a pipe, as an agent
+  runs it, it is refused.
+- Not recognised: a random string that nothing names, a session ID outside a URL or a cookie, a
+  password of plain lower-case words in a sentence, the later words of an unquoted password with
+  spaces, one-time codes in a sentence, a value that looks like a reference (`password = $word`), and
+  most values under vague names such as `auth` or `sid`. E-mail, IP and location stay visible in `lognav` unless you pass `--redact-pii`.
+- Masking can hide a value that is no secret, for example a test password or a certificate.
+- The rules cost a few milliseconds at each start: on the benchmark fixture `wire` takes 13 ms
+  instead of 9, `twgrep` 7 instead of 4 and `cw` 3 instead of 1.4.
+
+### wire
+
+Fixed
+
+- Tables come from an SQL reader instead of one pattern: `TRUNCATE`, `ALTER`, `CREATE VIEW`, `MERGE`,
+  CTEs, quoted and schema-qualified names, and statements over several lines are reported with the
+  line of each table. Prose, comments and `SELECT … INTO` variables no longer create tables.
+- Tables with the same name in different schemas stay apart.
+- Routes that a framework mounts with a prefix show their full path, also when the router is in
+  another file: FastAPI, Flask, Django, Express, Koa, Hono, Fastify, axum, chi, gin, echo and NestJS.
+  The `via` note says where the prefix comes from. A mount that cannot be resolved keeps the plain
+  path and says so.
+- `ls`, `trace` and `from` pair routes with the same rule. Catch-all and subtree routes are found for
+  deeper paths.
+- A local string is only used inside its own function, and a constant only through its import. A
+  variable that another branch or method changes is reported as unresolved.
+- An HTTP client's base URL applies only in the function that creates the client.
+- Environment names in Compose files, Kubernetes manifests and CI workflows are reported under their
+  bare name. Fields such as `resources.limits` are not settings.
+- A half-written source file no longer ends the run without output, and large generated files, dumps
+  with thousands of schemas and cyclic `export *` files no longer take minutes.
+
+Added
+
+- `[EXTERNAL]` marks contracts whose other side cannot be in the repository: public hosts, system
+  tables, variables that a build tool sets.
+- More HTTP clients and servers, typed environment readers, `@ConfigurationProperties`, ORM tables
+  and messaging forms.
+
+Changed
+
+- The header counts orphans, external and unresolved contracts apart:
+  `contracts: N (orphans, external, unresolved)`. Orphans come first.
+- Not followed: mounts made in a loop and paths known only at run time. Those rows keep the plain
+  path.
+- `wire --help` lists the servers whose routes are read. Others, such as Tornado, Litestar, Javalin
+  and Spark, give no row and no unresolved line.
+
+### lognav
+
+Fixed
+
+- Times with an offset, without one, and without a year no longer mix on one clock. A time with no
+  offset used to be read as UTC, which showed time jumps of several hours that never happened.
+  `map` prints a separate span for each kind and says how many records have no offset.
+- Only a time at the start of a line, or in a time field, counts as the time of the record. A date
+  inside the message no longer does.
+- Records without a time take the time of the record before them for `--since`, `--until` and
+  `--around`. What could not be compared is reported in a `note:` line (`notes` in JSON).
+- Levels are read from the header of the line or from the level field. `INFO registered
+  ValidationError handler` is no longer an error, and `ERRO[0002]`, `[core:error]`,
+  `production.ERROR:`, pino numbers, syslog priorities and similar forms no longer go missing.
+- Errors of one message with different IDs, users or attributes are one cluster.
+- The most frequent problem always appears among the first three clusters.
+- Every handle that `map` and `q` print opens in `show`, for files, directories, archives and
+  stdin. The `NEXT` line can be run as printed.
+- Files that mix JSON and text lines are searched completely.
+- The time of a record is printed once.
+- `-w` splits at the leftmost operator, so `-w 'msg~a=b'` works.
+- A match inside a very long field is shown with the text around it.
+- A non-ASCII character next to a timestamp no longer crashes the tool.
+- Counts and empty fields are not failures: `0 failed`, `ERROR: 0`, `"err": null`.
+- Text after a JSON dump, and records after a broken object, are no longer lost.
+- Times without a year follow each other across New Year.
+- In a file with JSON rows and text lines, `a.log#2` and `a.log:2` open different records.
+
+Added
+
+- Formats: logfmt, syslog (RFC 3164 and 5424), klog, CRI, Docker `json-file`, GELF, journald,
+  MongoDB, ECS, Serilog, Heroku, access logs, UTF-16, pretty-printed and concatenated JSON, and
+  objects that wrap a list of records.
+- `-w` and `--fields` work on logfmt fields.
+- `show H PATH` opens a handle relative to the path that was searched.
+
+Changed
+
+- `map` lists errors and warnings by default.
+- The stdin stream is called `stdin` instead of `<stdin>`.
+- `map` takes 1.3 to 1.6 times as long as in 0.2.0 on text logs, for the checks above. A query that
+  matches nearly every line of a large log takes up to twice as long, for the masking.
+
+### twgrep
+
+Fixed
+
+- A mention of the target inside the file of another feature no longer counts as evidence that the
+  layer exists. The missing slot names the place instead. Bare language keywords and names inside
+  longer names do not count either.
+- Files that only their path identifies, such as `app/return-order/page.tsx`, are found.
+- Numbered and timestamped migrations share one slot.
+- Acronyms, digits, interface prefixes and plurals match (`HTTPServer`, `oauth2`, `IReturnOrder`,
+  `products.py`, `statuses`, `people`).
+- A source folder named like a queried feature is scanned even if it is called `vendor` or `build`.
+  Skipped folders are listed.
+- `//` inside a JavaScript regular expression no longer hides the rest of the line.
+- Layer labels come from whole words: `report.service.ts` is a service, not data.
+
+Added
+
+- Ruby, PHP, C#, Swift, Scala, Dart, C, C++, Elixir, Vue, Svelte, `.mjs`, `.cjs`, `.mts`, `.cts`,
+  Prisma, GraphQL and Protobuf files are searched. A note counts files of other source types that
+  name a feature, such as `.xml` or `.html`.
+
+Changed
+
+- Names with fewer than four letters are rejected with an error instead of being half searched.
+- Slot IDs keep the feature folder: `src/<FEATURE>/service.ts`.
+- `notes` and `path_match` are new in JSON.
+
+### cw
+
+Fixed
+
+- `callers` includes calls that go through a subclass or an implementing class. Notes name calls on
+  a supertype that may reach the method, calls on subtypes with their own version, and method
+  references.
+- `impl` names the classes that implement the interface with a lambda.
+- A class with exactly the queried name is listed before nested classes of that name.
+- A misspelled class or method is reported as such instead of "none".
+- Nested classes can be written `Outer.Inner`, and methods `Class#method`.
+- Repeated annotations are found.
+- Classes with the same name in several modules or jars are judged separately, and
+  multi-release jars no longer give duplicate hits.
+- `--desc` accepts the start of a parameter list.
+- `sig` marks compiler-generated methods as `synthetic` or `bridge`.
+
+Added
+
+- `.war` and `.ear` files are read. Nested jars and input past the size limit are reported.
+- `notes` and `container` in JSON.
+
+### install.sh
+
+Fixed
+
+- The installed tools are replaced only after all four new ones have run.
+- `--from-source` refuses a Cargo project that is not codenav.
+- A trailing slash in `PREFIX` and an unset `HOME` work.
+
+## [0.2.0] - 2026-12-29
+
+Added
+
+- `lognav`: a streaming navigator for JSON, JSONL, text, logcat, `.zip` and `.gz` logs, with the
+  commands `map`, `q` and `show`, secret redaction and a 4,096-byte output limit.
+- A log benchmark with 12 tasks in `benchmarks/lognav`.
+
+Fixed
+
+- `install.sh` no longer fails on exit with an unbound `tmp_dir`.
+
+## [0.1.0] - 2026-12-29
+
+Added
+
+- `wire`: traces HTTP routes, topics, SQL tables, env keys and DI interfaces across languages.
+- `twgrep`: compares sibling features and shows the missing parts.
+- `cw`: navigates compiled `.class` and `.jar` files without a JVM.
+- Installer with prebuilt, checksum-verified binaries for Linux x86_64 and macOS arm64 and x86_64.
+- A benchmark with 20 tasks against other code navigation tools.
+
+[0.2.1]: https://github.com/thititongumpun/codenav/compare/v0.2.0...v0.2.1
+[0.2.0]: https://github.com/thititongumpun/codenav/compare/v0.1.0...v0.2.0
+[0.1.0]: https://github.com/thititongumpun/codenav/releases/tag/v0.1.0

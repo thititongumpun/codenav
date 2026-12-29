@@ -7,9 +7,14 @@ use crate::debloat::{
 use crate::model::{
     lookup_dot_path, value_to_compact_str, DisplayRoot, Level, ParsedHandle, Record, RecordBody,
 };
-use crate::redact::{is_secret_key, redact_json_value, redact_str, RedactConfig};
-use crate::signal::{normalize_template, truncate_clean};
-use crate::timestamp::{format_ts_ms, parse_timestamp_str, parse_window, WindowSpec};
+use crate::redact::{
+    is_secret_key, mask_record, redact_field, redact_json_value, redact_str, RedactConfig,
+};
+use crate::signal::{non_empty_error_value, normalize_template, truncate_clean};
+use crate::timestamp::{
+    align_typed, cmp_typed, format_ts, parse_exact_timestamp, parse_window, ts_distance, Ts,
+    TsKind, WindowSpec,
+};
 use crate::where_expr::{Op, WhereExpr};
 use regex::Regex;
 use serde_json::{json, Value};
@@ -55,17 +60,29 @@ const DIST_GENERAL_FIELDS: &[&str] = &[
 enum AroundAnchor {
     Handle {
         stream: String,
+        sep: char,
         index: u64,
-        ts_ms: Option<i64>,
+        ts: Option<Ts>,
     },
-    Timestamp(i64),
-    PatternHits(Vec<(String, u64, Option<i64>)>),
+    Timestamp(Ts),
+    PatternHits(Vec<(String, char, u64, Option<Ts>)>),
 }
 
 #[derive(Debug, Clone)]
 struct MatchedRec {
     rec: Record,
+    /// Own time, or the time of the record before it in the same stream (panics and tracebacks
+    /// carry none).
+    ts: Option<Ts>,
     out_of_order: bool,
+    /// The `--changes` value before masking: only compared, never printed
+    compared: Option<String>,
+}
+
+#[derive(Default)]
+struct StreamClock {
+    last: Option<Ts>,
+    max: [Option<i64>; 3],
 }
 
 #[derive(Debug, Clone)]
@@ -108,22 +125,15 @@ impl ValueDistTracker {
         }
 
         let disp_stream = display_root.format_stream(&rec.stream);
+        if let RecordBody::Text {
+            attrs: Some(value), ..
+        } = &rec.body
+        {
+            self.observe_fields(value, &disp_stream, rec, redact_cfg);
+        }
         match &rec.body {
             RecordBody::Json { value, .. } => {
-                if let Some(obj) = value.as_object() {
-                    for &field in DIST_ERR_FIELDS.iter().chain(DIST_GENERAL_FIELDS.iter()) {
-                        if self.excluded_fields.contains(field) {
-                            continue;
-                        }
-                        let Some(v) = obj.get(field) else {
-                            continue;
-                        };
-                        if let Some(label) = compact_dist_value(field, v, redact_cfg) {
-                            let map = self.field_maps.entry(field).or_default();
-                            record_dist_entry(map, label, &disp_stream, rec.sep, rec.index);
-                        }
-                    }
-                }
+                self.observe_fields(value, &disp_stream, rec, redact_cfg);
             }
             RecordBody::Logcat { tag, .. } => {
                 if !self.excluded_fields.contains("tag") && !tag.is_empty() {
@@ -158,6 +168,34 @@ impl ValueDistTracker {
                         rec.index,
                     );
                 }
+            }
+        }
+    }
+
+    fn observe_fields(
+        &mut self,
+        value: &Value,
+        disp_stream: &str,
+        rec: &Record,
+        redact_cfg: RedactConfig,
+    ) {
+        let Some(obj) = value.as_object() else {
+            return;
+        };
+        for &field in DIST_ERR_FIELDS.iter().chain(DIST_GENERAL_FIELDS.iter()) {
+            if self.excluded_fields.contains(field) {
+                continue;
+            }
+            let Some(v) = obj.get(field) else {
+                continue;
+            };
+            // `err=0` is not an error
+            if DIST_ERR_FIELDS.contains(&field) && non_empty_error_value(v).is_none() {
+                continue;
+            }
+            if let Some(label) = compact_dist_value(field, v, redact_cfg) {
+                let map = self.field_maps.entry(field).or_default();
+                record_dist_entry(map, label, disp_stream, rec.sep, rec.index);
             }
         }
     }
@@ -334,13 +372,12 @@ fn compact_dist_value(field: &str, v: &Value, redact_cfg: RedactConfig) -> Optio
 
 struct ZeroMatchProof {
     scanned_records: u64,
-    min_ts_full: Option<i64>,
-    max_ts_full: Option<i64>,
-    min_ts_noyear: Option<i64>,
-    max_ts_noyear: Option<i64>,
+    /// `(min, max, records)` per `TsKind`
+    spans: [Option<(i64, i64, u64)>; 3],
     json_key_counts: HashMap<String, u64>,
     where_fields: Vec<String>,
-    where_field_values: Vec<HashMap<String, u64>>,
+    /// By the start of the value: how often it came, and how it is shown
+    where_field_values: Vec<HashMap<String, (u64, String)>>,
     dot_parents: HashSet<String>,
 }
 
@@ -358,10 +395,7 @@ impl ZeroMatchProof {
         }
         Self {
             scanned_records: 0,
-            min_ts_full: None,
-            max_ts_full: None,
-            min_ts_noyear: None,
-            max_ts_noyear: None,
+            spans: [None; 3],
             json_key_counts: HashMap::new(),
             where_fields,
             where_field_values,
@@ -369,36 +403,31 @@ impl ZeroMatchProof {
         }
     }
 
-    fn observe(&mut self, rec: &Record) {
+    fn observe(&mut self, rec: &Record, redact_cfg: RedactConfig) {
         self.scanned_records += 1;
-        if let Some(ts) = rec.ts_ms {
-            if rec.ts_has_year {
-                self.min_ts_full = Some(self.min_ts_full.map_or(ts, |m| m.min(ts)));
-                self.max_ts_full = Some(self.max_ts_full.map_or(ts, |m| m.max(ts)));
-            } else {
-                self.min_ts_noyear = Some(self.min_ts_noyear.map_or(ts, |m| m.min(ts)));
-                self.max_ts_noyear = Some(self.max_ts_noyear.map_or(ts, |m| m.max(ts)));
-            }
+        if let Some((ts, kind)) = rec.ts {
+            let (lo, hi, n) = self.spans[kind as usize].get_or_insert((ts, ts, 0));
+            *lo = ts.min(*lo);
+            *hi = ts.max(*hi);
+            *n += 1;
         }
 
-        if let RecordBody::Json { value, .. } = &rec.body {
-            if let Some(obj) = value.as_object() {
-                for k in obj.keys() {
-                    if let Some(c) = self.json_key_counts.get_mut(k) {
-                        *c += 1;
-                    } else if self.json_key_counts.len() < MAX_TRACKED_JSON_KEYS {
-                        self.json_key_counts.insert(k.clone(), 1);
-                    }
+        if let Some(obj) = rec.fields().and_then(Value::as_object) {
+            for k in obj.keys() {
+                if let Some(c) = self.json_key_counts.get_mut(k) {
+                    *c += 1;
+                } else if self.json_key_counts.len() < MAX_TRACKED_JSON_KEYS {
+                    self.json_key_counts.insert(k.clone(), 1);
                 }
-                for parent in &self.dot_parents {
-                    if let Some(child_obj) = obj.get(parent).and_then(Value::as_object) {
-                        for ck in child_obj.keys() {
-                            let full_k = format!("{parent}.{ck}");
-                            if let Some(c) = self.json_key_counts.get_mut(&full_k) {
-                                *c += 1;
-                            } else if self.json_key_counts.len() < MAX_TRACKED_JSON_KEYS {
-                                self.json_key_counts.insert(full_k, 1);
-                            }
+            }
+            for parent in &self.dot_parents {
+                if let Some(child_obj) = obj.get(parent).and_then(Value::as_object) {
+                    for ck in child_obj.keys() {
+                        let full_k = format!("{parent}.{ck}");
+                        if let Some(c) = self.json_key_counts.get_mut(&full_k) {
+                            *c += 1;
+                        } else if self.json_key_counts.len() < MAX_TRACKED_JSON_KEYS {
+                            self.json_key_counts.insert(full_k, 1);
                         }
                     }
                 }
@@ -406,41 +435,44 @@ impl ZeroMatchProof {
         }
 
         for (i, field) in self.where_fields.iter().enumerate() {
-            let val_opt = match &rec.body {
-                RecordBody::Json { value, .. } => lookup_dot_path(value, field)
-                    .filter(|v| !v.is_null())
-                    .map(value_to_compact_str),
-                _ => rec.get_field_str(field),
+            let start_of_value = |rec: &Record| {
+                let value = match &rec.body {
+                    RecordBody::Json { value, .. } => lookup_dot_path(value, field)
+                        .filter(|v| !v.is_null())
+                        .map(value_to_compact_str),
+                    _ => rec.get_field_str(field),
+                }?;
+                let first = value.lines().next().unwrap_or(&value).trim();
+                (!first.is_empty()).then(|| truncate_clean(first, 48))
             };
-            if let Some(raw_v) = val_opt {
-                let first = raw_v.lines().next().unwrap_or(&raw_v).trim();
-                if !first.is_empty() {
-                    let key = truncate_clean(first, 48);
-                    let map = &mut self.where_field_values[i];
-                    if let Some(c) = map.get_mut(&key) {
-                        *c += 1;
-                    } else if map.len() < MAX_TRACKED_WHERE_VALS {
-                        map.insert(key, 1);
-                    }
+            if let Some(key) = start_of_value(rec) {
+                let map = &mut self.where_field_values[i];
+                if let Some((count, _)) = map.get_mut(&key) {
+                    *count += 1;
+                } else if map.len() < MAX_TRACKED_WHERE_VALS {
+                    // The whole record says whether this is a secret, not the start of one value
+                    let shown = start_of_value(&mask_record(rec.clone(), redact_cfg));
+                    map.insert(key, (1, shown.unwrap_or_default()));
                 }
             }
         }
     }
 
     fn span(&self) -> Option<(String, String)> {
-        match (self.min_ts_full, self.max_ts_full) {
-            (Some(lo), Some(hi)) => Some((format_ts_ms(lo, true), format_ts_ms(hi, true))),
-            _ => match (self.min_ts_noyear, self.max_ts_noyear) {
-                (Some(lo), Some(hi)) => Some((format_ts_ms(lo, false), format_ts_ms(hi, false))),
-                _ => None,
-            },
-        }
+        [TsKind::Zoned, TsKind::Naive, TsKind::NoYear]
+            .into_iter()
+            .filter_map(|kind| self.spans[kind as usize].map(|span| (span, kind)))
+            .max_by_key(|((_, _, n), kind)| (*n, std::cmp::Reverse(*kind as usize)))
+            .map(|((lo, hi, _), kind)| (format_ts((lo, kind)), format_ts((hi, kind))))
     }
 
     fn top_keys(&self, limit: usize) -> Vec<String> {
         let mut keys: Vec<(&String, &u64)> = self.json_key_counts.iter().collect();
         keys.sort_by(|a, b| b.1.cmp(a.1).then_with(|| a.0.cmp(b.0)));
-        keys.into_iter().take(limit).map(|(k, _)| k.clone()).collect()
+        keys.into_iter()
+            .take(limit)
+            .map(|(k, _)| k.clone())
+            .collect()
     }
 
     fn closest_keys(&self, target: &str, limit: usize) -> Vec<String> {
@@ -467,7 +499,12 @@ impl ZeroMatchProof {
             .collect()
     }
 
-    fn render_text(&self, streams: usize, redact_cfg: RedactConfig, budget: Option<usize>) -> String {
+    fn render_text(
+        &self,
+        streams: usize,
+        redact_cfg: RedactConfig,
+        budget: Option<usize>,
+    ) -> String {
         let span_part = match self.span() {
             Some((t1, t2)) => format!(", span={t1}..{t2}"),
             None => String::new(),
@@ -493,12 +530,12 @@ impl ZeroMatchProof {
                     out.push_str(&format!("nearby_values({field}): <redacted>\n"));
                     continue;
                 }
-                let mut ranked: Vec<(&String, &u64)> = vals.iter().collect();
-                ranked.sort_by(|a, b| b.1.cmp(a.1).then_with(|| a.0.cmp(b.0)));
+                let mut ranked: Vec<&(u64, String)> = vals.values().collect();
+                ranked.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
                 let formatted: Vec<String> = ranked
                     .into_iter()
                     .take(8)
-                    .map(|(v, c)| format!("{}({c})", redact_str(v, redact_cfg)))
+                    .map(|(c, v)| format!("{v}({c})"))
                     .collect();
                 out.push_str(&format!(
                     "nearby_values({field}): {}\n",
@@ -525,7 +562,12 @@ impl ZeroMatchProof {
         out
     }
 
-    fn render_json(&self, streams: usize, redact_cfg: RedactConfig, budget: Option<usize>) -> String {
+    fn render_json(
+        &self,
+        streams: usize,
+        redact_cfg: RedactConfig,
+        budget: Option<usize>,
+    ) -> String {
         let mut root = serde_json::Map::new();
         root.insert("matches".to_string(), json!(0));
         root.insert("scanned_records".to_string(), json!(self.scanned_records));
@@ -548,12 +590,12 @@ impl ZeroMatchProof {
                     if redact_cfg.redact_secrets && is_secret_key(field) {
                         nearby.insert(field.clone(), json!(["<redacted>"]));
                     } else {
-                        let mut ranked: Vec<(&String, &u64)> = vals.iter().collect();
-                        ranked.sort_by(|a, b| b.1.cmp(a.1).then_with(|| a.0.cmp(b.0)));
+                        let mut ranked: Vec<&(u64, String)> = vals.values().collect();
+                        ranked.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
                         let arr: Vec<Value> = ranked
                             .into_iter()
                             .take(8)
-                            .map(|(v, c)| json!({"value": redact_str(v, redact_cfg), "count": c}))
+                            .map(|(c, v)| json!({"value": v, "count": c}))
                             .collect();
                         nearby.insert(field.clone(), Value::Array(arr));
                     }
@@ -625,29 +667,26 @@ pub fn run_q(args: &QueryArgs, global: &GlobalOpts) -> Result<String, (i32, Stri
     });
 
     let min_level = match &args.min_level {
-        Some(s) => Some(
-            Level::parse_str(s)
-                .ok_or_else(|| (2, format!("invalid --min-level '{s}' (expected F, E, W, I, D, T)")))?,
-        ),
+        Some(s) => Some(Level::parse_str(s).ok_or_else(|| {
+            (
+                2,
+                format!("invalid --min-level '{s}' (expected F, E, W, I, D, T)"),
+            )
+        })?),
         None => None,
     };
 
-    let since_ms = match &args.since {
-        Some(s) => Some(
-            parse_timestamp_str(s)
-                .map(|(ms, _)| ms)
-                .ok_or_else(|| (2, format!("invalid --since timestamp '{s}'")))?,
-        ),
-        None => None,
+    let time_bound = |flag: &str, value: &Option<String>| -> Result<Option<Ts>, (i32, String)> {
+        value
+            .as_ref()
+            .map(|s| {
+                parse_exact_timestamp(s)
+                    .ok_or_else(|| (2, format!("invalid {flag} timestamp '{s}'")))
+            })
+            .transpose()
     };
-    let until_ms = match &args.until {
-        Some(s) => Some(
-            parse_timestamp_str(s)
-                .map(|(ms, _)| ms)
-                .ok_or_else(|| (2, format!("invalid --until timestamp '{s}'")))?,
-        ),
-        None => None,
-    };
+    let since = time_bound("--since", &args.since)?;
+    let until = time_bound("--until", &args.until)?;
 
     let explicit_window = match &args.window {
         Some(w) => Some(parse_window(w).map_err(|e| (2, e))?),
@@ -664,29 +703,31 @@ pub fn run_q(args: &QueryArgs, global: &GlobalOpts) -> Result<String, (i32, Stri
     // Resolve --around anchor (2-pass so out-of-order timestamps in [ts-W, ts+W] are NEVER missed,
     // and when --no-noise is set, compute corpus-wide template frequencies in pass 1!)
     let mut global_noisy_templates: HashSet<String> = HashSet::new();
-    let around_resolved: Option<(AroundAnchor, WindowSpec)> = if let Some(ref anchor_raw) =
-        args.around
-    {
-        let (anchor, window, noisy) = resolve_around_anchor(
-            anchor_raw,
-            explicit_window,
-            &paths,
-            !args.no_dedupe,
-            global.full,
-            args.no_noise,
-        )?;
-        global_noisy_templates = noisy;
-        Some((anchor, window))
-    } else {
-        None
-    };
+    let around_resolved: Option<(AroundAnchor, WindowSpec)> =
+        if let Some(ref anchor_raw) = args.around {
+            let (anchor, window, noisy) = resolve_around_anchor(
+                anchor_raw,
+                explicit_window,
+                &paths,
+                !args.no_dedupe,
+                global.full,
+                args.no_noise,
+            )?;
+            global_noisy_templates = noisy;
+            Some((anchor, window))
+        } else {
+            None
+        };
 
-    let redact_cfg = RedactConfig::from_flags(global.no_redact, global.redact_pii);
+    let redact_cfg = RedactConfig::from_flags(global.no_redact, global.redact_pii)?;
     let mut total_matches: u64 = 0;
     let mut matched_records: Vec<MatchedRec> = Vec::new();
     let mut dist_tracker = ValueDistTracker::new(&where_exprs);
     let mut zero_proof = ZeroMatchProof::new(&where_exprs);
-    let mut stream_max_ts: HashMap<String, i64> = HashMap::new();
+    let mut clocks: HashMap<String, StreamClock> = HashMap::new();
+    let mut untimed_dropped: u64 = 0;
+    let mut naive_compared = false;
+    let mut last_change: Option<String> = None;
 
     let max_store = if args.no_noise || args.changes.is_some() || around_resolved.is_some() {
         MAX_COLLECTED_MATCHES
@@ -699,22 +740,28 @@ pub fn run_q(args: &QueryArgs, global: &GlobalOpts) -> Result<String, (i32, Stri
     };
 
     let walk = walk_streams(&paths, !args.no_dedupe, global.full, |rec| {
-        zero_proof.observe(&rec);
+        zero_proof.observe(&rec, redact_cfg);
 
         // Track out-of-order timestamps per stream across the full scan
         let mut out_of_order = false;
-        if let Some(ts) = rec.ts_ms {
-            let entry = stream_max_ts.entry(rec.stream.clone()).or_insert(ts);
-            if ts < *entry {
-                out_of_order = true;
+        if !clocks.contains_key(&rec.stream) {
+            clocks.insert(rec.stream.clone(), StreamClock::default());
+        }
+        let mut ts = rec.ts;
+        if let Some(clock) = clocks.get_mut(&rec.stream) {
+            if let Some((ms, kind)) = rec.ts {
+                let max = clock.max[kind as usize].get_or_insert(ms);
+                out_of_order = ms < *max;
+                *max = ms.max(*max);
+                clock.last = rec.ts;
             } else {
-                *entry = ts;
+                ts = clock.last;
             }
         }
 
         // Check around window first
         if let Some((ref anchor, window)) = around_resolved {
-            if !record_in_around_window(&rec, anchor, window) {
+            if !record_in_around_window(&rec, ts, anchor, window) {
                 return ControlFlow::Continue(());
             }
             if !out_of_order {
@@ -723,13 +770,18 @@ pub fn run_q(args: &QueryArgs, global: &GlobalOpts) -> Result<String, (i32, Stri
         }
 
         // Time bounds
-        if let Some(s) = since_ms {
-            if rec.ts_ms.map_or(true, |t| t < s) {
+        if since.is_some() || until.is_some() {
+            let Some(t) = ts else {
+                untimed_dropped += 1;
                 return ControlFlow::Continue(());
-            }
-        }
-        if let Some(u) = until_ms {
-            if rec.ts_ms.map_or(true, |t| t > u) {
+            };
+            naive_compared |= [since, until]
+                .iter()
+                .flatten()
+                .any(|b| b.1 == TsKind::Zoned && t.1 != TsKind::Zoned);
+            if since.is_some_and(|s| cmp_typed(t, s).is_lt())
+                || until.is_some_and(|u| cmp_typed(t, u).is_gt())
+            {
                 return ControlFlow::Continue(());
             }
         }
@@ -757,15 +809,97 @@ pub fn run_q(args: &QueryArgs, global: &GlobalOpts) -> Result<String, (i32, Stri
 
         total_matches += 1;
         if !args.count {
+            // Only the records where the value changes are needed, however long the log is
+            let same_value = match args.changes.as_deref().filter(|_| !args.no_noise) {
+                Some(field) => match rec.get_field_str(field) {
+                    None => true,
+                    cur => std::mem::replace(&mut last_change, cur.clone()) == cur,
+                },
+                None => false,
+            };
+            let stored = !same_value && matched_records.len() < max_store;
+            // Of a plain line that is not printed, nothing but its tag is counted
+            let counted = rec.signal.is_some() || rec.fields().is_some();
+            let compared = args.changes.as_deref().filter(|_| stored);
+            let compared = compared.and_then(|field| rec.get_field_str(field));
+            let rec = if stored || counted {
+                mask_record(rec, redact_cfg)
+            } else {
+                rec
+            };
             dist_tracker.observe(&rec, &display_root, redact_cfg);
-            if matched_records.len() < max_store {
-                matched_records.push(MatchedRec { rec, out_of_order });
+            if stored {
+                matched_records.push(MatchedRec {
+                    rec,
+                    ts,
+                    out_of_order,
+                    compared,
+                });
             }
         }
 
         ControlFlow::Continue(())
     })
     .map_err(|e| (1, format!("query error: {e}")))?;
+
+    // What this answer could not see, so a small count is not read as "nothing happened"
+    let mut notes: Vec<String> = Vec::new();
+    if untimed_dropped > 0 {
+        notes.push(format!(
+            "{untimed_dropped} records have no readable time and are not covered by --since/--until"
+        ));
+    }
+    if naive_compared {
+        notes.push("log times have no UTC offset; compared as written".to_string());
+    }
+    let skipped = [
+        (walk.skipped.corrupt, "corrupt lines"),
+        (walk.skipped.binary, "binary files"),
+        (walk.skipped.partial, "partly read files"),
+        (walk.skipped.secret, "credential files (never printed)"),
+    ];
+    for (n, what) in skipped {
+        if n > 0 && (args.count || total_matches == 0 || what == "partly read files") {
+            notes.push(format!("not searched: {n} {what}"));
+        }
+    }
+    if matched_records.len() == MAX_COLLECTED_MATCHES {
+        notes.push(format!(
+            "only the first {MAX_COLLECTED_MATCHES} matching records were kept; narrow the query"
+        ));
+    }
+    // The records are cut to what the notes leave free
+    let notes_len: usize = notes.iter().map(|n| n.len() + "note: \n".len()).sum();
+    let budget = global.effective_budget();
+    let mut inner = global.clone();
+    if let Some(b) = budget.filter(|b| !notes.is_empty() && *b > notes_len + 256) {
+        inner.budget_bytes = b - notes_len - 16;
+    }
+    let global = &inner;
+    let with_notes = |mut out: String| {
+        for n in &notes {
+            let line = format!("note: {n}\n");
+            if budget.map_or(true, |b| out.len() + line.len() <= b) {
+                out.push_str(&line);
+            }
+        }
+        out
+    };
+    let with_json_notes = |out: String| {
+        let grown = match serde_json::from_str(&out) {
+            Ok(Value::Object(mut root)) if !notes.is_empty() => {
+                root.insert("notes".to_string(), json!(notes));
+                Value::Object(root).to_string()
+            }
+            _ => return out,
+        };
+        let fits = budget.map_or(true, |b| grown.len() < b);
+        if fits {
+            grown
+        } else {
+            out
+        }
+    };
 
     // --count mode
     if args.count {
@@ -774,24 +908,32 @@ pub fn run_q(args: &QueryArgs, global: &GlobalOpts) -> Result<String, (i32, Stri
             root.insert("matches".to_string(), json!(total_matches));
             root.insert("streams".to_string(), json!(walk.streams));
             root.insert("skipped".to_string(), json!(walk.skipped));
-            return Ok(fit_json_to_budget(root, global.effective_budget(), &[]));
+            return Ok(with_json_notes(fit_json_to_budget(
+                root,
+                global.effective_budget(),
+                &[],
+            )));
         }
-        return Ok(format!(
+        return Ok(with_notes(format!(
             "matches={} streams={}\n",
             total_matches, walk.streams
-        ));
+        )));
     }
 
     // Zero-Match Proof when matches == 0 (evidence, not silence!)
     if total_matches == 0 && args.changes.is_none() {
         if global.json {
-            return Ok(zero_proof.render_json(
+            return Ok(with_json_notes(zero_proof.render_json(
                 walk.streams,
                 redact_cfg,
                 global.effective_budget(),
-            ));
+            )));
         }
-        return Ok(zero_proof.render_text(walk.streams, redact_cfg, global.effective_budget()));
+        return Ok(with_notes(zero_proof.render_text(
+            walk.streams,
+            redact_cfg,
+            global.effective_budget(),
+        )));
     }
 
     // --no-noise filtering (mute high-frequency repetitive benign templates while NEVER muting
@@ -809,7 +951,14 @@ pub fn run_q(args: &QueryArgs, global: &GlobalOpts) -> Result<String, (i32, Stri
 
     // --changes <field> state-transition mode
     if let Some(ref field) = args.changes {
-        return Ok(render_changes_mode(
+        let finish = |out| {
+            if global.json {
+                with_json_notes(out)
+            } else {
+                with_notes(out)
+            }
+        };
+        return Ok(finish(render_changes_mode(
             field,
             &matched_records,
             total_matches,
@@ -819,7 +968,7 @@ pub fn run_q(args: &QueryArgs, global: &GlobalOpts) -> Result<String, (i32, Stri
             redact_cfg,
             match_re,
             global,
-        ));
+        )));
     }
 
     let summary = dist_tracker.build_summary();
@@ -827,7 +976,7 @@ pub fn run_q(args: &QueryArgs, global: &GlobalOpts) -> Result<String, (i32, Stri
     // Anchor-centered budget packing for --around slices
     if let Some(anchor) = anchor_ref {
         if global.json {
-            return Ok(render_around_json(
+            return Ok(with_json_notes(render_around_json(
                 anchor,
                 total_matches,
                 muted_count,
@@ -839,9 +988,9 @@ pub fn run_q(args: &QueryArgs, global: &GlobalOpts) -> Result<String, (i32, Stri
                 redact_cfg,
                 match_re,
                 global,
-            ));
+            )));
         }
-        return Ok(render_around_text(
+        return Ok(with_notes(render_around_text(
             anchor,
             total_matches,
             muted_count,
@@ -853,7 +1002,7 @@ pub fn run_q(args: &QueryArgs, global: &GlobalOpts) -> Result<String, (i32, Stri
             redact_cfg,
             match_re,
             global,
-        ));
+        )));
     }
 
     // Apply --limit after --no-noise for non-around queries
@@ -862,7 +1011,7 @@ pub fn run_q(args: &QueryArgs, global: &GlobalOpts) -> Result<String, (i32, Stri
     }
 
     if global.json {
-        return Ok(render_q_json(
+        return Ok(with_json_notes(render_q_json(
             total_matches,
             muted_count,
             muted_templates,
@@ -873,10 +1022,10 @@ pub fn run_q(args: &QueryArgs, global: &GlobalOpts) -> Result<String, (i32, Stri
             redact_cfg,
             match_re,
             global,
-        ));
+        )));
     }
 
-    Ok(render_q_text(
+    Ok(with_notes(render_q_text(
         total_matches,
         muted_count,
         muted_templates,
@@ -887,7 +1036,7 @@ pub fn run_q(args: &QueryArgs, global: &GlobalOpts) -> Result<String, (i32, Stri
         redact_cfg,
         match_re,
         global,
-    ))
+    )))
 }
 
 fn disambiguate_pattern_and_paths(args: &QueryArgs) -> (Option<String>, Vec<String>) {
@@ -919,7 +1068,9 @@ fn looks_like_file_path(s: &str) -> bool {
         return true;
     }
     let lower = s.to_ascii_lowercase();
-    for ext in [".json", ".jsonl", ".ndjson", ".log", ".txt", ".zip", ".gz", ".md"] {
+    for ext in [
+        ".json", ".jsonl", ".ndjson", ".log", ".txt", ".zip", ".gz", ".md",
+    ] {
         if lower.ends_with(ext) {
             return true;
         }
@@ -938,9 +1089,7 @@ fn resolve_around_anchor(
     let mut corpus_total: usize = 0;
     let mut corpus_tpl_freq: HashMap<String, usize> = HashMap::new();
 
-    let observe_noise = |rec: &Record,
-                         total: &mut usize,
-                         freq: &mut HashMap<String, usize>| {
+    let observe_noise = |rec: &Record, total: &mut usize, freq: &mut HashMap<String, usize>| {
         *total += 1;
         if is_protected_from_noise(rec, false) {
             return;
@@ -953,29 +1102,44 @@ fn resolve_around_anchor(
         }
     };
 
+    // A time without an offset (`2026-12-29T17:00:20`) also looks like a `path:line` handle
+    let typed_ts = parse_exact_timestamp(anchor_raw);
+
     // 1. Handle anchor (e.g. `rows.json#9660` or `app.log:42` or `seg.zip!a.jsonl:5`)
-    if let Some(parsed) = ParsedHandle::parse(anchor_raw) {
-        let mut found_ts: Option<i64> = None;
-        let mut found_stream: Option<String> = None;
+    if let Some(parsed) = ParsedHandle::parse(anchor_raw).filter(|_| typed_ts.is_none()) {
+        let mut found_ts: Option<Ts> = None;
+        let mut found: Option<(String, char)> = None;
+        // `rows.json:5` typed for `rows.json#5`; a file can also hold both kinds
+        let mut other_sep: Option<(String, char, Option<Ts>)> = None;
         walk_streams(paths, dedupe, full_mode, |rec| {
             if collect_noise_freq {
                 observe_noise(&rec, &mut corpus_total, &mut corpus_tpl_freq);
             }
-            if found_stream.is_none()
+            if found.is_none() && rec.ts.is_some() && stream_matches(&rec.stream, &parsed.stream) {
+                // Kept for a target that has no time of its own
+                found_ts = rec.ts;
+            }
+            if found.is_none()
                 && rec.index == parsed.index
                 && stream_matches(&rec.stream, &parsed.stream)
             {
-                found_ts = rec.ts_ms;
-                found_stream = Some(rec.stream);
-                if !collect_noise_freq {
-                    return ControlFlow::Break(());
+                if rec.sep == parsed.sep {
+                    found = Some((rec.stream, rec.sep));
+                    if !collect_noise_freq {
+                        return ControlFlow::Break(());
+                    }
+                } else if other_sep.is_none() {
+                    other_sep = Some((rec.stream, rec.sep, found_ts));
                 }
             }
             ControlFlow::Continue(())
         })
         .map_err(|e| (1, format!("around pass 1 failed: {e}")))?;
 
-        let stream = found_stream.ok_or_else(|| {
+        if let (None, Some((stream, sep, ts))) = (&found, other_sep) {
+            (found, found_ts) = (Some((stream, sep)), ts);
+        }
+        let (stream, sep) = found.ok_or_else(|| {
             (
                 2,
                 format!("--around handle not found in input paths: {anchor_raw}"),
@@ -990,38 +1154,60 @@ fn resolve_around_anchor(
         return Ok((
             AroundAnchor::Handle {
                 stream,
+                sep,
                 index: parsed.index,
-                ts_ms: found_ts,
+                ts: found_ts,
             },
             window,
             noisy,
         ));
     }
 
-    // 2. Timestamp anchor (epoch s/ms or ISO-8601)
-    if let Some((ms, _)) = parse_timestamp_str(anchor_raw) {
+    // 2. Timestamp anchor
+    if let Some(at) = typed_ts {
         let window = explicit_window.unwrap_or(WindowSpec::TimeMs(5_000));
-        if collect_noise_freq {
+        let by_rows = matches!(window, WindowSpec::Rows(_));
+        let mut nearest: Option<(u64, String, char, u64, Ts)> = None;
+        if collect_noise_freq || by_rows {
             walk_streams(paths, dedupe, full_mode, |rec| {
-                observe_noise(&rec, &mut corpus_total, &mut corpus_tpl_freq);
+                if collect_noise_freq {
+                    observe_noise(&rec, &mut corpus_total, &mut corpus_tpl_freq);
+                }
+                if let Some(ts) = rec.ts.filter(|_| by_rows) {
+                    let (a, b) = align_typed(ts, at);
+                    let d = a.abs_diff(b);
+                    if nearest.as_ref().map_or(true, |n| d < n.0) {
+                        nearest = Some((d, rec.stream, rec.sep, rec.index, ts));
+                    }
+                }
                 ControlFlow::Continue(())
             })
             .map_err(|e| (1, format!("around pass 1 failed: {e}")))?;
         }
         let noisy = extract_global_noisy_templates(corpus_total, corpus_tpl_freq);
-        return Ok((AroundAnchor::Timestamp(ms), window, noisy));
+        // A row window is counted from the record closest to that time
+        let anchor = match nearest {
+            Some((_, stream, sep, index, ts)) => AroundAnchor::Handle {
+                stream,
+                sep,
+                index,
+                ts: Some(ts),
+            },
+            None => AroundAnchor::Timestamp(at),
+        };
+        return Ok((anchor, window, noisy));
     }
 
     // 3. Pattern anchor (Pass 1 finds anchor hits)
     let re = Regex::new(anchor_raw)
         .map_err(|e| (2, format!("invalid --around anchor '{anchor_raw}': {e}")))?;
-    let mut hits: Vec<(String, u64, Option<i64>)> = Vec::new();
+    let mut hits: Vec<(String, char, u64, Option<Ts>)> = Vec::new();
     walk_streams(paths, dedupe, full_mode, |rec| {
         if collect_noise_freq {
             observe_noise(&rec, &mut corpus_total, &mut corpus_tpl_freq);
         }
         if hits.len() < MAX_ANCHOR_HITS && re.is_match(&rec.text_for_search()) {
-            hits.push((rec.stream, rec.index, rec.ts_ms));
+            hits.push((rec.stream, rec.sep, rec.index, rec.ts));
             if hits.len() >= MAX_ANCHOR_HITS && !collect_noise_freq {
                 return ControlFlow::Break(());
             }
@@ -1030,7 +1216,7 @@ fn resolve_around_anchor(
     })
     .map_err(|e| (1, format!("around pass 1 failed: {e}")))?;
 
-    let has_ts = hits.iter().any(|(_, _, ts)| ts.is_some());
+    let has_ts = hits.iter().any(|(.., ts)| ts.is_some());
     let window = explicit_window.unwrap_or(if has_ts {
         WindowSpec::TimeMs(5_000)
     } else {
@@ -1072,96 +1258,104 @@ fn stream_matches(actual: &str, target: &str) -> bool {
     false
 }
 
-fn record_in_around_window(rec: &Record, anchor: &AroundAnchor, window: WindowSpec) -> bool {
+fn record_in_around_window(
+    rec: &Record,
+    rec_ts: Option<Ts>,
+    anchor: &AroundAnchor,
+    window: WindowSpec,
+) -> bool {
+    let near = |stream: &str, sep: char, index: u64, at: Option<Ts>| match window {
+        // Without comparable times (none, or only one side has an offset) use neighbouring rows
+        WindowSpec::TimeMs(w) => match at.zip(rec_ts).and_then(|(a, b)| ts_distance(a, b)) {
+            Some(d) => d <= w.unsigned_abs(),
+            None => rec.stream == stream && rec.sep == sep && rec.index.abs_diff(index) <= 10,
+        },
+        WindowSpec::Rows(r) => {
+            rec.stream == stream && rec.sep == sep && rec.index.abs_diff(index) <= r
+        }
+    };
     match anchor {
         AroundAnchor::Handle {
             stream,
+            sep,
             index,
-            ts_ms,
-        } => match window {
-            WindowSpec::TimeMs(w) => {
-                if let (Some(t0), Some(t)) = (ts_ms, rec.ts_ms) {
-                    (t - t0).abs() <= w
-                } else {
-                    rec.stream == *stream && rec.index.abs_diff(*index) <= 10
-                }
-            }
-            WindowSpec::Rows(r) => rec.stream == *stream && rec.index.abs_diff(*index) <= r,
-        },
-        AroundAnchor::Timestamp(t0) => match window {
-            WindowSpec::TimeMs(w) => rec.ts_ms.is_some_and(|t| (t - t0).abs() <= w),
+            ts,
+        } => near(stream, *sep, *index, *ts),
+        AroundAnchor::Timestamp(at) => match window {
+            WindowSpec::TimeMs(w) => rec_ts.is_some_and(|t| {
+                let (a, b) = align_typed(t, *at);
+                a.abs_diff(b) <= w.unsigned_abs()
+            }),
             WindowSpec::Rows(_) => false,
         },
-        AroundAnchor::PatternHits(hits) => hits.iter().any(|(s, idx, ts_opt)| match window {
-            WindowSpec::TimeMs(w) => {
-                if let (Some(t0), Some(t)) = (ts_opt, rec.ts_ms) {
-                    (t - t0).abs() <= w
-                } else {
-                    rec.stream == *s && rec.index.abs_diff(*idx) <= 10
-                }
-            }
-            WindowSpec::Rows(r) => rec.stream == *s && rec.index.abs_diff(*idx) <= r,
-        }),
+        AroundAnchor::PatternHits(hits) => hits
+            .iter()
+            .any(|(s, sep, idx, ts)| near(s, *sep, *idx, *ts)),
     }
 }
 
 fn is_anchor_record(rec: &Record, anchor: &AroundAnchor) -> bool {
     match anchor {
-        AroundAnchor::Handle { stream, index, .. } => rec.stream == *stream && rec.index == *index,
-        AroundAnchor::Timestamp(t0) => rec.ts_ms == Some(*t0),
+        AroundAnchor::Handle {
+            stream, sep, index, ..
+        } => rec.stream == *stream && rec.sep == *sep && rec.index == *index,
+        AroundAnchor::Timestamp(at) => rec.ts.is_some_and(|t| cmp_typed(t, *at).is_eq()),
         AroundAnchor::PatternHits(hits) => hits
             .iter()
-            .any(|(s, idx, _)| rec.stream == *s && rec.index == *idx),
+            .any(|(s, sep, idx, _)| rec.stream == *s && rec.sep == *sep && rec.index == *idx),
     }
 }
 
 fn is_displaced_relative_to_anchor(rec: &Record, anchor: &AroundAnchor) -> bool {
-    if let AroundAnchor::Handle {
+    let AroundAnchor::Handle {
         stream,
+        sep,
         index,
-        ts_ms: Some(t0),
+        ts: Some(t0),
     } = anchor
-    {
-        if rec.stream == *stream {
-            if let Some(t) = rec.ts_ms {
-                if (rec.index > *index && t < *t0) || (rec.index < *index && t > *t0) {
-                    return true;
-                }
-            }
-        }
-    }
-    false
+    else {
+        return false;
+    };
+    rec.stream == *stream
+        && rec.sep == *sep
+        && rec.ts.filter(|t| t.1 == t0.1).is_some_and(|t| {
+            (rec.index > *index && t.0 < t0.0) || (rec.index < *index && t.0 > t0.0)
+        })
 }
 
-fn anchor_distance(rec: &Record, anchor: &AroundAnchor) -> u64 {
+fn anchor_distance(mr: &MatchedRec, anchor: &AroundAnchor) -> u64 {
+    let distance = |stream: &str, index: u64, at: Option<Ts>| match at
+        .zip(mr.ts)
+        .and_then(|(a, b)| ts_distance(a, b))
+    {
+        Some(d) => d,
+        None if mr.rec.stream == stream => mr.rec.index.abs_diff(index),
+        None => u64::MAX,
+    };
     match anchor {
         AroundAnchor::Handle {
-            stream,
-            index,
-            ts_ms,
-        } => {
-            if let (Some(t0), Some(t)) = (ts_ms, rec.ts_ms) {
-                t.abs_diff(*t0)
-            } else if rec.stream == *stream {
-                rec.index.abs_diff(*index)
-            } else {
-                u64::MAX
-            }
-        }
-        AroundAnchor::Timestamp(t0) => rec.ts_ms.map_or(u64::MAX, |t| t.abs_diff(*t0)),
+            stream, index, ts, ..
+        } => distance(stream, *index, *ts),
+        AroundAnchor::Timestamp(at) => mr.ts.map_or(u64::MAX, |t| {
+            let (a, b) = align_typed(t, *at);
+            a.abs_diff(b)
+        }),
         AroundAnchor::PatternHits(hits) => hits
             .iter()
-            .map(|(s, idx, ts_opt)| {
-                if let (Some(t0), Some(t)) = (ts_opt, rec.ts_ms) {
-                    t.abs_diff(*t0)
-                } else if rec.stream == *s {
-                    rec.index.abs_diff(*idx)
-                } else {
-                    u64::MAX
-                }
-            })
+            .map(|(s, _, idx, ts)| distance(s, *idx, *ts))
             .min()
             .unwrap_or(u64::MAX),
+    }
+}
+
+/// Time order when every record has the same kind of time, file order otherwise.
+fn sort_chronologically(indices: &mut [usize], records: &[MatchedRec]) {
+    let kind = |i: usize| records[i].ts.map(|t| t.1);
+    let first = indices.first().and_then(|&i| kind(i));
+    if first.is_some() && indices.iter().all(|&i| kind(i) == first) {
+        indices.sort_by_key(|&i| (records[i].ts.map(|t| t.0), i));
+    } else {
+        indices.sort_unstable();
     }
 }
 
@@ -1182,28 +1376,36 @@ fn is_protected_from_noise(rec: &Record, is_anchor: bool) -> bool {
 }
 
 fn record_template(rec: &Record) -> String {
-    match &rec.body {
-        RecordBody::Json { value, .. } => {
-            if let Some(obj) = value.as_object() {
-                let mut parts = Vec::new();
-                for k in ["event", "what", "service", "component", "level", "type"] {
-                    if let Some(v) = obj.get(k).and_then(Value::as_str) {
-                        parts.push(format!("{k}={v}"));
-                    }
-                }
-                if let Some(msg) = obj
-                    .get("msg")
-                    .or_else(|| obj.get("message"))
-                    .and_then(Value::as_str)
-                {
-                    parts.push(normalize_template(msg));
-                }
-                if !parts.is_empty() {
-                    return parts.join(" ");
+    let fields = match &rec.body {
+        RecordBody::Text { attrs: Some(v), .. } if v.get("msg").or(v.get("message")).is_some() => {
+            Some(v)
+        }
+        RecordBody::Json { value, .. } => Some(value),
+        _ => None,
+    };
+    if let Some(value) = fields {
+        if let Some(obj) = value.as_object() {
+            let mut parts = Vec::new();
+            for k in ["event", "what", "service", "component", "level", "type"] {
+                if let Some(v) = obj.get(k).and_then(Value::as_str) {
+                    parts.push(format!("{k}={v}"));
                 }
             }
-            normalize_template(&value.to_string())
+            if let Some(msg) = obj
+                .get("msg")
+                .or_else(|| obj.get("message"))
+                .and_then(Value::as_str)
+            {
+                parts.push(normalize_template(msg));
+            }
+            if !parts.is_empty() {
+                return parts.join(" ");
+            }
         }
+        return normalize_template(&value.to_string());
+    }
+    match &rec.body {
+        RecordBody::Json { value, .. } => normalize_template(&value.to_string()),
         RecordBody::Logcat { tag, msg, .. } => {
             format!("{}: {}", tag, normalize_template(msg))
         }
@@ -1282,8 +1484,7 @@ pub fn format_record_body(
             let mut s = redact_str(raw, redact_cfg);
             if !full {
                 if let Some(re) = match_re {
-                    if let Some(excerpt) =
-                        excerpt_around_match(&s, re, MATCH_EXCERPT_RADIUS_CHARS)
+                    if let Some(excerpt) = excerpt_around_match(&s, re, MATCH_EXCERPT_RADIUS_CHARS)
                     {
                         s = excerpt;
                     } else {
@@ -1307,10 +1508,11 @@ fn format_q_line(
     match_re: Option<&Regex>,
 ) -> String {
     let (_, body) = format_record_body(rec, fields_proj, full, redact_cfg, match_re);
-    let ts_tag = rec
-        .ts_ms
-        .map(|ms| format!(" {}", format_ts_ms(ms, rec.ts_has_year)))
-        .unwrap_or_default();
+    let ts_tag = match rec.ts {
+        // The excerpt was cut out of the middle of the line, without its time
+        Some(ts) if body.starts_with("...") => format!(" {}", format_ts(ts)),
+        _ => rec.ts_tag(fields_proj),
+    };
     let handle = display_root.format_handle(&rec.stream, rec.sep, rec.index);
     format!("{handle}{ts_tag} {body}\n")
 }
@@ -1375,8 +1577,7 @@ fn render_around_text(
                     }
                 })
                 .then_with(|| {
-                    anchor_distance(&records[a].rec, anchor)
-                        .cmp(&anchor_distance(&records[b].rec, anchor))
+                    anchor_distance(&records[a], anchor).cmp(&anchor_distance(&records[b], anchor))
                 })
                 .then_with(|| a.cmp(&b))
         });
@@ -1436,14 +1637,7 @@ fn render_around_text(
     };
 
     // Emit selected subset in chronological order!
-    selected_indices.sort_by(|&a, &b| {
-        records[a]
-            .rec
-            .ts_ms
-            .unwrap_or(i64::MAX)
-            .cmp(&records[b].rec.ts_ms.unwrap_or(i64::MAX))
-            .then_with(|| a.cmp(&b))
-    });
+    sort_chronologically(&mut selected_indices, records);
 
     let mut out = header;
     let mut shown = 0usize;
@@ -1540,8 +1734,7 @@ fn render_around_json(
                     }
                 })
                 .then_with(|| {
-                    anchor_distance(&records[a].rec, anchor)
-                        .cmp(&anchor_distance(&records[b].rec, anchor))
+                    anchor_distance(&records[a], anchor).cmp(&anchor_distance(&records[b], anchor))
                 })
                 .then_with(|| a.cmp(&b))
         });
@@ -1595,14 +1788,7 @@ fn render_around_json(
         picked
     };
 
-    selected_indices.sort_by(|&a, &b| {
-        records[a]
-            .rec
-            .ts_ms
-            .unwrap_or(i64::MAX)
-            .cmp(&records[b].rec.ts_ms.unwrap_or(i64::MAX))
-            .then_with(|| a.cmp(&b))
-    });
+    sort_chronologically(&mut selected_indices, records);
 
     let total_visible = total_matches.saturating_sub(muted_count as u64);
     let omitted = total_visible.saturating_sub(selected_indices.len() as u64);
@@ -1640,8 +1826,8 @@ fn build_q_json_item(
         "handle".to_string(),
         json!(display_root.format_handle(&rec.stream, rec.sep, rec.index)),
     );
-    if let Some(ms) = rec.ts_ms {
-        item.insert("ts".to_string(), json!(format_ts_ms(ms, rec.ts_has_year)));
+    if let Some(ts) = rec.ts {
+        item.insert("ts".to_string(), json!(format_ts(ts)));
     }
     if rec.level != Level::Unknown {
         item.insert("level".to_string(), json!(rec.level.as_name()));
@@ -1688,6 +1874,10 @@ fn render_q_text(
         let mut out = header;
         for l in &lines {
             out.push_str(l);
+        }
+        let omitted = total_matches.saturating_sub((muted_count + lines.len()) as u64);
+        if omitted > 0 {
+            out.push_str(&format!("... (+{omitted} more matches)\n"));
         }
         return out;
     };
@@ -1810,21 +2000,18 @@ fn render_changes_mode(
 ) -> String {
     let mut transitions: Vec<(&Record, Option<String>, String)> = Vec::new();
     let mut prev: Option<String> = None;
+    let mut prev_compared: Option<&String> = None;
     let mut pair_counts: HashMap<String, usize> = HashMap::new();
     let mut unique_vals: HashSet<String> = HashSet::new();
 
     for mr in records {
         let rec = &mr.rec;
-        let Some(cur_raw) = rec.get_field_str(field) else {
+        let (Some(masked), Some(compared)) = (rec.get_field_str(field), &mr.compared) else {
             continue;
         };
-        let cur = redact_str(&cur_raw, redact_cfg);
-        unique_vals.insert(cur.clone());
-        let changed = match &prev {
-            None => true,
-            Some(p) => p != &cur,
-        };
-        if changed {
+        let cur = redact_field(field, &masked, redact_cfg);
+        unique_vals.insert(compared.clone());
+        if prev_compared.replace(compared) != Some(compared) {
             if let Some(ref p) = prev {
                 *pair_counts.entry(format!("{p} -> {cur}")).or_insert(0) += 1;
             }
@@ -1861,7 +2048,7 @@ fn render_changes_mode(
                     format_record_body(rec, fields_proj, global.full, redact_cfg, match_re);
                 json!({
                     "handle": display_root.format_handle(&rec.stream, rec.sep, rec.index),
-                    "ts": rec.ts_ms.map(|ms| format_ts_ms(ms, rec.ts_has_year)),
+                    "ts": rec.ts.map(format_ts),
                     "from": from,
                     "to": to,
                     "record": body_val,
@@ -1888,8 +2075,8 @@ fn render_changes_mode(
     let budget = global.effective_budget();
     for (shown, (rec, from, to)) in shown_slice.iter().enumerate() {
         let ts_tag = rec
-            .ts_ms
-            .map(|ms| format!(" {}", format_ts_ms(ms, rec.ts_has_year)))
+            .ts
+            .map(|ts| format!(" {}", format_ts(ts)))
             .unwrap_or_default();
         let arrow = match from {
             None => format!("<init> -> {to}"),

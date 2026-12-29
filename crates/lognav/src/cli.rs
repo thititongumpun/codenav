@@ -29,7 +29,7 @@ pub struct GlobalOpts {
     #[arg(long, global = true, default_value_t = false)]
     pub json: bool,
 
-    /// Disable default secret redaction
+    /// Show secrets; only works when a person runs lognav in a terminal
     #[arg(long = "no-redact", global = true, default_value_t = false)]
     pub no_redact: bool,
 
@@ -50,7 +50,7 @@ impl GlobalOpts {
 
 #[derive(Debug, Subcommand)]
 pub enum Command {
-    /// Summarize streams, time health, rare-first error signals, and volume shapes
+    /// Summarize streams, time health, error/warning signals, and volume shapes
     #[command(visible_alias = "scan")]
     Map(MapArgs),
 
@@ -72,7 +72,7 @@ pub struct MapArgs {
     #[arg(long)]
     pub by: Option<String>,
 
-    /// Minimum severity level for signals (F, E, W, I, D)
+    /// Minimum severity level for signals (F, E, W, I, D; default: W)
     #[arg(long = "min-level")]
     pub min_level: Option<String>,
 
@@ -107,11 +107,11 @@ pub struct QueryArgs {
     #[arg(long = "min-level")]
     pub min_level: Option<String>,
 
-    /// Include records at or after this timestamp (epoch s/ms or ISO-8601)
+    /// Include records at or after this time (epoch, ISO-8601, or as written in the log)
     #[arg(long)]
     pub since: Option<String>,
 
-    /// Include records at or before this timestamp (epoch s/ms or ISO-8601)
+    /// Include records at or before this time (epoch, ISO-8601, or as written in the log)
     #[arg(long)]
     pub until: Option<String>,
 
@@ -152,6 +152,9 @@ pub struct QueryArgs {
 pub struct ShowArgs {
     /// Record handle: path#row, path:line, or archive.zip!member[!nested.gz]#row|:line
     pub handle: String,
+
+    /// Paths that were given to map/q, when the handle is relative to them
+    pub paths: Vec<String>,
 
     /// Inspect a single field in full (useful for shrunk fat fields)
     #[arg(long)]

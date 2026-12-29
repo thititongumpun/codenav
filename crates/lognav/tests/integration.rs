@@ -68,8 +68,15 @@ fn test_json_array_streaming_and_bom_and_singleton_priority() {
     let path = write_file(tmp.path(), "rows.json", &content);
 
     // Run `lognav map`
-    let out = bin().args(["map", path.to_str().unwrap()]).output().unwrap();
-    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let out = bin()
+        .args(["map", path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     let stdout = String::from_utf8(out.stdout).unwrap();
     assert!(stdout.len() <= 4096);
     assert!(stdout.contains("records=32"), "got:\n{stdout}");
@@ -77,7 +84,10 @@ fn test_json_array_streaming_and_bom_and_singleton_priority() {
     assert!(stdout.contains("reversals=1"), "got:\n{stdout}");
     assert!(stdout.contains("gaps>300s=1"), "got:\n{stdout}");
     assert!(stdout.contains("SocketTimeoutException"), "got:\n{stdout}");
-    assert!(stdout.contains("#31"), "expected 1-based #31 handle:\n{stdout}");
+    assert!(
+        stdout.contains("#31"),
+        "expected 1-based #31 handle:\n{stdout}"
+    );
 
     // Singleton error MUST appear BEFORE repeated 30x error
     let pos_single = stdout.find("SocketTimeoutException").unwrap();
@@ -113,7 +123,10 @@ fn test_json_array_streaming_and_bom_and_singleton_priority() {
     assert!(full_str.contains(&"Z".repeat(600)));
 
     // Visible alias `scan` works
-    let scan_out = bin().args(["scan", path.to_str().unwrap()]).output().unwrap();
+    let scan_out = bin()
+        .args(["scan", path.to_str().unwrap()])
+        .output()
+        .unwrap();
     assert!(scan_out.status.success());
 }
 
@@ -207,14 +220,20 @@ fn test_plaintext_brackets_not_json_array_cr_ansi_and_stacktraces() {
     assert!(joined.contains("ValueError"), "sigs: {joined}");
     assert!(joined.contains("panicked at"), "sigs: {joined}");
     // "0 errors" must NOT produce a signal
-    assert!(!joined.contains("finished with"), "false positive: {joined}");
+    assert!(
+        !joined.contains("finished with"),
+        "false positive: {joined}"
+    );
 
     // Verify Java stacktrace stayed attached to its parent line (:3)
     let show_handle = format!("{}:3", path.to_str().unwrap());
     let show = bin().args(["show", &show_handle]).output().unwrap();
     assert!(show.status.success());
     let show_str = String::from_utf8(show.stdout).unwrap();
-    assert!(show_str.contains("Caused by: java.io.IOException: disk full"), "got:\n{show_str}");
+    assert!(
+        show_str.contains("Caused by: java.io.IOException: disk full"),
+        "got:\n{show_str}"
+    );
 }
 
 #[test]
@@ -229,7 +248,13 @@ fn test_logcat_interleaved_pid_tid_stacktraces() {
     );
     let path = write_file(tmp.path(), "logcat.txt", content.as_bytes());
     let out = bin()
-        .args(["q", "--json", "-w", "tag=AndroidRuntime", path.to_str().unwrap()])
+        .args([
+            "q",
+            "--json",
+            "-w",
+            "tag=AndroidRuntime",
+            path.to_str().unwrap(),
+        ])
         .output()
         .unwrap();
     assert!(out.status.success());
@@ -237,7 +262,10 @@ fn test_logcat_interleaved_pid_tid_stacktraces() {
     assert_eq!(v["matches"].as_u64(), Some(1));
     let rec_str = v["records"][0]["record"].as_str().unwrap();
     assert!(rec_str.contains("NullPointerException"), "got: {rec_str}");
-    assert!(!rec_str.contains("Heartbeat"), "interleaved thread leaked: {rec_str}");
+    assert!(
+        !rec_str.contains("Heartbeat"),
+        "interleaved thread leaked: {rec_str}"
+    );
 }
 
 #[test]
@@ -289,8 +317,7 @@ fn test_zip_nested_gz_binary_skip_and_dedupe() {
     assert_eq!(v["skipped"]["binary"].as_u64(), Some(2), "v={v}");
     let sig_handle = v["signals"][0]["first"].as_str().unwrap();
     assert_eq!(
-        sig_handle,
-        "seg-123.zip!nested/logcat.txt.gz:2",
+        sig_handle, "seg-123.zip!nested/logcat.txt.gz:2",
         "expected clean relative handle, got sig_handle={sig_handle}"
     );
 
@@ -328,8 +355,13 @@ fn test_q_around_out_of_order_timestamps_where_changes_and_no_noise() {
     let tmp = TempDir::new().unwrap();
     // Notice record #15 has an OUT-OF-ORDER timestamp right next to anchor #2!
     let mut lines = Vec::new();
-    lines.push(r#"{"time":1700000000000,"state":"IDLE","meta":{"code":200},"msg":"start"}"#.to_string());
-    lines.push(r#"{"time":1700000010000,"state":"RUN","meta":{"code":500},"msg":"anchor boom"}"#.to_string());
+    lines.push(
+        r#"{"time":1700000000000,"state":"IDLE","meta":{"code":200},"msg":"start"}"#.to_string(),
+    );
+    lines.push(
+        r#"{"time":1700000010000,"state":"RUN","meta":{"code":500},"msg":"anchor boom"}"#
+            .to_string(),
+    );
     for i in 0..12 {
         lines.push(format!(
             r#"{{"time":{},"state":"RUN","meta":{{"code":200}},"msg":"heartbeat {}"}}"#,
@@ -339,7 +371,10 @@ fn test_q_around_out_of_order_timestamps_where_changes_and_no_noise() {
     }
     // Line 15: far in file order, but timestamp is 1700000011000 (1s after anchor!)
     lines.push(r#"{"time":1700000011000,"state":"ERR","meta":{"code":502},"msg":"late out-of-order peer"}"#.to_string());
-    lines.push(r#"{"time":1700000090000,"state":"IDLE","meta":{"code":200},"msg":"recovered"}"#.to_string());
+    lines.push(
+        r#"{"time":1700000090000,"state":"IDLE","meta":{"code":200},"msg":"recovered"}"#
+            .to_string(),
+    );
 
     let path = write_file(tmp.path(), "events.jsonl", lines.join("\n").as_bytes());
     let anchor = format!("{}:2", path.to_str().unwrap());
@@ -357,19 +392,34 @@ fn test_q_around_out_of_order_timestamps_where_changes_and_no_noise() {
         ])
         .output()
         .unwrap();
-    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     let v: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(v["matches"].as_u64(), Some(2), "v={v}");
     let body = serde_json::to_string(&v).unwrap();
-    assert!(body.contains("late out-of-order peer"), "missed out-of-order ts: {body}");
+    assert!(
+        body.contains("late out-of-order peer"),
+        "missed out-of-order ts: {body}"
+    );
 
     // `-w` dot-path + numeric >=
     let w_out = bin()
-        .args(["q", "-w", "meta.code>=500", "--count", path.to_str().unwrap()])
+        .args([
+            "q",
+            "-w",
+            "meta.code>=500",
+            "--count",
+            path.to_str().unwrap(),
+        ])
         .output()
         .unwrap();
     assert!(w_out.status.success());
-    assert!(String::from_utf8(w_out.stdout).unwrap().contains("matches=2"));
+    assert!(String::from_utf8(w_out.stdout)
+        .unwrap()
+        .contains("matches=2"));
 
     // `--changes state` emits transitions + flap summary
     let ch_out = bin()
@@ -401,7 +451,9 @@ fn test_q_around_out_of_order_timestamps_where_changes_and_no_noise() {
         .output()
         .unwrap();
     assert!(sl_out.status.success());
-    assert!(String::from_utf8(sl_out.stdout).unwrap().contains("anchor boom"));
+    assert!(String::from_utf8(sl_out.stdout)
+        .unwrap()
+        .contains("anchor boom"));
 }
 
 #[test]
@@ -446,13 +498,13 @@ fn test_redaction_budget_valid_json_utf8_broken_pipe_and_missing_path() {
     assert!(ps.contains("<mac>"));
     assert!(ps.contains("<gps>"));
 
-    // `--no-redact` preserves secrets
+    // `--no-redact` is for a person at a terminal: an agent reads a pipe
     let nr = bin()
         .args(["q", "--full", "--no-redact", path.to_str().unwrap()])
         .output()
         .unwrap();
-    assert!(nr.status.success());
-    assert!(String::from_utf8(nr.stdout).unwrap().contains("supersecret123"));
+    assert_eq!(nr.status.code(), Some(2));
+    assert!(nr.stdout.is_empty());
 
     // Tight `--budget-bytes 180` with `--json` MUST remain valid UTF-8 and valid JSON <= 180B
     let jb = bin()
@@ -469,7 +521,8 @@ fn test_redaction_budget_valid_json_utf8_broken_pipe_and_missing_path() {
     let jstr = String::from_utf8(jb.stdout).unwrap();
     let trimmed = jstr.trim_end_matches('\n');
     assert!(trimmed.len() <= 180, "len={} str={trimmed}", trimmed.len());
-    let parsed: Value = serde_json::from_str(trimmed).expect("must be valid JSON under tight budget");
+    let parsed: Value =
+        serde_json::from_str(trimmed).expect("must be valid JSON under tight budget");
     assert_eq!(parsed["truncated"].as_bool(), Some(true));
 
     // Tight `--budget-bytes 150` in text mode never splits multi-byte Thai/emoji UTF-8
@@ -482,7 +535,10 @@ fn test_redaction_budget_valid_json_utf8_broken_pipe_and_missing_path() {
     assert!(tstr.trim_end_matches('\n').len() <= 150);
 
     // Missing path exits with code 2
-    let miss = bin().args(["map", "/nonexistent/path/xyz.log"]).output().unwrap();
+    let miss = bin()
+        .args(["map", "/nonexistent/path/xyz.log"])
+        .output()
+        .unwrap();
     assert_eq!(miss.status.code(), Some(2));
 
     // BrokenPipe exits cleanly with code 0
@@ -530,7 +586,10 @@ fn test_relative_handles_and_structured_signal_priority_in_map() {
         serde_json::to_string(&rows).unwrap().as_bytes(),
     );
 
-    let out = bin().args(["map", deep.to_str().unwrap()]).output().unwrap();
+    let out = bin()
+        .args(["map", deep.to_str().unwrap()])
+        .output()
+        .unwrap();
     assert!(out.status.success());
     let stdout = String::from_utf8(out.stdout).unwrap();
     assert!(stdout.len() <= 4096);
@@ -569,7 +628,10 @@ fn test_relative_handles_and_structured_signal_priority_in_map() {
         .unwrap();
     assert!(q_out.status.success());
     let q_str = String::from_utf8(q_out.stdout).unwrap();
-    assert!(q_str.contains("rows.json#1"), "expected basename handle:\n{q_str}");
+    assert!(
+        q_str.contains("rows.json#1"),
+        "expected basename handle:\n{q_str}"
+    );
     assert!(
         !q_str.contains(tmp.path().to_str().unwrap()),
         "absolute path leaked into single-file q:\n{q_str}"
@@ -645,7 +707,10 @@ fn test_compose_iso8601_and_real_no_noise_around() {
     let anchor = format!("compose.log:{anchor_line}");
 
     // 1. `map` extracts exact timestamps (span!) and full exception name without truncation
-    let map_out = bin().args(["map", path.to_str().unwrap()]).output().unwrap();
+    let map_out = bin()
+        .args(["map", path.to_str().unwrap()])
+        .output()
+        .unwrap();
     assert!(map_out.status.success());
     let map_str = String::from_utf8(map_out.stdout).unwrap();
     assert!(
@@ -950,7 +1015,12 @@ fn test_match_centered_excerpt_on_long_single_line_markdown() {
 
     // With `--full`: prints full 5 KB line without excerpting
     let full = bin()
-        .args(["q", "--full", "TARGET_BATTERY_FAULT", path.to_str().unwrap()])
+        .args([
+            "q",
+            "--full",
+            "TARGET_BATTERY_FAULT",
+            path.to_str().unwrap(),
+        ])
         .output()
         .unwrap();
     assert!(full.status.success());

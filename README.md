@@ -14,10 +14,10 @@ Built to pair with `ripgrep` + `Read` and close **4 specific blind spots** where
 
 | Binary | Size | What it solves | Typical Latency / RSS |
 |---|---:|---|---:|
-| **`wire`** | `2.6 MB` | **Cross-boundary contract tracer** — give it one route, Kafka/CDC topic, SQL table, env key, or DI interface and get both ends (`[SERVE]`/`[CALL]`/`[PRODUCE]`/`[CONSUME]`/`[CONFIG_DEF]`/`[CONFIG_READ]`) across languages + best-effort `unresolved:` dynamic calls | `8.88 ms` / `13.2 MB` *(72-file fixture)* |
-| **`twgrep`** | `2.2 MB` | **Feature-parity differ (`TwinGrep`)** — *"ripgrep finds occurrences; TwinGrep finds differences between implementations."* Compare sibling features across all languages/configs with zero framework rules and spot missing layers (`?`) | `3.97 ms` / `4.3 MB` *(72-file fixture)* |
-| **`cw`** *(classwise)* | `2.2 MB` | **Zero-JVM bytecode navigator** — parses compiled `.class` / `.jar` directly in pure Rust (JVM Spec Ch. 4) for compiler-exact overload callers, interface impls, and constant-folded annotations without a 1–3 GB `jdtls` JVM | `1.44 ms` / `3.4 MB` *(72-file fixture)* |
-| **`lognav`** | `3.4 MB` | **Streaming log & archive navigator** — scans 0-newline JSON arrays, JSONL, Docker/CI text, logcat, `.zip`, and nested `.gz` with rare-first clustering, NUL-corruption recovery, secret redaction, and `<= 4 KB` output caps | `114.0 ms` / `6.5–10.2 MB` *(12-task suite, up to 334 MB)* |
+| **`wire`** | `3.6 MB` | **Cross-boundary contract tracer** — give it one route, Kafka/CDC topic, SQL table, env key, or DI interface and get both ends (`[SERVE]`/`[CALL]`/`[PRODUCE]`/`[CONSUME]`/`[CONFIG_DEF]`/`[CONFIG_READ]`) across languages + best-effort `unresolved:` dynamic calls | `13.0 ms` / `21.8 MB` *(72-file fixture)* |
+| **`twgrep`** | `2.6 MB` | **Feature-parity differ (`TwinGrep`)** — *"ripgrep finds occurrences; TwinGrep finds differences between implementations."* Compare sibling features across all languages/configs with zero framework rules and spot missing layers (`?`) | `6.8 ms` / `9.6 MB` *(72-file fixture)* |
+| **`cw`** *(classwise)* | `2.6 MB` | **Zero-JVM bytecode navigator** — parses compiled `.class` / `.jar` directly in pure Rust (JVM Spec Ch. 4) for compiler-exact overload callers, interface impls, and constant-folded annotations without a 1–3 GB `jdtls` JVM | `3.0 ms` / `6.7 MB` *(72-file fixture)* |
+| **`lognav`** | `4.7 MB` | **Streaming log & archive navigator** — scans 0-newline JSON arrays, JSONL, Docker/CI text, logcat, `.zip`, and nested `.gz` with rare-first clustering, NUL-corruption recovery, secret redaction, and `<= 4 KB` output caps | `164.1 ms` / `8.9–17.1 MB` *(12-task suite, up to 334 MB)* |
 
 > *Note for Go developers:* If you already have `google/wire` on your `PATH`, install `wire` under a custom `PREFIX` or rename the binary after install.
 
@@ -68,7 +68,7 @@ cargo install --git https://github.com/thititongumpun/codenav wire twgrep classw
 
 ### Use with AI Coding Agents (0 MCP Schema Tax)
 
-Drop [`SKILL.md`](SKILL.md) (**772 bytes ≈ 193 tokens**, shared across all 4 binaries) into your agent's skills directory or `CLAUDE.md` / `AGENTS.md`. Unlike MCP servers whose tool schemas can add `2,560–30,830` tokens to system/tool context (before prompt caching or deferred loading), `codenav` runs as plain CLI commands on demand with `--budget-bytes 4096` output caps by default.
+Drop [`SKILL.md`](SKILL.md) (**976 bytes ≈ 244 tokens**, shared across all 4 binaries) into your agent's skills directory or `CLAUDE.md` / `AGENTS.md`. Unlike MCP servers whose tool schemas can add `2,560–30,830` tokens to system/tool context (before prompt caching or deferred loading), `codenav` runs as plain CLI commands on demand with `--budget-bytes 4096` output caps by default.
 
 ---
 
@@ -90,9 +90,10 @@ wire from benchmarks/fixtures/polyglot-commerce/services/order-kotlin/src/main/k
 wire ls --kind route --root benchmarks/fixtures/polyglot-commerce
 ```
 
-- Resolves **1-hop in-file prefixes & config indirections** (`@RequestMapping` + `@GetMapping`, Go 1.22+ `ServeMux` `"POST /ingest"`, FastAPI `APIRouter`, Axum `.nest`, Kotlin `\${app.topics.*}` → `application.yml`, constants).
+- Resolves **route prefixes, also across files** (`@RequestMapping` + `@GetMapping`, FastAPI `include_router`, Flask blueprints, Django `include`, Express/Koa/Hono/Fastify routers, chi/gin/echo groups, axum `.nest`, NestJS) and **config indirections** (Kotlin `\${app.topics.*}` → `application.yml`, imported constants). The `via` note says where a prefix comes from.
+- `wire ls` separates `[ORPHAN]` contracts from `[EXTERNAL]` ones, whose other side cannot be in the repository: public hosts, system tables, variables set by a build tool.
+- `wire --help` lists the web frameworks it reads. `wire ls --json` is not capped: send it to a file.
 - **Best-effort `unresolved:` reporting** for dynamic/interpolated URLs & topics (e.g., template-literal `const endpoint = \`${getApiBase()}/orders/${action}\`; fetch(endpoint)`).
-- Automatically masks secret-like config values (`*secret*`, `*password*`, `*token*`, `*api_key*`) as `<redacted>`.
 
 ### 2. `twgrep` — Find missing layers by comparing sibling features
 
@@ -106,6 +107,7 @@ twgrep show OrderPermissionGuard.java --refs CreateOrder,CancelOrder,RefundOrder
 
 - Expands naming variants automatically (`PascalCase`, `camelCase`, `snake_case`, `kebab-case`, `SCREAMING_SNAKE`, dot-case + verb stems).
 - Masks language comments (`//`, `/* */`, `#`, `--`, Python docstrings) so `// TODO: implement returnOrder` never counts as `✓` evidence.
+- Searches Java, Kotlin, Python, TS/JS (Vue, Svelte), Go, Rust, Ruby, PHP, C#, Swift, Scala, Dart, C/C++, Elixir, SQL, Prisma, GraphQL, Protobuf, shell and YAML/JSON/TOML. A note counts files of other types (`.xml`, `.html`, …) that name a feature.
 
 ### 3. `cw` (`classwise`) — Compiler-exact Java navigation, 0 JVM
 
@@ -123,7 +125,7 @@ cw annotations KafkaListener --root benchmarks/fixtures/polyglot-commerce/servic
 cw sig com.commerce.order.OrderEntity --root benchmarks/fixtures/polyglot-commerce/services/order-java/build/classes
 ```
 
-- Reports `fresh` / `stale` / `unknown` staleness against `.java` mtimes, enforces bounded JAR reads, and skips `Code` disassembly unless needed (`callers` prefilters via the constant pool). Does not trace `invokedynamic` lambdas/method references.
+- Reports `fresh` / `stale` / `unknown` staleness against `.java` mtimes, enforces bounded JAR reads, and skips `Code` disassembly unless needed (`callers` prefilters via the constant pool). Lambdas and method references (`invokedynamic`) are named in a `note:`, not listed as hits.
 
 ### 4. `lognav` — Stream giant logs & nested archives in `<= 4 KB`
 
@@ -139,10 +141,24 @@ lognav q --changes status all.jsonl
 
 # Drill down into one record handle without blowing context on fat base64 payloads
 lognav show "<handle>" --around 3
+
+# Handles from an absolute path or a directory are relative to it: pass that path too
+lognav show "api.log:42" /var/log/shop
 ```
 
 - Streams 0-newline JSON arrays, JSONL (resyncing past NUL corruption), plain text, Docker Compose, CI ANSI/CR build logs, Android logcat, `.zip`, and nested `.gz` with compression-ratio bomb guards.
-- Auto-redacts secret-like fields/values and caps output at `4,096 B` by default (`--full` / `--json` available).
+- Reads level, time and fields from logfmt, syslog, klog, CRI, access logs, pino, Serilog, ECS, GELF, MongoDB, PostgreSQL, Laravel, .NET and similar logs, in UTF-8 or UTF-16.
+- Never guesses a time zone: times with no offset get their own span, and a `note:` says which records a time filter could not cover.
+- Caps output at `4,096 B` by default, also with `--json`. `--full` lifts the cap: send it to a file.
+
+### Credentials stay out of the output
+
+What these tools print goes into an agent's context, so all four replace credentials with `<redacted>`, in every mode:
+
+- Values with a secret name (`DB_PASS=…`, `"clientSecret": …`, `X-API-Key: …`, `--token …`), passwords in URLs and connection strings, private keys, tokens with a known provider prefix, and card numbers.
+- Names and references stay readable (`password: ${DB_PASSWORD}`), so you can still trace where a secret is used.
+- `lognav` does not open credential files (`.env`, `*.pem`, `credentials.json`, Kubernetes `Secret`) and counts them as skipped. Its `--no-redact` flag works only for a person at a terminal, not through a pipe.
+- **Limits:** a random string that nothing names is not recognised, nor is a password of plain words in a sentence. E-mail, IP and location are masked only with `lognav --redact-pii`. This lowers the risk of a leak; it does not make a file with credentials safe to share.
 
 ---
 
@@ -161,7 +177,7 @@ Reproducible single-shot CLI harness in [`benchmarks/`](benchmarks/) comparing *
 | **`ast-grep`** | 17,262★ | 20/20 | 35.2% | 35.2% | **2.5%** | 3/20 (15.0%) | 20.5% / 0/5 | 28.3% / 0/5 | 66.7% / 3/5 | 25.2% / 0/5 |
 | **`probe`** | 761★ | 20/20 | 73.1% | 73.1% | 36.8% | 3/20 (15.0%) | 74.3% / 0/5 | 64.2% / 0/5 | 83.3% / 1/5 | 70.6% / 2/5 |
 | **`tilth`** | 365★ | 20/20 | **76.0%** | **76.0%** | 44.3% | 3/20 (15.0%) | 87.7% / 0/5 | 79.2% / 0/5 | 73.3% / 0/5 | 64.0% / **3/5** |
-| **`wire`** *(codenav)* | — | 8/20 | 78.6% | 31.5% | 6.2% *(0% CB)* | 6/8 (75.0%) / 6/20 | **85.8% / 4/5** | n/a | 66.7% / 1/1 | 66.7% / 1/2 |
+| **`wire`** *(codenav)* | — | 8/20 | 80.7% | 32.3% | 6.2% *(0% CB)* | 6/8 (75.0%) / 6/20 | **89.2% / 4/5** | n/a | 66.7% / 1/1 | 66.7% / 1/2 |
 | **`twgrep`** *(codenav)* | — | 5/20 | 63.3% | 15.8% | **0.0%** | **5/5 (100%)** / 5/20 | n/a | **63.3% / 5/5** | n/a | n/a |
 | **`cw`** *(codenav)* | — | 10/20 | 52.9% | 26.5% | **0.0%** | 5/10 (50.0%) / 5/20 | 15.6% / 0/4 | 50.0% / 0/1 | **83.3% / 5/5** | n/a |
 
@@ -169,17 +185,17 @@ Reproducible single-shot CLI harness in [`benchmarks/`](benchmarks/) comparing *
 
 | Tool | Avg Out Tok | MCP Schema Tax | CLI Hint | Turn-1 Total Tok | Latency p50 | Peak RSS | Index Time / Disk | Binary / Runtime |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| **`cw`** *(codenav)* | **127** | 0 | 168* | **295** | **1.44 ms** | **3.38 MB** | 0 ms / 0 KB | **2.18 MB** |
-| **`ast-grep`** | 186 | 0 | 150 | 336 | 4.31 ms | 12.38 MB | 0 ms / 0 KB | 55.49 MB |
-| **`ripgrep`** | 364 | 0 | 0 | 364 | 4.89 ms | 7.12 MB | 0 ms / 0 KB | 4.98 MB |
-| **`wire`** *(codenav)* | 232 | 0 | 168* | 400 | 8.88 ms | 13.23 MB | 0 ms / 0 KB | **2.59 MB** |
-| **`twgrep`** *(codenav)* | 352 | 0 | 168* | 520 | 3.97 ms | 4.31 MB | 0 ms / 0 KB | **2.18 MB** |
-| **`tilth`** *(CLI mode)* | 446 | 0 | 150 | 596 | 8.16 ms | 19.77 MB | 0 ms / 0 KB | 40.00 MB |
-| **`probe`** | 1,704 | 0 | 150 | 1,854 | 62.66 ms | 28.30 MB | 0 ms / 0 KB | 55.78 MB |
-| **`tilth`** *(`--mcp` mode)* | 446 | 2,560 | 0 | 3,006 | 8.16 ms | 19.77 MB | 0 ms / 0 KB | 40.00 MB |
-| **`codegraph`** *(MCP)* | 1,328 | **3,151** | — | **4,479** | 131.20 ms | 86.44 MB | 884 ms / 768 KB | 188.62 MB |
+| **`cw`** *(codenav)* | **127** | 0 | 244* | 371 | **3.02 ms** | **6.67 MB** | 0 ms / 0 KB | **2.57 MB** |
+| **`ast-grep`** | 186 | 0 | 150 | **336** | 4.22 ms | 12.19 MB | 0 ms / 0 KB | 55.49 MB |
+| **`ripgrep`** | 364 | 0 | 0 | 364 | 4.49 ms | 6.94 MB | 0 ms / 0 KB | 4.98 MB |
+| **`wire`** *(codenav)* | 262 | 0 | 244* | 506 | 12.99 ms | 21.75 MB | 0 ms / 0 KB | **3.58 MB** |
+| **`twgrep`** *(codenav)* | 374 | 0 | 244* | 618 | 6.81 ms | 9.56 MB | 0 ms / 0 KB | **2.56 MB** |
+| **`tilth`** *(CLI mode)* | 446 | 0 | 150 | 596 | 7.70 ms | 19.84 MB | 0 ms / 0 KB | 40.00 MB |
+| **`probe`** | 1,704 | 0 | 150 | 1,854 | 61.38 ms | 28.39 MB | 0 ms / 0 KB | 55.78 MB |
+| **`tilth`** *(`--mcp` mode)* | 446 | 2,560 | 0 | 3,006 | 7.70 ms | 19.84 MB | 0 ms / 0 KB | 40.00 MB |
+| **`codegraph`** *(MCP)* | 1,328 | **3,151** | — | **4,479** | 129.38 ms | 86.07 MB | 589 ms / 768 KB | 188.62 MB |
 
-*\*`wire`, `twgrep`, and `cw` share a single measured `SKILL.md` (`670` B = `168` tok once for all three, not `168 × 3`).*
+*\*`wire`, `twgrep`, and `cw` share a single measured `SKILL.md` (`976` B = `244` tok once for all three, not `244 × 3`).*
 
 > **Profiled (Not Locally Executed) High-Star Ecosystems** (source-estimated in [`benchmarks/competitors.json`](benchmarks/competitors.json)):
 > - `Aider-AI/aider` (50,646★) — Tree-sitter PageRank Repo Map (`0` MCP tools).
@@ -189,7 +205,7 @@ Reproducible single-shot CLI harness in [`benchmarks/`](benchmarks/) comparing *
 ### Methodology, Caveats & Fairness
 
 To keep this benchmark honest and non-misleading:
-1. **Synthetic 72-file fixture (not SWE-bench):** The 20 tasks run against our own 72-file, 6-language fixture (`benchmarks/fixtures/polyglot-commerce`). Latency numbers (`1.4–8.9 ms`) are measured on this 72-file tree; on 10k+ file monorepos, zero-index scans scale with repository size (hundreds of milliseconds rather than single-digit milliseconds).
+1. **Synthetic 72-file fixture (not SWE-bench):** The 20 tasks run against our own 72-file, 6-language fixture (`benchmarks/fixtures/polyglot-commerce`). Latency numbers (`3.0–13.0 ms`) are measured on this 72-file tree; on 10k+ file monorepos, zero-index scans scale with repository size (hundreds of milliseconds rather than single-digit milliseconds).
 2. **Single-shot CLI output, not multi-turn LLM solve rate:** `ripgrep` and `tilth` reach `87.7%` raw file recall on Cross-Boundary tasks yet score `0/5` on `StructuredPass` because `StructuredPass` checks whether a single command emits structured role tags (`[SERVE]`/`[CALL]`/`[PRODUCE]`/`[CONSUME]`), flags `unresolved:` dynamic sites, or explicitly identifies missing sibling layers (`?`). An agent using raw `rg` + `Read` can still solve those tasks over multiple turns—it just pays more turns and distractor noise (`42%–44%`). Notice `wire` itself honestly scores `4/5` (failing `CB-02` for missing a Java `[PRODUCE]` edge under the strict grader).
 3. **Specialists vs. generalists:** None of `wire`, `twgrep`, or `cw` replaces `rg`, `tilth`, or `CodeGraph` on general single-language navigation (`codegraph` and `tilth` both lead `Standard Nav` at `3/5`, and `tilth` leads overall 20-task recall at `76.0%`). `codenav` tools are intentionally narrow CLI companions.
 4. **Fair CLI vs. MCP accounting:** `tilth` is shown in both CLI mode (`596` Turn-1 tokens, `0` MCP tax) and `--mcp` mode (`3,006` Turn-1 tokens). Similarly, `codegraph` can be invoked via CLI to avoid its `3,151`-token MCP schema tax, and modern APIs reduce repeated MCP schema cost via prompt caching or deferred tool loading.
@@ -207,19 +223,19 @@ Reproducible 12-task harness in [`benchmarks/lognav/`](benchmarks/lognav/) compa
 
 | Tool | Tasks Run | Full Recall & 0 FP & `<=4 KB` | Median Speed (ms) | Timeouts / Crashes / OOM | Unsupported | Peak RSS *(REAL-01, 26.7 MB JSON)* | Peak RSS *(REAL-03, 334 MB dirs)* |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| **`lognav`** | 12 | **12/12** | 114.0 | **0** | 0 | **6.9 MB** *(214.2 ms)* | **10.2 MB** *(1,918.7 ms)* |
-| **`rg`** | 12 | 3/12 | **7.5** | 1 *(crash on REAL-01)* | 0 | 29.8 MB *(crash)* | 120.1 MB *(dumps 26.7 MB / 6.7M tok)* |
-| **`jq`** | 6 | 4/6 | 114.0 | 0 | 6 | 198.0 MB *(314.8 ms)* | unsupported |
-| **`jq_stream`** | 5 | 3/5 | 515.0 | 0 | 7 | **3.8 MB** *(2,319.6 ms)* | unsupported |
-| **`rtk`** | 12 | 1/12 | 114.0 | 2 *(zip & REAL-01)* | 0 | 29.2 MB *(crash)* | 177.5 MB *(50% recall)* |
-| **`python3`** | 11 | 8/11 | 63.9 | 0 | 1 | 230.8 MB *(464.9 ms)* | unsupported |
-| **`head`** | 11 | 1/11 | 3.4 | 0 | 1 | 7.9 MB *(0% recall)* | unsupported |
-| **`tail`** | 11 | 1/11 | 3.4 | 0 | 1 | 7.9 MB *(0% recall)* | unsupported |
+| **`lognav`** | 12 | **12/12** | 164.1 | **0** | 0 | **10.8 MB** *(414.9 ms)* | **17.1 MB** *(2,819.1 ms)* |
+| **`rg`** | 12 | 3/12 | **7.5** | 1 *(crash on REAL-01)* | 0 | 29.6 MB *(crash)* | 119.7 MB *(dumps 26.7 MB / 6.7M tok)* |
+| **`jq`** | 6 | 4/6 | 113.9 | 0 | 6 | 198.0 MB *(264.3 ms)* | unsupported |
+| **`jq_stream`** | 5 | 3/5 | 514.8 | 0 | 7 | **3.8 MB** *(2,318.8 ms)* | unsupported |
+| **`rtk`** | 12 | 1/12 | 114.0 | 2 *(zip & REAL-01)* | 0 | 29.2 MB *(crash)* | 177.7 MB *(50% recall)* |
+| **`python3`** | 11 | 8/11 | 63.9 | 0 | 1 | 230.8 MB *(314.3 ms)* | unsupported |
+| **`head`** | 11 | 1/11 | 3.3 | 0 | 1 | 7.9 MB *(0% recall)* | unsupported |
+| **`tail`** | 11 | 1/11 | 3.3 | 0 | 1 | 7.9 MB *(0% recall)* | unsupported |
 
 **Honest takeaways & caveats:**
-1. **Token & RAM safety:** On 0-newline JSON (`SYN-01/02/05/08`, `REAL-01`), `rg` either crashes (`REAL-01`) or dumps the entire `15.3 MB` (`~3.8M` tokens) single line. On `REAL-01`, `lognav` uses **28.7× less RSS than `jq`** (`6.9` vs `198.0 MB`) and **33.4× less RSS than `python3`** (`6.9` vs `230.8 MB`), while staying `<= 4,096 B` across all 12 tasks (`142–4,042 B`).
-2. **Wall time vs. raw `rg`:** `lognav` is **~15× slower in median latency** than raw `rg` (`114.0 ms` vs `7.5 ms`) because it parses JSON, timestamps, shapes, rarity clusters, and redacts secrets in a single streaming pass. For simple substring grep on well-formed line-delimited logs, stay on `rg`.
-3. **Wall time & RSS vs. `jq --stream`:** On `REAL-01`, `lognav` is **10.8× faster** than `jq --stream` (`214.2` vs `2,319.6 ms`), though `jq --stream` has a smaller RSS footprint (`3.8` vs `6.9 MB`).
+1. **Token & RAM safety:** On 0-newline JSON (`SYN-01/02/05/08`, `REAL-01`), `rg` either crashes (`REAL-01`) or dumps the entire `15.3 MB` (`~3.8M` tokens) single line. On `REAL-01`, `lognav` uses **18.3× less RSS than `jq`** (`10.8` vs `198.0 MB`) and **21.4× less RSS than `python3`** (`10.8` vs `230.8 MB`), while staying `<= 4,096 B` across all 12 tasks (`142–4,014 B`).
+2. **Wall time vs. raw `rg`:** `lognav` is **~22× slower in median latency** than raw `rg` (`164.1 ms` vs `7.5 ms`) because it parses JSON, timestamps, shapes, rarity clusters, and redacts secrets in a single streaming pass. For simple substring grep on well-formed line-delimited logs, stay on `rg`.
+3. **Wall time & RSS vs. `jq --stream`:** On `REAL-01`, `lognav` is **5.6× faster** than `jq --stream` (`414.9` vs `2,318.8 ms`), though `jq --stream` has a smaller RSS footprint (`3.8` vs `10.8 MB`).
 4. **Private real-world tasks:** `REAL-01..04` require a private corpus not committed to this repo; running `python3 benchmarks/lognav/run_bench.py --suite synthetic` reproduces `SYN-01..08` on any fresh clone.
 
 ---
@@ -228,14 +244,16 @@ Reproducible 12-task harness in [`benchmarks/lognav/`](benchmarks/lognav/) compa
 
 ```text
 codenav/
-├── Cargo.toml                 # Cargo workspace (wire, twgrep, classwise, lognav)
+├── Cargo.toml                 # Cargo workspace
 ├── install.sh                 # Build & install all 4 binaries to ~/.local/bin
-├── SKILL.md                   # 772-byte (~193-token) agent skill prompt
+├── CHANGELOG.md               # What changed in each release
+├── SKILL.md                   # 976-byte (~244-token) agent skill prompt
 ├── crates/
-│   ├── wire/                  # Cross-boundary polyglot contract tracer (21 tests)
-│   ├── twgrep/                # Feature-parity matrix differ (21 tests)
-│   ├── classwise/             # Zero-JVM bytecode navigator `cw` (12 tests)
-│   └── lognav/                # Streaming log & archive navigator (20 tests)
+│   ├── redact/                # Credential masking shared by the four tools
+│   ├── wire/                  # Cross-boundary polyglot contract tracer
+│   ├── twgrep/                # Feature-parity matrix differ
+│   ├── classwise/             # Zero-JVM bytecode navigator `cw`
+│   └── lognav/                # Streaming log & archive navigator
 └── benchmarks/                # Reproducible benchmark suites
     ├── run_bench.py           # Polyglot code-nav benchmark vs popular GitHub tools
     ├── competitors.json
@@ -250,7 +268,7 @@ codenav/
 ## Development & Reproducing Benchmarks
 
 ```bash
-# Run all 74 Rust unit & integration tests across the workspace
+# Run all Rust unit & integration tests across the workspace
 cargo test --workspace
 
 # Build all 4 release binaries into target/release/

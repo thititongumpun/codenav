@@ -1,12 +1,18 @@
 use crate::debloat::{estimate_value_bytes, measure_fat_fields};
 use crate::detect::detect_format;
 use crate::model::{Format, Level, Record, RecordBody};
-use crate::signal::{detect_json_signal, detect_text_signal};
-use crate::timestamp::{extract_json_timestamp, extract_text_timestamp, parse_logcat_ts};
+use crate::signal::{
+    analyze_text, detect_json_signal, detect_text_level, detect_text_signal,
+    extract_service_prefix, first_msg_str, is_dotnet_header,
+};
+use crate::timestamp::{
+    extract_json_timestamp, extract_text_timestamp, new_year_shift, parse_timestamp_str, Ts, TsKind,
+};
+use ::redact::{style_of, Announced, Blocks, Style};
 use regex::Regex;
 use serde::de::{self, DeserializeSeed, MapAccess, SeqAccess, Visitor};
 use serde_json::{Map, Value};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::VecDeque;
 use std::fmt;
 use std::io::{self, BufRead, BufReader, Read};
 use std::ops::ControlFlow;
@@ -16,7 +22,7 @@ const MAX_JSONL_LINE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_TEXT_LINE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_STACK_LINES: usize = 200;
 const MAX_STACK_BYTES: usize = 64 * 1024;
-const MAX_PENDING_LOGCAT_THREADS: usize = 64;
+const MAX_PENDING_LOGCAT: usize = 256;
 
 #[derive(Debug, Default, Clone)]
 pub struct StreamOutcome {
@@ -25,6 +31,13 @@ pub struct StreamOutcome {
     pub corrupt_records: usize,
     pub first_corrupt: Option<String>,
     pub partial: bool,
+}
+
+impl StreamOutcome {
+    fn corrupt(&mut self, describe: impl FnOnce() -> String) {
+        self.corrupt_records += 1;
+        self.first_corrupt.get_or_insert_with(describe);
+    }
 }
 
 /// Reader that prepends an already-peeked prefix buffer before reading from `inner`.
@@ -56,6 +69,64 @@ impl<R: Read> Read for PrefixReader<R> {
     }
 }
 
+/// Decodes UTF-16 with a BOM to UTF-8.
+struct Utf16Reader<R> {
+    inner: R,
+    big_endian: Option<bool>,
+    raw: Vec<u8>,
+    out: VecDeque<u8>,
+}
+
+impl<R: Read> Utf16Reader<R> {
+    fn new(inner: R) -> Self {
+        Self {
+            inner,
+            big_endian: None,
+            raw: Vec::new(),
+            out: VecDeque::new(),
+        }
+    }
+}
+
+impl<R: Read> Read for Utf16Reader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        while self.out.is_empty() {
+            let mut chunk = [0u8; 8 * 1024];
+            let n = self.inner.read(&mut chunk)?;
+            self.raw.extend_from_slice(&chunk[..n]);
+            if self.big_endian.is_none() && self.raw.len() >= 2 {
+                self.big_endian = Some(self.raw[0] == 0xFE);
+                self.raw.drain(..2);
+            }
+            let be = self.big_endian.unwrap_or(false);
+            let mut units: Vec<u16> = self
+                .raw
+                .chunks_exact(2)
+                .map(|p| {
+                    if be {
+                        u16::from_be_bytes([p[0], p[1]])
+                    } else {
+                        u16::from_le_bytes([p[0], p[1]])
+                    }
+                })
+                .collect();
+            // Keep a surrogate pair together across reads
+            if n > 0 && units.last().is_some_and(|u| (0xD800..0xDC00).contains(u)) {
+                units.pop();
+            }
+            self.raw.drain(..units.len() * 2);
+            let text: String = char::decode_utf16(units)
+                .map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER))
+                .collect();
+            self.out.extend(text.into_bytes());
+            if n == 0 {
+                break;
+            }
+        }
+        self.out.read(buf)
+    }
+}
+
 /// Stream records from an already-peeked reader, invoking `cb` for every framed record.
 pub fn stream_records<R: Read, F>(
     stream_name: &str,
@@ -67,10 +138,35 @@ pub fn stream_records<R: Read, F>(
 where
     F: FnMut(Record) -> ControlFlow<()>,
 {
+    // PowerShell `>` writes UTF-16
+    if peek.starts_with(&[0xFF, 0xFE]) || peek.starts_with(&[0xFE, 0xFF]) {
+        let mut reader = Utf16Reader::new(PrefixReader::new(peek, rest));
+        let mut head = Vec::new();
+        reader.by_ref().take(8 * 1024).read_to_end(&mut head)?;
+        let rest: Box<dyn Read + '_> = Box::new(reader);
+        return stream_records(stream_name, head, rest, full_mode, cb);
+    }
+
     let format = detect_format(&peek);
     let mut outcome = StreamOutcome {
         format: Some(format),
         ..Default::default()
+    };
+
+    // Logs without a year: keep counting up across New Year
+    let mut year_shift = 0;
+    let mut last: Option<i64> = None;
+    let mut cb = |mut rec: Record| {
+        if let Some((ms, TsKind::NoYear)) = &mut rec.ts {
+            *ms += year_shift;
+            if let Some(last) = last {
+                let shift = new_year_shift(*ms, last);
+                year_shift += shift;
+                *ms += shift;
+            }
+            last = Some(*ms);
+        }
+        cb(rec)
     };
 
     let reader = PrefixReader::new(peek, rest);
@@ -78,14 +174,12 @@ where
         Format::JsonArray => {
             stream_json_array(stream_name, reader, full_mode, &mut outcome, &mut cb)?;
         }
-        Format::Jsonl => {
-            stream_jsonl(stream_name, reader, &mut outcome, &mut cb)?;
-        }
         Format::Logcat => {
             stream_logcat(stream_name, reader, &mut outcome, &mut cb)?;
         }
-        Format::Text => {
-            stream_text(stream_name, reader, &mut outcome, &mut cb)?;
+        Format::Jsonl | Format::Text => {
+            let jsonl = format == Format::Jsonl;
+            stream_lines(stream_name, reader, jsonl, 0, &mut outcome, &mut cb)?;
         }
     }
 
@@ -93,7 +187,7 @@ where
 }
 
 // ============================================================================
-// 1. TRUE STREAMING JSON ARRAY (`[...]`) — O(1) record RAM
+// 1. TRUE STREAMING JSON ARRAY (`[...]`) — O(1) record RAM; also pretty-printed objects
 // ============================================================================
 
 const EARLY_STOP_SENTINEL: &str = "__LOGNAV_EARLY_STOP__";
@@ -220,7 +314,7 @@ where
     where
         D: de::Deserializer<'de>,
     {
-        deserializer.deserialize_seq(self)
+        deserializer.deserialize_any(self)
     }
 }
 
@@ -231,22 +325,56 @@ where
     type Value = ();
 
     fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        f.write_str("a JSON array of log records")
+        f.write_str("a JSON array or object of log records")
     }
 
-    fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+    fn visit_seq<A>(mut self, mut seq: A) -> Result<Self::Value, A::Error>
     where
         A: SeqAccess<'de>,
     {
-        let mut row: u64 = 0;
         while let Some(val) = seq.next_element_seed(BoundedValueSeed {
             max_scalar_bytes: self.max_scalar_bytes,
         })? {
-            row += 1;
-            self.outcome.records += 1;
-            let raw_bytes = estimate_value_bytes(&val);
-            let rec = build_json_record(self.stream_name, row, '#', raw_bytes, val);
-            if matches!((self.cb)(rec), ControlFlow::Break(())) {
+            if self.emit(val).is_break() {
+                return Err(de::Error::custom(EARLY_STOP_SENTINEL));
+            }
+        }
+        Ok(())
+    }
+
+    fn visit_map<A>(mut self, map: A) -> Result<Self::Value, A::Error>
+    where
+        A: MapAccess<'de>,
+    {
+        let mut val = BoundedValueVisitor {
+            max_scalar_bytes: self.max_scalar_bytes,
+        }
+        .visit_map(map)?;
+        // `{"logs": [{…}, {…}]}`: the records are inside, unless the object is a record itself
+        let is_rows = |v: &Value| v[0].is_object();
+        let wrapper = WRAPPER_KEYS
+            .iter()
+            .find(|k| val.get(**k).is_some_and(is_rows))
+            .filter(|_| {
+                let (level, signal, _) = detect_json_signal(&val);
+                level == Level::Unknown
+                    && signal.is_none()
+                    && extract_json_timestamp(&val).is_none()
+                    && first_msg_str(&val).is_none()
+            });
+        let mut rows = match wrapper.and_then(|k| val.as_object_mut()?.remove(*k)) {
+            Some(Value::Array(rows)) => rows,
+            _ => Vec::new(),
+        };
+        // What was next to the list (`total`, `nextToken`) stays searchable
+        if val
+            .as_object()
+            .map_or(true, |o| rows.is_empty() || !o.is_empty())
+        {
+            rows.push(val);
+        }
+        for row in rows {
+            if self.emit(row).is_break() {
                 return Err(de::Error::custom(EARLY_STOP_SENTINEL));
             }
         }
@@ -254,52 +382,73 @@ where
     }
 }
 
-/// Strip leading UTF-8 BOM from a `BufRead` before handing to `serde_json::Deserializer`.
-struct BomStrippingReader<R> {
-    inner: R,
-    checked_bom: bool,
-    pending: [u8; 3],
-    pending_pos: usize,
-    pending_len: usize,
-}
+/// Keys that exporters and log APIs put their record list under.
+pub const WRAPPER_KEYS: &[&str] = &[
+    "logs",
+    "records",
+    "Records",
+    "entries",
+    "events",
+    "logEvents",
+    "items",
+    "hits",
+    "results",
+    "data",
+];
 
-impl<R: Read> BomStrippingReader<R> {
-    fn new(inner: R) -> Self {
-        Self {
-            inner,
-            checked_bom: false,
-            pending: [0; 3],
-            pending_pos: 0,
-            pending_len: 0,
-        }
+impl<F> JsonArrayStreamSeed<'_, F>
+where
+    F: FnMut(Record) -> ControlFlow<()>,
+{
+    fn emit(&mut self, val: Value) -> ControlFlow<()> {
+        self.outcome.records += 1;
+        let raw_bytes = estimate_value_bytes(&val);
+        let row = self.outcome.records;
+        (self.cb)(build_json_record(
+            self.stream_name,
+            row,
+            '#',
+            raw_bytes,
+            val,
+        ))
     }
 }
 
-impl<R: Read> Read for BomStrippingReader<R> {
+/// Counts the lines that a JSON parser reads, so that text after a JSON value gets the right
+/// line number.
+struct LineCountingReader<R> {
+    inner: BufReader<R>,
+    lines: u64,
+}
+
+impl<R: Read> Read for LineCountingReader<R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        if !self.checked_bom {
-            self.checked_bom = true;
-            let mut n = 0;
-            while n < 3 {
-                let r = self.inner.read(&mut self.pending[n..3])?;
-                if r == 0 {
-                    break;
-                }
-                n += r;
-            }
-            if n == 3 && self.pending == [0xEF, 0xBB, 0xBF] {
-                self.pending_len = 0;
-            } else {
-                self.pending_len = n;
-            }
+        // serde_json asks for one byte at a time
+        if let ([byte], Some(&next)) = (&mut *buf, self.inner.buffer().first()) {
+            *byte = next;
+            self.lines += u64::from(next == b'\n');
+            self.inner.consume(1);
+            return Ok(1);
         }
-        if self.pending_pos < self.pending_len {
-            let n = (self.pending_len - self.pending_pos).min(buf.len());
-            buf[..n].copy_from_slice(&self.pending[self.pending_pos..self.pending_pos + n]);
-            self.pending_pos += n;
-            return Ok(n);
+        let n = self.inner.read(buf)?;
+        self.lines += buf[..n].iter().filter(|b| **b == b'\n').count() as u64;
+        Ok(n)
+    }
+}
+
+impl<R: Read> LineCountingReader<R> {
+    /// Skip white space and return the byte after it without consuming that.
+    fn next_byte(&mut self) -> io::Result<Option<u8>> {
+        loop {
+            let Some(&b) = self.inner.fill_buf()?.first() else {
+                return Ok(None);
+            };
+            if !b.is_ascii_whitespace() {
+                return Ok(Some(b));
+            }
+            self.lines += u64::from(b == b'\n');
+            self.inner.consume(1);
         }
-        self.inner.read(buf)
     }
 }
 
@@ -313,119 +462,52 @@ fn stream_json_array<R: Read, F>(
 where
     F: FnMut(Record) -> ControlFlow<()>,
 {
-    let buf_reader = BufReader::with_capacity(64 * 1024, BomStrippingReader::new(reader));
-    let mut de = serde_json::Deserializer::from_reader(buf_reader);
+    let mut reader = LineCountingReader {
+        inner: BufReader::with_capacity(64 * 1024, reader),
+        lines: 0,
+    };
+    if reader.inner.fill_buf()?.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        reader.inner.consume(3);
+    }
     let max_scalar_bytes = if full_mode {
         32 * 1024 * 1024
     } else {
         4 * 1024 * 1024
     };
 
-    let seed = JsonArrayStreamSeed {
-        stream_name,
-        max_scalar_bytes,
-        outcome,
-        cb,
-    };
-
-    match seed.deserialize(&mut de) {
-        Ok(()) => Ok(()),
-        Err(e) => {
+    // One value, or several (`[…]\n[…]`, `{…}\n{…}`), or a JSON dump with log lines after it
+    while let Some(first) = reader.next_byte()? {
+        if !matches!(first, b'[' | b'{') {
+            let line_no = reader.lines;
+            return stream_lines(stream_name, reader.inner, false, line_no, outcome, cb);
+        }
+        let seed = JsonArrayStreamSeed {
+            stream_name,
+            max_scalar_bytes,
+            outcome,
+            cb,
+        };
+        // The parser stops right after the closing bracket
+        let mut de = serde_json::Deserializer::from_reader(&mut reader);
+        if let Err(e) = seed.deserialize(&mut de) {
             let msg = e.to_string();
             if msg.contains(EARLY_STOP_SENTINEL) {
-                Ok(())
-            } else {
-                // Truncated or malformed JSON array: preserve all records emitted so far
-                outcome.corrupt_records += 1;
-                outcome.partial = true;
-                if outcome.first_corrupt.is_none() {
-                    outcome.first_corrupt = Some(format!(
-                        "{stream_name}#{}: {msg}",
-                        outcome.records + 1
-                    ));
-                }
-                Ok(())
+                return Ok(());
             }
+            // Truncated or malformed JSON: preserve all records emitted so far
+            outcome.partial = true;
+            let row = outcome.records + 1;
+            outcome.corrupt(|| format!("{stream_name}#{row}: {msg}"));
+            if first == b'[' || e.is_eof() {
+                return Ok(());
+            }
+            // A broken object: go on line by line after it
+            let mut rest_of_line = Vec::new();
+            read_line_bounded(&mut reader.inner, &mut rest_of_line, MAX_TEXT_LINE_BYTES)?;
+            let line_no = reader.lines + 1;
+            return stream_lines(stream_name, reader.inner, false, line_no, outcome, cb);
         }
     }
-}
-
-// ============================================================================
-// 2. JSONL / NDJSON STREAMING (with NUL/corrupt line resync at next '\n')
-// ============================================================================
-
-fn stream_jsonl<R: Read, F>(
-    stream_name: &str,
-    reader: R,
-    outcome: &mut StreamOutcome,
-    cb: &mut F,
-) -> io::Result<()>
-where
-    F: FnMut(Record) -> ControlFlow<()>,
-{
-    let mut br = BufReader::with_capacity(64 * 1024, reader);
-    let mut buf = Vec::with_capacity(4096);
-    let mut line_no: u64 = 0;
-
-    loop {
-        buf.clear();
-        let (n, overflow) = read_line_bounded(&mut br, &mut buf, MAX_JSONL_LINE_BYTES)?;
-        if n == 0 && !overflow {
-            break;
-        }
-        line_no += 1;
-
-        if overflow {
-            outcome.corrupt_records += 1;
-            if outcome.first_corrupt.is_none() {
-                outcome.first_corrupt = Some(format!(
-                    "{stream_name}:{line_no} (line exceeds {}B cap)",
-                    MAX_JSONL_LINE_BYTES
-                ));
-            }
-            continue;
-        }
-
-        let mut slice: &[u8] = &buf;
-        if line_no == 1 && slice.starts_with(&[0xEF, 0xBB, 0xBF]) {
-            slice = &slice[3..];
-        }
-        while slice.ends_with(b"\n") || slice.ends_with(b"\r") {
-            slice = &slice[..slice.len() - 1];
-        }
-        if slice.iter().all(|b| b.is_ascii_whitespace()) {
-            continue;
-        }
-
-        // Check for NUL bytes (corrupt binary/NUL line -> resync at next '\n', never abort!)
-        if memchr::memchr(0, slice).is_some() {
-            outcome.corrupt_records += 1;
-            if outcome.first_corrupt.is_none() {
-                outcome.first_corrupt = Some(format!(
-                    "{stream_name}:{line_no} (corrupt NUL bytes, {}B)",
-                    slice.len()
-                ));
-            }
-            continue;
-        }
-
-        match serde_json::from_slice::<Value>(slice) {
-            Ok(val) => {
-                outcome.records += 1;
-                let rec = build_json_record(stream_name, line_no, ':', slice.len(), val);
-                if matches!(cb(rec), ControlFlow::Break(())) {
-                    break;
-                }
-            }
-            Err(e) => {
-                outcome.corrupt_records += 1;
-                if outcome.first_corrupt.is_none() {
-                    outcome.first_corrupt = Some(format!("{stream_name}:{line_no} ({e})"));
-                }
-            }
-        }
-    }
-
     Ok(())
 }
 
@@ -439,20 +521,17 @@ fn build_json_record(
     // Signal-Before-Prune: inspect full value BEFORE any shrinking!
     let (level, signal, _is_4xx) = detect_json_signal(&val);
     let fat_fields = measure_fat_fields(&val);
-    let (ts_ms, ts_has_year, ts_field) = match extract_json_timestamp(&val) {
-        Some((ms, hy, field)) => (Some(ms), hy, Some(field)),
-        None => (None, true, None),
-    };
+    let (ts, ts_field) = extract_json_timestamp(&val).unzip();
 
     Record {
         stream: stream_name.to_string(),
         index,
         sep,
         raw_bytes,
-        ts_ms,
-        ts_has_year,
+        ts,
         ts_field,
         level,
+        lines: 1,
         body: RecordBody::Json {
             value: val,
             fat_fields,
@@ -462,7 +541,7 @@ fn build_json_record(
 }
 
 // ============================================================================
-// 3. ANDROID LOGCAT STREAMING (per-PID/TID stacktrace attachment)
+// 2. ANDROID LOGCAT STREAMING (per-PID/TID stacktrace attachment)
 // ============================================================================
 
 fn logcat_parse_re() -> &'static Regex {
@@ -477,7 +556,7 @@ fn logcat_parse_re() -> &'static Regex {
 
 struct PendingLogcat {
     start_line: u64,
-    ts_ms: Option<i64>,
+    ts: Option<Ts>,
     level: Level,
     pid: String,
     tid: String,
@@ -485,6 +564,49 @@ struct PendingLogcat {
     msg: String,
     raw: String,
     extra_lines: usize,
+    last_line: u64,
+    /// Its thread has logged something else since, so nothing more can be attached.
+    closed: bool,
+}
+
+impl PendingLogcat {
+    fn attach(&mut self, line_no: u64, msg: &str, raw: &str) {
+        self.last_line = line_no;
+        self.msg.push('\n');
+        self.msg.push_str(msg);
+        self.raw.push('\n');
+        self.raw.push_str(raw);
+        self.extra_lines += 1;
+    }
+
+    fn has_room(&self) -> bool {
+        !self.closed && self.extra_lines < MAX_STACK_LINES && self.raw.len() < MAX_STACK_BYTES
+    }
+
+    fn into_record(self, stream_name: &str) -> Record {
+        if self.pid.is_empty() {
+            return build_text_record(stream_name, self.start_line, self.last_line, self.raw);
+        }
+        let (level, signal) = detect_text_signal(&self.msg, self.level);
+        Record {
+            stream: stream_name.to_string(),
+            index: self.start_line,
+            sep: ':',
+            raw_bytes: self.raw.len(),
+            ts: self.ts,
+            ts_field: None,
+            level,
+            lines: self.last_line - self.start_line + 1,
+            body: RecordBody::Logcat {
+                pid: self.pid,
+                tid: self.tid,
+                tag: self.tag,
+                msg: self.msg,
+                raw: self.raw,
+            },
+            signal,
+        }
+    }
 }
 
 fn stream_logcat<R: Read, F>(
@@ -501,36 +623,9 @@ where
     let mut line_no: u64 = 0;
     let re = logcat_parse_re();
 
-    // Active pending records keyed by (pid, tid) so interleaved threads never corrupt stacktraces
-    let mut pending: HashMap<(String, String), PendingLogcat> = HashMap::new();
-    let mut last_key: Option<(String, String)> = None;
-
-    let emit_pending = |p: PendingLogcat, outcome: &mut StreamOutcome, cb: &mut F| -> ControlFlow<()> {
-        outcome.records += 1;
-        let (level, signal) = detect_text_signal(&p.msg, p.level);
-        let raw_bytes = p.raw.len();
-        let rec = Record {
-            stream: stream_name.to_string(),
-            index: p.start_line,
-            sep: ':',
-            raw_bytes,
-            ts_ms: p.ts_ms,
-            ts_has_year: false,
-            ts_field: None,
-            level,
-            body: RecordBody::Logcat {
-                pid: p.pid,
-                tid: p.tid,
-                tag: p.tag,
-                msg: p.msg,
-                raw: p.raw,
-            },
-            signal,
-        };
-        cb(rec)
-    };
-
-    let mut stopped = false;
+    // Records wait here, in file order, until their thread moves on: interleaved threads never
+    // corrupt a stack trace, and records still leave in line order.
+    let mut queue: VecDeque<PendingLogcat> = VecDeque::new();
 
     loop {
         buf.clear();
@@ -540,152 +635,84 @@ where
         }
         line_no += 1;
 
-        let mut slice: &[u8] = &buf;
-        if line_no == 1 && slice.starts_with(&[0xEF, 0xBB, 0xBF]) {
-            slice = &slice[3..];
-        }
-        while slice.ends_with(b"\n") || slice.ends_with(b"\r") {
-            slice = &slice[..slice.len() - 1];
-        }
-        if slice.is_empty() {
-            continue;
-        }
-
-        let lossy = String::from_utf8_lossy(slice);
+        let lossy = String::from_utf8_lossy(trim_line(&buf, line_no));
         let clean = strip_ansi(&lossy);
         if clean.trim().is_empty() || clean.starts_with("--------- beginning of") {
             continue;
         }
 
-        if let Some(caps) = re.captures(&clean) {
-            let ts_str = &caps[1];
-            let pid = caps[2].to_string();
-            let tid = caps[3].to_string();
-            let lvl_char = &caps[4];
-            let tag = caps[5].trim().to_string();
-            let msg = caps[6].to_string();
-            let level = Level::parse_str(lvl_char).unwrap_or(Level::Unknown);
-            let ts_ms = parse_logcat_ts(ts_str);
-            let key = (pid.clone(), tid.clone());
-
-            let should_attach = pending.get(&key).is_some_and(|prev| {
-                prev.extra_lines < MAX_STACK_LINES
-                    && prev.raw.len() < MAX_STACK_BYTES
+        let next = if let Some(caps) = re.captures(&clean) {
+            let (pid, tid, tag, msg) = (&caps[2], &caps[3], caps[5].trim(), &caps[6]);
+            let same_thread = queue
+                .iter_mut()
+                .rev()
+                .find(|p| !p.closed && p.pid == pid && p.tid == tid);
+            let level = Level::parse_str(&caps[4]).unwrap_or(Level::Unknown);
+            if let Some(prev) = same_thread {
+                if prev.has_room()
                     && prev.tag == tag
-                    && is_logcat_continuation(&msg, prev)
-            });
-
-            if should_attach {
-                if let Some(prev) = pending.get_mut(&key) {
-                    prev.msg.push('\n');
-                    prev.msg.push_str(&msg);
-                    prev.raw.push('\n');
-                    prev.raw.push_str(&clean);
-                    prev.extra_lines += 1;
+                    && level <= prev.level
+                    && is_logcat_continuation(msg, prev)
+                {
+                    prev.attach(line_no, msg, &clean);
+                    continue;
                 }
-            } else {
-                if let Some(prev) = pending.remove(&key) {
-                    if matches!(emit_pending(prev, outcome, cb), ControlFlow::Break(())) {
-                        stopped = true;
-                        break;
-                    }
-                }
-                // Evict oldest if map grows beyond bound
-                if pending.len() >= MAX_PENDING_LOGCAT_THREADS {
-                    if let Some(oldest_key) = pending
-                        .iter()
-                        .min_by_key(|(_, v)| v.start_line)
-                        .map(|(k, _)| k.clone())
-                    {
-                        if let Some(evicted) = pending.remove(&oldest_key) {
-                            if matches!(emit_pending(evicted, outcome, cb), ControlFlow::Break(())) {
-                                stopped = true;
-                                break;
-                            }
-                        }
-                    }
-                }
-                pending.insert(
-                    key.clone(),
-                    PendingLogcat {
-                        start_line: line_no,
-                        ts_ms,
-                        level,
-                        pid,
-                        tid,
-                        tag,
-                        msg,
-                        raw: clean.into_owned(),
-                        extra_lines: 0,
-                    },
-                );
+                prev.closed = true;
             }
-            last_key = Some(key);
+            PendingLogcat {
+                start_line: line_no,
+                ts: parse_timestamp_str(&caps[1]),
+                level,
+                pid: pid.to_string(),
+                tid: tid.to_string(),
+                tag: tag.to_string(),
+                msg: msg.to_string(),
+                raw: clean.to_string(),
+                extra_lines: 0,
+                last_line: line_no,
+                closed: false,
+            }
         } else {
-            // Raw non-header line inside a logcat file: attach to last_key if stacktrace frame
-            let attached = if let Some(ref lk) = last_key {
-                if let Some(prev) = pending.get_mut(lk) {
-                    if prev.extra_lines < MAX_STACK_LINES
-                        && prev.raw.len() < MAX_STACK_BYTES
-                        && is_stacktrace_continuation(&clean, &prev.msg)
-                    {
-                        prev.msg.push('\n');
-                        prev.msg.push_str(&clean);
-                        prev.raw.push('\n');
-                        prev.raw.push_str(&clean);
-                        prev.extra_lines += 1;
-                        true
-                    } else {
-                        false
-                    }
-                } else {
-                    false
-                }
-            } else {
-                false
-            };
-
-            if !attached {
-                outcome.records += 1;
-                let (level, signal) = detect_text_signal(&clean, Level::Unknown);
-                let raw_bytes = clean.len();
-                let owned = clean.into_owned();
-                let rec = Record {
-                    stream: stream_name.to_string(),
-                    index: line_no,
-                    sep: ':',
-                    raw_bytes,
-                    ts_ms: extract_text_timestamp(&owned).map(|(ms, _)| ms),
-                    ts_has_year: false,
-                    ts_field: None,
-                    level,
-                    body: RecordBody::Text {
-                        msg: owned.clone(),
-                        raw: owned,
-                    },
-                    signal,
-                };
-                if matches!(cb(rec), ControlFlow::Break(())) {
-                    stopped = true;
-                    break;
+            // Raw non-header line inside a logcat file: attach if it is a stack frame
+            if let Some(prev) = queue.back_mut() {
+                if prev.has_room() && is_stacktrace_continuation(&clean, &prev.msg) {
+                    prev.attach(line_no, &clean, &clean);
+                    continue;
                 }
             }
-        }
-    }
+            PendingLogcat {
+                start_line: line_no,
+                ts: None,
+                level: Level::Unknown,
+                pid: String::new(),
+                tid: String::new(),
+                tag: String::new(),
+                msg: clean.to_string(),
+                raw: clean.into_owned(),
+                extra_lines: 0,
+                last_line: line_no,
+                closed: true,
+            }
+        };
+        queue.push_back(next);
 
-    if !stopped && !pending.is_empty() {
-        // Flush remaining pending records in ascending start_line order
-        let mut ordered: BTreeMap<u64, PendingLogcat> = BTreeMap::new();
-        for (_, p) in pending {
-            ordered.insert(p.start_line, p);
-        }
-        for (_, p) in ordered {
-            if matches!(emit_pending(p, outcome, cb), ControlFlow::Break(())) {
+        while queue.front().is_some_and(|p| p.closed) || queue.len() > MAX_PENDING_LOGCAT {
+            let Some(done) = queue.pop_front() else {
                 break;
+            };
+            outcome.records += 1;
+            if cb(done.into_record(stream_name)).is_break() {
+                return Ok(());
             }
         }
     }
 
+    for p in queue {
+        outcome.records += 1;
+        if cb(p.into_record(stream_name)).is_break() {
+            break;
+        }
+    }
     Ok(())
 }
 
@@ -710,22 +737,60 @@ fn is_logcat_continuation(msg: &str, prev: &PendingLogcat) -> bool {
 }
 
 // ============================================================================
-// 4. PLAIN TEXT STREAMING (CR progress bars, ANSI strip, multi-line stacktraces)
+// 3. LINE STREAMING: JSONL and plain text, also mixed in one file
+//    (CR progress bars, ANSI strip, multi-line stacktraces, NUL/corrupt line resync)
 // ============================================================================
 
 struct PendingText {
     start_line: u64,
-    ts_ms: Option<i64>,
-    ts_has_year: bool,
+    last_line: u64,
     raw: String,
     extra_lines: usize,
     in_py_traceback: bool,
     in_rust_panic: bool,
+    in_go_panic: bool,
 }
 
-fn stream_text<R: Read, F>(
+fn trim_line(buf: &[u8], line_no: u64) -> &[u8] {
+    let mut slice = buf;
+    if line_no == 1 {
+        slice = slice.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(slice);
+    }
+    while let [head @ .., b'\n' | b'\r'] = slice {
+        slice = head;
+    }
+    slice
+}
+
+fn build_text_record(stream_name: &str, index: u64, last_line: u64, raw: String) -> Record {
+    let (level, signal, attrs) = analyze_text(&raw, Level::Unknown);
+    let (ts, ts_field) = match extract_text_timestamp(&raw) {
+        Some(ts) => (Some(ts), None),
+        None => attrs.as_ref().and_then(extract_json_timestamp).unzip(),
+    };
+    Record {
+        stream: stream_name.to_string(),
+        index,
+        sep: ':',
+        raw_bytes: raw.len(),
+        ts,
+        ts_field,
+        level,
+        lines: last_line - index + 1,
+        body: RecordBody::Text {
+            msg: raw.clone(),
+            raw,
+            attrs,
+        },
+        signal,
+    }
+}
+
+fn stream_lines<R: Read, F>(
     stream_name: &str,
     reader: R,
+    jsonl: bool,
+    mut line_no: u64,
     outcome: &mut StreamOutcome,
     cb: &mut F,
 ) -> io::Result<()>
@@ -734,128 +799,144 @@ where
 {
     let mut br = BufReader::with_capacity(64 * 1024, reader);
     let mut buf = Vec::with_capacity(4096);
-    let mut line_no: u64 = 0;
     let mut pending: Option<PendingText> = None;
-    let mut stopped = false;
+    // In a config file a secret can stand below the line that names it
+    let mut blocks = (style_of(stream_name) == Style::Config).then(Blocks::default);
+    let mut announced = Announced::default();
+    let max_line = if jsonl {
+        MAX_JSONL_LINE_BYTES
+    } else {
+        MAX_TEXT_LINE_BYTES
+    };
 
-    let flush = |pending: &mut Option<PendingText>,
-                 outcome: &mut StreamOutcome,
-                 cb: &mut F|
-     -> ControlFlow<()> {
-        if let Some(p) = pending.take() {
-            outcome.records += 1;
-            let (level, signal) = detect_text_signal(&p.raw, Level::Unknown);
-            let raw_bytes = p.raw.len();
-            let rec = Record {
-                stream: stream_name.to_string(),
-                index: p.start_line,
-                sep: ':',
-                raw_bytes,
-                ts_ms: p.ts_ms,
-                ts_has_year: p.ts_has_year,
-                ts_field: None,
-                level,
-                body: RecordBody::Text {
-                    msg: p.raw.clone(),
-                    raw: p.raw,
-                },
-                signal,
-            };
-            return cb(rec);
-        }
-        ControlFlow::Continue(())
+    let mut emit = |rec: Record, outcome: &mut StreamOutcome| {
+        outcome.records += 1;
+        cb(rec)
+    };
+    let flush = |pending: &mut Option<PendingText>| {
+        let p = pending.take()?;
+        Some(build_text_record(
+            stream_name,
+            p.start_line,
+            p.last_line,
+            p.raw,
+        ))
     };
 
     loop {
         buf.clear();
-        let (n, overflow) = read_line_bounded(&mut br, &mut buf, MAX_TEXT_LINE_BYTES)?;
+        let (n, overflow) = read_line_bounded(&mut br, &mut buf, max_line)?;
         if n == 0 && !overflow {
             break;
         }
         line_no += 1;
 
-        let mut slice: &[u8] = &buf;
-        if line_no == 1 && slice.starts_with(&[0xEF, 0xBB, 0xBF]) {
-            slice = &slice[3..];
+        if overflow {
+            outcome.corrupt(|| format!("{stream_name}:{line_no} (line exceeds {max_line}B cap)"));
+            continue;
         }
-        while slice.ends_with(b"\n") || slice.ends_with(b"\r") {
-            slice = &slice[..slice.len() - 1];
-        }
-        if slice.is_empty() {
+        let slice = trim_line(&buf, line_no);
+
+        // Corrupt binary/NUL line in JSONL: resync at the next '\n', never abort
+        if jsonl && memchr::memchr(0, slice).is_some() {
+            let len = slice.len();
+            outcome.corrupt(|| format!("{stream_name}:{line_no} (corrupt NUL bytes, {len}B)"));
             continue;
         }
 
-        // Handle standalone '\r' progress bars cleanly by splitting on '\r'
-        let segments: Vec<&[u8]> = if memchr::memchr(b'\r', slice).is_some() {
-            slice.split(|&b| b == b'\r').filter(|s| !s.is_empty()).collect()
-        } else {
-            vec![slice]
-        };
+        let first = slice.iter().find(|b| !b.is_ascii_whitespace());
+        if first == Some(&b'{') || (jsonl && matches!(first, Some(b'[' | b'"'))) {
+            match serde_json::from_slice::<Value>(slice) {
+                Ok(val) => {
+                    let rec = build_json_record(stream_name, line_no, ':', slice.len(), val);
+                    for rec in flush(&mut pending).into_iter().chain([rec]) {
+                        if emit(rec, outcome).is_break() {
+                            return Ok(());
+                        }
+                    }
+                    continue;
+                }
+                Err(e) if jsonl && first == Some(&b'{') => {
+                    outcome.corrupt(|| format!("{stream_name}:{line_no} ({e})"));
+                    continue;
+                }
+                Err(_) => {}
+            }
+        }
 
-        for seg in segments {
+        // Handle standalone '\r' progress bars cleanly by splitting on '\r'
+        for seg in slice.split(|&b| b == b'\r') {
             let lossy = String::from_utf8_lossy(seg);
             let clean = strip_ansi(&lossy);
             if clean.trim().is_empty() {
                 continue;
             }
+            let block = blocks.as_mut().and_then(|b| b.mask(&clean));
+            let clean = match block.or_else(|| announced.mask(&clean)) {
+                Some(masked) => masked.into(),
+                None => clean,
+            };
 
-            let can_attach = pending.as_ref().is_some_and(|p| {
+            if let Some(p) = pending.as_mut().filter(|p| {
                 p.extra_lines < MAX_STACK_LINES
                     && p.raw.len() < MAX_STACK_BYTES
                     && should_attach_text_continuation(&clean, p)
-            });
-
-            if can_attach {
-                if let Some(p) = pending.as_mut() {
-                    p.raw.push('\n');
-                    p.raw.push_str(&clean);
-                    p.extra_lines += 1;
-                    // End Python traceback once the unindented exception line is attached
-                    if p.in_py_traceback
-                        && !clean.starts_with(' ')
-                        && !clean.starts_with('\t')
-                        && !clean.starts_with("Traceback")
-                    {
-                        p.in_py_traceback = false;
-                    }
+            }) {
+                p.raw.push('\n');
+                p.raw.push_str(&clean);
+                p.extra_lines += 1;
+                p.last_line = line_no;
+                p.in_py_traceback |= clean.contains(TRACEBACK);
+                // End Python traceback once the unindented exception line is attached
+                let (_, body) = split_service(&clean);
+                if !body.starts_with([' ', '\t']) && !body.starts_with("Traceback") {
+                    p.in_py_traceback = false;
                 }
-            } else {
-                if matches!(flush(&mut pending, outcome, cb), ControlFlow::Break(())) {
-                    stopped = true;
-                    break;
-                }
-                let (ts_ms, ts_has_year) = match extract_text_timestamp(&clean) {
-                    Some((ms, hy)) => (Some(ms), hy),
-                    None => (None, true),
-                };
-                let in_py_traceback = clean.contains("Traceback (most recent call last):");
-                let in_rust_panic =
-                    clean.contains("panicked at") || clean.contains("stack backtrace:");
-                pending = Some(PendingText {
-                    start_line: line_no,
-                    ts_ms,
-                    ts_has_year,
-                    raw: clean.into_owned(),
-                    extra_lines: 0,
-                    in_py_traceback,
-                    in_rust_panic,
-                });
+                continue;
             }
-        }
 
-        if stopped {
-            break;
+            if let Some(rec) = flush(&mut pending) {
+                if emit(rec, outcome).is_break() {
+                    return Ok(());
+                }
+            }
+            let (_, body) = split_service(&clean);
+            pending = Some(PendingText {
+                start_line: line_no,
+                last_line: line_no,
+                in_py_traceback: clean.contains(TRACEBACK),
+                in_rust_panic: clean.contains("panicked at") || clean.contains("stack backtrace:"),
+                in_go_panic: body.starts_with("panic: ") || body.starts_with("fatal error: "),
+                raw: clean.into_owned(),
+                extra_lines: 0,
+            });
         }
     }
 
-    if !stopped {
-        let _ = flush(&mut pending, outcome, cb);
+    if let Some(rec) = flush(&mut pending) {
+        let _ = emit(rec, outcome);
     }
-
     Ok(())
 }
 
-fn should_attach_text_continuation(line: &str, prev: &PendingText) -> bool {
+/// `svc | rest` with the indentation of `rest` kept.
+fn split_service(line: &str) -> (Option<&str>, &str) {
+    let (svc, rest) = extract_service_prefix(line);
+    match (svc, line.find('|')) {
+        (Some(_), Some(pipe)) => {
+            let body = &line[pipe + 1..];
+            (svc, body.strip_prefix(' ').unwrap_or(body))
+        }
+        _ => (None, if svc.is_some() { rest } else { line }),
+    }
+}
+
+fn should_attach_text_continuation(raw_line: &str, prev: &PendingText) -> bool {
+    let (svc, line) = split_service(raw_line);
+    // Compose prefixes only the first line of a multi-line message in some setups
+    if svc.is_some() && svc != split_service(&prev.raw).0 {
+        return false;
+    }
     // A line with a timestamp or explicit top-level log level prefix starts a NEW record
     if extract_text_timestamp(line).is_some() {
         return false;
@@ -884,7 +965,47 @@ fn should_attach_text_continuation(line: &str, prev: &PendingText) -> bool {
         }
     }
 
+    // Go: `goroutine 1 [running]:`, `main.run(0x1, …)`, `\t/app/main.go:12 +0x1d`
+    if prev.in_go_panic
+        && (line.starts_with('\t')
+            || ["goroutine ", "created by ", "[signal ", "exit status "]
+                .iter()
+                .any(|p| line.starts_with(p))
+            || (line.ends_with(')') && !line[..line.find('(').unwrap_or(0)].contains(' ')))
+    {
+        return true;
+    }
+
+    let first = prev.raw.lines().next().unwrap_or("");
+    if line.starts_with("      ") && is_dotnet_header(first) {
+        return true;
+    }
+    // `logging.exception` and Spring print the exception below the ERROR line, unindented
+    let starts_exception = line.starts_with(TRACEBACK) || java_exception_re().is_match(line);
+    if starts_exception && prev.extra_lines == 0 && detect_text_level(first) >= Level::Warn {
+        return true;
+    }
+    if prev.raw.contains(TRACEBACK) {
+        let last = prev.raw.lines().next_back().unwrap_or("");
+        let chained = |l: &str| {
+            l.starts_with("During handling of the above exception")
+                || l.starts_with("The above exception was the direct cause")
+        };
+        if chained(line) || (starts_exception && chained(last)) {
+            return true;
+        }
+    }
+
     is_stacktrace_continuation(line, &prev.raw)
+}
+
+const TRACEBACK: &str = "Traceback (most recent call last):";
+
+fn java_exception_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"^(?:[a-z][\w$]*\.)+[A-Z][\w$]*(?:Exception|Error|Throwable)\b").unwrap()
+    })
 }
 
 fn is_stacktrace_continuation(line: &str, prev_text: &str) -> bool {

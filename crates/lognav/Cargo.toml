@@ -8,6 +8,7 @@ repository.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+redact = { path = "../redact" }
 clap = { version = "4", default-features = false, features = ["std", "derive", "help", "usage", "error-context"] }
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 memchr = "2"

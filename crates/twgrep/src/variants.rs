@@ -1,4 +1,6 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+
+use aho_corasick::AhoCorasick;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct VariantPattern {
@@ -53,6 +55,8 @@ pub fn split_words(input: &str) -> Vec<String> {
 fn word_forms(word: &str) -> Vec<String> {
     let mut forms = BTreeSet::new();
     forms.insert(word.to_string());
+    forms.extend(pluralize_simple(word));
+    forms.extend(singularize_simple(word));
 
     let table: &[&[&str]] = &[
         &["create", "created"],
@@ -118,8 +122,28 @@ fn capitalize(word: &str) -> String {
     }
 }
 
+/// Words whose `s` form is a different word, not a plural.
+const NOT_PLURAL_PAIRS: &[(&str, &str)] = &[
+    ("http", "https"),
+    ("new", "news"),
+    ("custom", "customs"),
+    ("good", "goods"),
+    ("saving", "savings"),
+    ("mean", "means"),
+];
+
+const IRREGULAR_PLURALS: &[(&str, &str)] = &[("person", "people"), ("child", "children"), ("id", "ids")];
+
 fn pluralize_simple(word: &str) -> Option<String> {
-    if word.ends_with('s') || word.len() < 3 {
+    if NOT_PLURAL_PAIRS.iter().any(|(base, _)| *base == word) {
+        return None;
+    }
+    if let Some((_, plural)) = IRREGULAR_PLURALS.iter().find(|(one, _)| *one == word) {
+        return Some(plural.to_string());
+    }
+    if ["ss", "us", "as"].iter().any(|e| word.ends_with(e)) {
+        Some(format!("{word}es"))
+    } else if word.ends_with('s') || word.len() < 3 {
         None
     } else if word.ends_with('y') && !matches!(word.chars().nth_back(1), Some('a' | 'e' | 'i' | 'o' | 'u')) {
         Some(format!("{}ies", &word[..word.len() - 1]))
@@ -128,6 +152,29 @@ fn pluralize_simple(word: &str) -> Option<String> {
     } else {
         Some(format!("{word}s"))
     }
+}
+
+fn singularize_simple(word: &str) -> Vec<String> {
+    if NOT_PLURAL_PAIRS.iter().any(|(_, with_s)| *with_s == word)
+        || ["ss", "us", "is"].iter().any(|e| word.ends_with(e)) {
+        return Vec::new();
+    }
+    if let Some((one, _)) = IRREGULAR_PLURALS.iter().find(|(_, plural)| *plural == word) {
+        return vec![one.to_string()];
+    }
+    let mut forms = Vec::new();
+    if let Some(stem) = word.strip_suffix("ies") {
+        forms.push(format!("{stem}y"));
+    }
+    // `caches` -> `cache` but `addresses` -> `address`: keep both candidates.
+    if ["ses", "xes", "ches", "shes"].iter().any(|e| word.ends_with(e)) {
+        forms.push(word[..word.len() - 2].to_string());
+    }
+    if let Some(stem) = word.strip_suffix('s') {
+        forms.push(stem.to_string());
+    }
+    forms.retain(|f| f.len() >= 3);
+    forms
 }
 
 fn emit_casing_variants(words: &[String], feature: &str, out: &mut BTreeSet<(String, PatternKind)>) {
@@ -187,7 +234,8 @@ pub fn expand_feature(feature: &str) -> Vec<VariantPattern> {
     let words = split_words(feature);
     let mut set = BTreeSet::new();
 
-    if words.is_empty() {
+    // Shorter names would be searched only through longer forms (`Pay` as `paid`).
+    if words.iter().map(String::len).sum::<usize>() < 4 {
         return Vec::new();
     }
 
@@ -201,44 +249,13 @@ pub fn expand_feature(feature: &str) -> Vec<VariantPattern> {
         set.insert((feature.to_string(), kind));
     }
 
-    if words.len() == 2 {
-        let first_forms = word_forms(&words[0]);
-        let second_forms = word_forms(&words[1]);
-
-        for f1 in &first_forms {
-            for f2 in &second_forms {
-                // Original order: e.g. RefundOrder, refund_order, refunded_order
-                let pair = [f1.clone(), f2.clone()];
-                emit_casing_variants(&pair, feature, &mut set);
-
-                // Flipped order: e.g. order.refund, orders.refunded, OrderRefunded
-                let flipped = [f2.clone(), f1.clone()];
-                emit_casing_variants(&flipped, feature, &mut set);
-
-                if let Some(p2) = pluralize_simple(f2) {
-                    let flipped_plural = [p2, f1.clone()];
-                    emit_casing_variants(&flipped_plural, feature, &mut set);
-                }
-            }
-        }
-    } else {
-        emit_casing_variants(&words, feature, &mut set);
-        // Also vary the first word (usually the verb) and last word (usually the noun)
-        let first_forms = word_forms(&words[0]);
-        for ff in &first_forms {
-            let mut w = words.clone();
-            w[0] = ff.clone();
-            emit_casing_variants(&w, feature, &mut set);
-        }
-        if words.len() >= 2 {
-            let last_idx = words.len() - 1;
-            let last_forms = word_forms(&words[last_idx]);
-            for lf in &last_forms {
-                let mut w = words.clone();
-                w[last_idx] = lf.clone();
-                emit_casing_variants(&w, feature, &mut set);
-            }
-        }
+    expand_words(&words, feature, &mut set);
+    // `OAuth2Login` splits as o + auth2 + login but is also written `oauth2_login`.
+    if let Some(i) = words[..words.len() - 1].iter().position(|w| w.len() == 1) {
+        let mut merged = words.clone();
+        let letter = merged.remove(i);
+        merged[i].insert_str(0, &letter);
+        expand_words(&merged, feature, &mut set);
     }
 
     let mut out: Vec<VariantPattern> = set
@@ -252,6 +269,132 @@ pub fn expand_feature(feature: &str) -> Vec<VariantPattern> {
     // Longest patterns first for deterministic preference
     out.sort_by(|a, b| b.pattern.len().cmp(&a.pattern.len()).then_with(|| a.pattern.cmp(&b.pattern)));
     out
+}
+
+fn expand_words(words: &[String], feature: &str, set: &mut BTreeSet<(String, PatternKind)>) {
+    if words.len() == 2 {
+        let first_forms = word_forms(&words[0]);
+        let second_forms = word_forms(&words[1]);
+
+        for f1 in &first_forms {
+            for f2 in &second_forms {
+                // Original order: e.g. RefundOrder, refund_order, refunded_order
+                let pair = [f1.clone(), f2.clone()];
+                emit_casing_variants(&pair, feature, set);
+
+                // Flipped order: e.g. order.refund, orders.refunded, OrderRefunded
+                let flipped = [f2.clone(), f1.clone()];
+                emit_casing_variants(&flipped, feature, set);
+
+                if let Some(p2) = pluralize_simple(f2) {
+                    let flipped_plural = [p2, f1.clone()];
+                    emit_casing_variants(&flipped_plural, feature, set);
+                }
+            }
+        }
+    } else {
+        emit_casing_variants(words, feature, set);
+        // Also vary the first word (usually the verb) and last word (usually the noun)
+        let first_forms = word_forms(&words[0]);
+        for ff in &first_forms {
+            let mut w = words.to_vec();
+            w[0] = ff.clone();
+            emit_casing_variants(&w, feature, set);
+        }
+        if words.len() >= 2 {
+            let last_idx = words.len() - 1;
+            let last_forms = word_forms(&words[last_idx]);
+            for lf in &last_forms {
+                let mut w = words.to_vec();
+                w[last_idx] = lf.clone();
+                emit_casing_variants(&w, feature, set);
+            }
+        }
+    }
+}
+
+/// One boundary-valid occurrence of a feature in a line or a path.
+#[derive(Debug, Clone, Copy)]
+pub struct Match<'a> {
+    pub start: usize,
+    pub end: usize,
+    pub variant: &'a VariantPattern,
+}
+
+/// Finds feature names in file content and in file paths by the same rules.
+pub struct Matcher {
+    automaton: AhoCorasick,
+    /// Every feature that owns a pattern text, so shared variants keep all owners.
+    groups: Vec<Vec<VariantPattern>>,
+}
+
+impl Matcher {
+    pub fn new(patterns: &[VariantPattern]) -> Result<Self, String> {
+        let mut by_text: BTreeMap<&str, Vec<VariantPattern>> = BTreeMap::new();
+        for vp in patterns {
+            by_text.entry(&vp.pattern).or_default().push(vp.clone());
+        }
+        // The default MatchKind::Standard is required for find_overlapping_iter.
+        let automaton = AhoCorasick::builder()
+            .ascii_case_insensitive(true)
+            .build(by_text.keys())
+            .map_err(|e| format!("failed to build aho-corasick automaton: {e}"))?;
+        Ok(Self {
+            automaton,
+            groups: by_text.into_values().collect(),
+        })
+    }
+
+    pub fn is_candidate(&self, text: &[u8]) -> bool {
+        self.automaton.is_match(text)
+    }
+
+    /// All valid matches, except those lying inside a longer match of another feature
+    /// (`CreateOrder` in `BulkCreateOrder` when both are queried).
+    pub fn matches(&self, text: &[u8]) -> Vec<Match<'_>> {
+        let mut found = Vec::new();
+        for m in self.automaton.find_overlapping_iter(text) {
+            for variant in &self.groups[m.pattern().as_usize()] {
+                if case_fits(&variant.pattern, &text[m.start()..m.end()])
+                    && valid_boundaries(text, m.start(), m.end(), variant.kind)
+                {
+                    found.push(Match { start: m.start(), end: m.end(), variant });
+                }
+            }
+        }
+        // `user.role` is a use of User even when UserRole is queried too, so dotted names hide nothing.
+        // With containers sorted first, an earlier span reaching `end` contains this one.
+        found.sort_by_key(|m| (m.start, std::cmp::Reverse(m.end)));
+        let mut reach: BTreeMap<&str, (usize, usize)> = BTreeMap::new();
+        found.retain(|m| {
+            let feature = m.variant.feature.as_str();
+            let contained = reach.iter().any(|(f, &(start, end))| {
+                *f != feature && (end > m.end || (end == m.end && start < m.start))
+            });
+            if text[m.start..m.end].contains(&b'.') {
+                return !contained;
+            }
+            let furthest = reach.entry(feature).or_insert((m.start, m.end));
+            if m.end > furthest.1 {
+                *furthest = (m.start, m.end);
+            }
+            !contained
+        });
+        found
+    }
+}
+
+/// Matching ignores case so `HttpServer` finds `HTTPServer`; this keeps the word breaks.
+/// Every capital in the pattern must be a capital in the text, and a capital the pattern does
+/// not have may only continue a run of capitals (`HTTP`, `OAuth`, but not `asSet` for `Asset`).
+fn case_fits(pattern: &str, text: &[u8]) -> bool {
+    pattern.bytes().enumerate().all(|(i, p)| {
+        if p.is_ascii_uppercase() {
+            text[i].is_ascii_uppercase()
+        } else {
+            !text[i].is_ascii_uppercase() || i == 0 || !text[i - 1].is_ascii_lowercase()
+        }
+    })
 }
 
 /// Check word boundaries so substrings like `CreateOrder` don't misfire on `CreateOrders`
@@ -276,16 +419,25 @@ pub fn valid_boundaries(line: &[u8], start: usize, end: usize, kind: PatternKind
         }
         PatternKind::PascalOrCamel => {
             let starts_upper = pat_first.map(|b| b.is_ascii_uppercase()).unwrap_or(false);
+            let is_lower = |i: usize| line.get(i).is_some_and(u8::is_ascii_lowercase);
             let left_ok = match left {
                 None => true,
                 Some(b) if !b.is_ascii_alphanumeric() => true,
-                Some(b) if starts_upper && b.is_ascii_lowercase() => true,
+                Some(b) if starts_upper && !b.is_ascii_uppercase() => true,
+                // `IReturnOrder` and `APIOrder`, but not the `Auth` in `OAuth`.
+                Some(b) if starts_upper && is_lower(start + 1) => {
+                    b == b'I' || (start > 1 && line[start - 2].is_ascii_uppercase())
+                }
                 Some(_) => false,
             };
             let right_ok = match right {
                 None => true,
                 Some(b) if !b.is_ascii_alphanumeric() => true,
-                Some(b) if b.is_ascii_uppercase() => true,
+                // After capitals only, `APIKey` starts a new word and `USERNAME` does not. In a
+                // mixed name such as `ExportPDFDTO` the acronym has ended.
+                Some(b) if b.is_ascii_uppercase() => {
+                    line[start..end].iter().any(u8::is_ascii_lowercase) || is_lower(end + 1)
+                }
                 Some(_) => false,
             };
             left_ok && right_ok

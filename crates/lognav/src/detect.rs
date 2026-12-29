@@ -117,6 +117,10 @@ pub fn sniff_is_binary(peek: &[u8], path_hint: &str) -> bool {
         return false;
     }
     let sample = &peek[..peek.len().min(512)];
+    // UTF-16 text has a BOM and a NUL in nearly every pair
+    if sample.starts_with(&[0xFF, 0xFE]) || sample.starts_with(&[0xFE, 0xFF]) {
+        return false;
+    }
 
     // Check common binary magic headers regardless of extension
     if sample.starts_with(b"\x89PNG\r\n\x1a\n")
@@ -203,6 +207,11 @@ pub fn detect_format(peek: &[u8]) -> Format {
 
     // Check JSON Array (`[...]`) carefully so `[INFO]`, `[2026-01-01]`, `[main]` are NEVER misclassified!
     if data[0] == b'[' && looks_like_json_array(data) {
+        return Format::JsonArray;
+    }
+
+    // Pretty-printed objects, or one object that wraps the record list
+    if data[0] == b'{' && looks_like_json_document(data) {
         return Format::JsonArray;
     }
 
@@ -344,7 +353,15 @@ fn looks_like_json_array(data: &[u8]) -> bool {
                 }
             }
             let after = skip_ws(&rest[i..]);
-            matches!(after.first(), Some(b',') | Some(b']'))
+            match after.first() {
+                Some(b',') => true,
+                // `[0] vite ready`, `[   12.3] kernel message`
+                Some(b']') => {
+                    let line = &after[1..memchr::memchr(b'\n', after).unwrap_or(after.len())];
+                    trim_ascii(line).is_empty()
+                }
+                _ => false,
+            }
         }
         _ => false,
     }
@@ -359,6 +376,39 @@ fn skip_ws(mut s: &[u8]) -> &[u8] {
         }
     }
     s
+}
+
+/// JSON objects that do not fit one line each. A config dump followed by log lines is not one.
+fn looks_like_json_document(data: &[u8]) -> bool {
+    let first_line = &data[..memchr::memchr(b'\n', data).unwrap_or(data.len())];
+    let one_line = serde_json::from_slice::<serde_json::Value>(trim_ascii(first_line));
+    if let Ok(v) = one_line {
+        // `{"logs":[{…}]}` alone in the file
+        return trim_ascii(&data[first_line.len()..]).is_empty()
+            && crate::framer::WRAPPER_KEYS
+                .iter()
+                .any(|k| v[*k][0].is_object());
+    }
+    let starts_wrapper = || {
+        let head =
+            String::from_utf8_lossy(&first_line[..first_line.len().min(64)]).replace(' ', "");
+        crate::framer::WRAPPER_KEYS
+            .iter()
+            .any(|k| head.starts_with(&format!("{{\"{k}\":[{{")))
+    };
+    if first_line.len() == data.len() {
+        return starts_wrapper();
+    }
+    if !matches!(skip_ws(&data[1..]).first(), Some(b'"')) {
+        return false;
+    }
+    let mut values = serde_json::Deserializer::from_slice(data).into_iter::<serde_json::Value>();
+    let all_json = values.all(|v| match v {
+        Ok(v) => v.is_object() || v.is_array(),
+        Err(e) => e.is_eof(),
+    });
+    // Broken first line of a JSONL file: the lines after it parse on their own
+    all_json && !has_jsonl_lines_after_prefix(data)
 }
 
 fn looks_like_jsonl(data: &[u8]) -> bool {
@@ -391,8 +441,7 @@ fn has_jsonl_lines_after_prefix(data: &[u8]) -> bool {
             continue;
         }
         non_empty += 1;
-        if trimmed.starts_with(b"{")
-            && serde_json::from_slice::<serde_json::Value>(trimmed).is_ok()
+        if trimmed.starts_with(b"{") && serde_json::from_slice::<serde_json::Value>(trimmed).is_ok()
         {
             json_lines += 1;
         }

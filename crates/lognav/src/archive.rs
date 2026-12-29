@@ -22,6 +22,8 @@ pub const MAX_NESTING_DEPTH: usize = 2;
 pub const RATIO_CHECK_MIN_INFLATED: u64 = 1024 * 1024; // 1 MiB
 pub const MAX_COMPRESSION_RATIO: f64 = 200.0;
 const MAX_NESTED_ZIP_RAM: u64 = 32 * 1024 * 1024; // 32 MiB cap for zip-inside-zip
+/// Stream name of piped input: `stdin:42` works as a handle while the same input is piped in.
+pub const STDIN_STREAM: &str = "stdin";
 const PEEK_LEN: usize = 8 * 1024;
 
 #[derive(Debug, Default)]
@@ -194,6 +196,19 @@ impl DedupeState {
     }
 }
 
+/// `.env`, `id_rsa`, `credentials.json` and the like, also when compressed.
+fn is_credential_file(path: &str) -> bool {
+    ::redact::is_secret_file(path.strip_suffix(".gz").unwrap_or(path))
+}
+
+/// The same, or a loose manifest with a Kubernetes `Secret` in it.
+fn is_credential_source(path: &str) -> bool {
+    let manifest = [".yaml", ".yml"].iter().any(|e| path.ends_with(e));
+    is_credential_file(path)
+        || (manifest
+            && std::fs::read_to_string(path).is_ok_and(|s| ::redact::is_secret_source(path, &s)))
+}
+
 /// Validate that all input paths exist (excluding `-` for stdin). Returns error message on first missing path.
 pub fn validate_input_paths(paths: &[String]) -> Result<(), String> {
     for p in paths {
@@ -277,7 +292,7 @@ where
                 let stdin = io::stdin();
                 let lock = stdin.lock();
                 if process_plain_reader(
-                    "<stdin>",
+                    STDIN_STREAM,
                     lock,
                     0,
                     &run_guard,
@@ -293,6 +308,10 @@ where
             }
             InputItem::File(path) => {
                 let display = path.to_string_lossy().to_string();
+                if is_credential_source(&display) {
+                    summary.skipped.secret += 1;
+                    continue;
+                }
                 if is_binary_path(&display) {
                     summary.skipped.binary += 1;
                     continue;
@@ -563,6 +582,11 @@ where
         let entry_compressed = entry.compressed_size();
         let entry_crc = entry.crc32();
 
+        if is_credential_file(&member_name) {
+            summary.skipped.secret += 1;
+            continue;
+        }
+
         // 1. Skip binary extensions BEFORE inflating a single byte!
         if is_binary_path(&member_name) {
             summary.skipped.binary += 1;
@@ -582,9 +606,9 @@ where
             && (entry_uncompressed as f64 / entry_compressed as f64) > MAX_COMPRESSION_RATIO
         {
             summary.skipped.partial += 1;
-            summary.partial_reasons.push(format!(
-                "{display_prefix}!{member_name}: ratio >200x"
-            ));
+            summary
+                .partial_reasons
+                .push(format!("{display_prefix}!{member_name}: ratio >200x"));
             continue;
         }
 
@@ -625,12 +649,8 @@ where
             }
             dedupe.record_stream(entry_uncompressed, entry_crc);
             let mut inner_bytes = Vec::with_capacity(entry_uncompressed.min(1024 * 1024) as usize);
-            let mut guarded_zip = GuardedReader::new(
-                entry,
-                run_guard,
-                None,
-                Some(entry_compressed.max(1)),
-            );
+            let mut guarded_zip =
+                GuardedReader::new(entry, run_guard, None, Some(entry_compressed.max(1)));
             guarded_zip.max_entry_bytes = MAX_NESTED_ZIP_RAM;
             if guarded_zip.read_to_end(&mut inner_bytes).is_err() || guarded_zip.hit_limit.is_some()
             {
@@ -678,12 +698,7 @@ where
         }
 
         let pref = PrefixReader::new(head[..hn].to_vec(), entry_reader);
-        let guarded = GuardedReader::new(
-            pref,
-            run_guard,
-            None,
-            Some(entry_compressed.max(1)),
-        );
+        let guarded = GuardedReader::new(pref, run_guard, None, Some(entry_compressed.max(1)));
         if process_guarded_stream(&stream_name, guarded, dedupe, full_mode, summary, cb)?.is_break()
         {
             return Ok(ControlFlow::Break(()));
@@ -694,17 +709,33 @@ where
 }
 
 /// Stream a single target handle spec (supports `path`, `archive.zip!member`, `archive.zip!member.gz`, `a.zip!b.zip!c.log`).
-pub fn stream_single_spec<F>(spec: &str, full_mode: bool, mut cb: F) -> Result<StreamOutcome, String>
+pub fn stream_single_spec<F>(
+    spec: &str,
+    full_mode: bool,
+    mut cb: F,
+) -> Result<StreamOutcome, String>
 where
     F: FnMut(Record) -> ControlFlow<()>,
 {
     let parts: Vec<&str> = spec.split('!').collect();
     let root_path = Path::new(parts[0]);
+    if let Some(name) = parts.iter().find(|p| is_credential_source(p)) {
+        return Err(format!(
+            "{name} is a credential file; lognav does not print it"
+        ));
+    }
+    let run_guard = RunGuard::default();
+    if !root_path.exists() && spec == STDIN_STREAM {
+        let mut guarded = GuardedReader::new(io::stdin().lock(), &run_guard, None, None);
+        let mut peek = vec![0u8; PEEK_LEN];
+        let pn = read_exact_or_eof(&mut guarded, &mut peek).map_err(|e| e.to_string())?;
+        peek.truncate(pn);
+        return stream_records(spec, peek, &mut guarded, full_mode, &mut cb)
+            .map_err(|e| e.to_string());
+    }
     if !root_path.exists() {
         return Err(format!("path not found: {}", parts[0]));
     }
-
-    let run_guard = RunGuard::default();
 
     if parts.len() == 1 {
         let mut file = File::open(root_path).map_err(|e| format!("open {}: {e}", parts[0]))?;
@@ -757,9 +788,7 @@ where
         let mut buf = Vec::new();
         let mut guarded = GuardedReader::new(entry, run_guard, None, None);
         guarded.max_entry_bytes = MAX_NESTED_ZIP_RAM;
-        guarded
-            .read_to_end(&mut buf)
-            .map_err(|e| e.to_string())?;
+        guarded.read_to_end(&mut buf).map_err(|e| e.to_string())?;
         return stream_from_zip_chain(
             Cursor::new(buf),
             full_spec,

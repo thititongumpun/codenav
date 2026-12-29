@@ -18,6 +18,15 @@ struct Cli {
     command: Commands,
 }
 
+const FRAMEWORKS: &str = "\
+Routes are read from these servers:
+  Java, Kotlin  Spring MVC, WebFlux, Micronaut, JAX-RS, Ktor
+  Python        FastAPI, Starlette, Flask, Django, DRF, aiohttp
+  JS, TS        Express, Koa, Hono, Fastify, NestJS, Next.js, SvelteKit
+  Go            net/http, gin, echo, chi, fiber, gorilla/mux
+  Rust          axum, actix-web, Rocket
+Others (Tornado, Bottle, Litestar, Javalin, Spark ...) give neither a row nor an unresolved line.";
+
 #[derive(Subcommand, Debug)]
 enum Commands {
     /// Trace a contract anchor (route, topic, table, env/config, or DI interface) across roots
@@ -57,7 +66,8 @@ enum Commands {
         #[arg(long)]
         full: bool,
     },
-    /// List all discovered contracts and flag single-sided [ORPHAN] contracts
+    /// List all discovered contracts and flag single-sided [ORPHAN] and third-party [EXTERNAL] contracts
+    #[command(after_help = FRAMEWORKS)]
     Ls {
         /// Filter contracts by kind
         #[arg(long, value_enum, default_value_t = KindFilter::All)]
@@ -150,13 +160,18 @@ fn write_json<T: serde::Serialize>(val: &T) -> ExitCode {
     match serde_json::to_string_pretty(val) {
         Ok(json_str) => write_stdout(&json_str, true),
         Err(err) => {
-            let _ = writeln!(io::stderr().lock(), "error: failed to serialize JSON: {}", err);
+            let _ = writeln!(
+                io::stderr().lock(),
+                "error: failed to serialize JSON: {}",
+                err
+            );
             ExitCode::FAILURE
         }
     }
 }
 
 fn main() -> ExitCode {
+    redact::quiet_panics();
     let cli = Cli::parse();
 
     match cli.command {
@@ -173,7 +188,8 @@ fn main() -> ExitCode {
                 let _ = writeln!(io::stderr().lock(), "error: {}", err);
                 return ExitCode::from(2);
             }
-            let res = run_trace_with_kind(&anchor, kind.map(TraceKindArg::to_contract_kind), &roots);
+            let res =
+                run_trace_with_kind(&anchor, kind.map(TraceKindArg::to_contract_kind), &roots);
             if json {
                 write_json(&res)
             } else {

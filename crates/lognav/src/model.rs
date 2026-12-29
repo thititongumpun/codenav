@@ -1,3 +1,4 @@
+use crate::timestamp::{format_ts, Ts};
 use serde::Serialize;
 use serde_json::Value;
 use std::fmt;
@@ -35,15 +36,43 @@ pub enum Level {
 
 impl Level {
     pub fn parse_str(s: &str) -> Option<Level> {
-        match s.trim().to_ascii_uppercase().as_str() {
-            "F" | "FATAL" | "CRITICAL" | "CRIT" | "PANIC" | "EMERG" | "ALERT" | "A" => {
-                Some(Level::Fatal)
-            }
-            "E" | "ERR" | "ERROR" | "SEVERE" => Some(Level::Error),
-            "W" | "WARN" | "WARNING" => Some(Level::Warn),
-            "I" | "INFO" | "NOTICE" => Some(Level::Info),
-            "D" | "DEBUG" => Some(Level::Debug),
-            "T" | "TRACE" | "V" | "VERBOSE" => Some(Level::Trace),
+        let s = s.trim();
+        match s.to_ascii_uppercase().as_str() {
+            "F" | "A" => Some(Level::Fatal),
+            "E" => Some(Level::Error),
+            "W" => Some(Level::Warn),
+            "I" => Some(Level::Info),
+            "D" => Some(Level::Debug),
+            "T" | "V" => Some(Level::Trace),
+            _ => Level::from_word(s),
+        }
+    }
+
+    /// Level names used by common loggers, any case. Single letters are not words.
+    pub fn from_word(s: &str) -> Option<Level> {
+        if !(3..=13).contains(&s.len()) {
+            return None;
+        }
+        match s.to_ascii_uppercase().as_str() {
+            "FATAL" | "FATA" | "FTL" | "CRITICAL" | "CRIT" | "PANIC" | "DPANIC" | "EMERG"
+            | "EMERGENCY" | "ALERT" => Some(Level::Fatal),
+            "ERROR" | "ERR" | "ERRO" | "SEVERE" | "FAIL" => Some(Level::Error),
+            "WARN" | "WARNING" | "WRN" => Some(Level::Warn),
+            "INFO" | "INF" | "NOTICE" | "INFORMATION" | "INFORMATIONAL" => Some(Level::Info),
+            "DEBUG" | "DEBU" | "DBG" | "DBUG" => Some(Level::Debug),
+            "TRACE" | "TRC" | "TRCE" | "VERBOSE" => Some(Level::Trace),
+            _ => None,
+        }
+    }
+
+    /// Syslog severity 0 (emergency) to 7 (debug).
+    pub fn from_syslog(sev: i64) -> Option<Level> {
+        match sev {
+            0..=2 => Some(Level::Fatal),
+            3 => Some(Level::Error),
+            4 => Some(Level::Warn),
+            5 | 6 => Some(Level::Info),
+            7 => Some(Level::Debug),
             _ => None,
         }
     }
@@ -130,6 +159,8 @@ pub struct Signal {
     pub kind: &'static str,
     pub signature: String,
     pub sample: String,
+    /// Set when the signature is `message + varying error text`: the part without the error.
+    pub group: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -148,6 +179,8 @@ pub enum RecordBody {
     Text {
         msg: String,
         raw: String,
+        /// Fields found inside the line: logfmt pairs or a JSON object after a transport prefix.
+        attrs: Option<Value>,
     },
 }
 
@@ -157,10 +190,11 @@ pub struct Record {
     pub index: u64,
     pub sep: char,
     pub raw_bytes: usize,
-    pub ts_ms: Option<i64>,
-    pub ts_has_year: bool,
+    pub ts: Option<Ts>,
     pub ts_field: Option<String>,
     pub level: Level,
+    /// Physical lines from the first to the last one of this record.
+    pub lines: u64,
     pub body: RecordBody,
     pub signal: Option<Signal>,
 }
@@ -168,6 +202,34 @@ pub struct Record {
 impl Record {
     pub fn handle(&self) -> String {
         ParsedHandle::format_handle(&self.stream, self.sep, self.index)
+    }
+
+    /// Structured fields of the record, whatever the line looked like on disk.
+    pub fn fields(&self) -> Option<&Value> {
+        match &self.body {
+            RecordBody::Json { value, .. } => Some(value),
+            RecordBody::Text { attrs, .. } => attrs.as_ref(),
+            RecordBody::Logcat { .. } => None,
+        }
+    }
+
+    /// ` <time>` to print before the record, or nothing when the printed record already shows it.
+    pub fn ts_tag(&self, shown_fields: Option<&[String]>) -> String {
+        let Some(ts) = self.ts else {
+            return String::new();
+        };
+        let visible = match (&self.body, &self.ts_field) {
+            (RecordBody::Json { value, .. }, Some(f)) => {
+                value.get(f).is_some_and(Value::is_string)
+                    && shown_fields.map_or(true, |fields| fields.contains(f))
+            }
+            _ => true,
+        };
+        if visible {
+            String::new()
+        } else {
+            format!(" {}", format_ts(ts))
+        }
     }
 
     pub fn text_for_search(&self) -> String {
@@ -181,10 +243,8 @@ impl Record {
     pub fn get_field_str(&self, field: &str) -> Option<String> {
         match field {
             "level" | "lvl" => {
-                if let RecordBody::Json { value, .. } = &self.body {
-                    if let Some(v) = lookup_dot_path(value, field) {
-                        return Some(value_to_compact_str(v));
-                    }
+                if let Some(v) = self.fields().and_then(|v| lookup_dot_path(v, field)) {
+                    return Some(value_to_compact_str(v));
                 }
                 if self.level != Level::Unknown {
                     return Some(self.level.as_name().to_string());
@@ -205,17 +265,29 @@ impl Record {
                     "msg" | "message" => Some(msg.clone()),
                     _ => None,
                 },
-                RecordBody::Text { msg, raw } => match field {
-                    "msg" | "message" => Some(msg.clone()),
-                    "raw" | "line" => Some(raw.clone()),
-                    _ => None,
-                },
+                RecordBody::Text { msg, raw, attrs } => {
+                    if let Some(v) = attrs.as_ref().and_then(|a| lookup_dot_path(a, field)) {
+                        return Some(value_to_compact_str(v));
+                    }
+                    match field {
+                        "msg" | "message" => Some(msg.clone()),
+                        "raw" | "line" => Some(raw.clone()),
+                        _ => None,
+                    }
+                }
             },
         }
     }
 }
 
 pub fn lookup_dot_path<'a>(val: &'a Value, path: &str) -> Option<&'a Value> {
+    // Flat dotted keys (`"log.level": …`) win over nesting
+    if let Some(v) = val.get(path) {
+        return Some(v);
+    }
+    if val.is_object() && !path.contains('.') {
+        return None;
+    }
     let mut cur = val;
     for part in path.split('.') {
         match cur {
@@ -246,132 +318,93 @@ pub fn value_to_compact_str(v: &Value) -> String {
 pub struct SkippedCounts {
     pub dup: usize,
     pub binary: usize,
+    /// Credential files (`.env`, `id_rsa`, …): never opened
+    pub secret: usize,
     pub corrupt: usize,
     pub partial: usize,
 }
 
-/// Formats stream names and handles relative to the user's input root(s) so long
-/// absolute paths aren't repeated on every line inside the 4 KB budget.
+/// Formats stream names and handles so long absolute paths aren't repeated on every line
+/// inside the 4 KB budget. Short relative paths are printed as typed, so their handles work
+/// in `show` as they are; anything else is relative to `base` (see `resolve`).
 #[derive(Debug, Clone)]
 pub struct DisplayRoot {
-    single_file: bool,
-    base_prefix: Option<PathBuf>,
+    base: Option<PathBuf>,
+    /// Directories of the given paths
+    dirs: Vec<PathBuf>,
 }
 
 impl DisplayRoot {
     pub fn from_paths(paths: &[String]) -> Self {
-        let non_stdin: Vec<&str> = paths
+        let files: Vec<&Path> = paths.iter().filter(|p| *p != "-").map(Path::new).collect();
+        let short = |p: &&Path| {
+            let max = if p.is_dir() { 24 } else { 40 };
+            p.is_relative() && p.as_os_str().len() <= max
+        };
+        let dirs: Vec<PathBuf> = files
             .iter()
-            .map(String::as_str)
-            .filter(|p| *p != "-")
-            .collect();
-        if non_stdin.is_empty() {
-            return Self {
-                single_file: false,
-                base_prefix: None,
-            };
-        }
-        if non_stdin.len() == 1 {
-            let p = Path::new(non_stdin[0]);
-            if p.is_dir() {
-                return Self {
-                    single_file: false,
-                    base_prefix: Some(p.to_path_buf()),
-                };
-            }
-            return Self {
-                single_file: true,
-                base_prefix: p
-                    .parent()
-                    .filter(|par| !par.as_os_str().is_empty())
-                    .map(Path::to_path_buf),
-            };
-        }
-
-        let dirs: Vec<PathBuf> = non_stdin
-            .iter()
-            .map(|raw| {
-                let p = Path::new(raw);
+            .map(|p| {
                 if p.is_dir() {
                     p.to_path_buf()
                 } else {
-                    p.parent().unwrap_or_else(|| Path::new("")).to_path_buf()
+                    p.parent().unwrap_or(Path::new("")).to_path_buf()
                 }
             })
             .collect();
-        let common = common_path_prefix(&dirs).filter(|c| {
-            let mut comps = c.components();
-            match comps.next() {
-                None => false,
-                Some(Component::RootDir) | Some(Component::Prefix(_)) => comps.next().is_some(),
-                Some(_) => true,
-            }
-        });
-        Self {
-            single_file: false,
-            base_prefix: common,
+        if files.iter().all(short) {
+            return Self { base: None, dirs };
         }
+        // A shared `/` is not worth a base
+        let base = common_path_prefix(&dirs).filter(|c| c.parent().is_some());
+        Self { base, dirs }
+    }
+
+    /// The directory printed handles are relative to, when they were shortened.
+    pub fn base(&self) -> Option<&Path> {
+        self.base.as_deref()
     }
 
     pub fn format_stream(&self, stream: &str) -> String {
-        if stream == "<stdin>" {
-            return stream.to_string();
-        }
-        let (file_part, archive_suffix) = match stream.find('!') {
-            Some(pos) => (&stream[..pos], &stream[pos..]),
-            None => (stream, ""),
-        };
-
-        let rel_file = if self.single_file {
-            Path::new(file_part)
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_else(|| file_part.to_string())
-        } else if let Some(ref base) = self.base_prefix {
-            if let Ok(stripped) = Path::new(file_part).strip_prefix(base) {
-                let s = stripped.to_string_lossy();
-                if s.is_empty() {
-                    Path::new(file_part)
-                        .file_name()
-                        .map(|n| n.to_string_lossy().into_owned())
-                        .unwrap_or_else(|| file_part.to_string())
-                } else {
-                    s.into_owned()
-                }
-            } else {
-                file_part.to_string()
-            }
-        } else {
-            file_part.to_string()
-        };
-
-        if archive_suffix.is_empty() {
-            rel_file
-        } else {
-            format!("{rel_file}{archive_suffix}")
-        }
+        let (file, member) = stream.split_at(stream.find('!').unwrap_or(stream.len()));
+        let shown = self
+            .base
+            .as_ref()
+            .and_then(|base| Path::new(file).strip_prefix(base).ok())
+            .filter(|rel| !rel.as_os_str().is_empty())
+            .map(|rel| rel.to_string_lossy().into_owned())
+            .unwrap_or_else(|| file.strip_prefix("./").unwrap_or(file).to_string());
+        shown + member
     }
 
     pub fn format_handle(&self, stream: &str, sep: char, index: u64) -> String {
-        let rel = self.format_stream(stream);
-        ParsedHandle::format_handle(&rel, sep, index)
+        ParsedHandle::format_handle(&self.format_stream(stream), sep, index)
     }
 
-    pub fn format_corrupt(&self, raw: &str) -> String {
-        if let Some(ref base) = self.base_prefix {
-            let base_str = base.to_string_lossy();
-            let trimmed = base_str.trim_end_matches(['/', '\\']);
-            if !trimmed.is_empty() {
-                if let Some(rest) = raw.strip_prefix(trimmed) {
-                    if let Some(after_sep) =
-                        rest.strip_prefix('/').or_else(|| rest.strip_prefix('\\'))
-                    {
-                        return after_sep.to_string();
-                    }
-                }
-            }
+    /// Turn a printed stream name back into a path that can be opened.
+    pub fn resolve(&self, stream: &str) -> String {
+        let (file, member) = stream.split_at(stream.find('!').unwrap_or(stream.len()));
+        if self.base.is_none() && Path::new(file).exists() {
+            return stream.to_string();
         }
-        raw.to_string()
+        self.base
+            .iter()
+            .chain(&self.dirs)
+            .map(|dir| dir.join(file))
+            .find(|p| p.exists())
+            .map_or_else(
+                || stream.to_string(),
+                |p| p.to_string_lossy().into_owned() + member,
+            )
+    }
+}
+
+/// Quote a word for a copy-pasteable shell command.
+pub fn shell_quote(s: &str) -> String {
+    let safe = |c: char| c.is_alphanumeric() || "-_./:#=@%+,".contains(c);
+    if !s.is_empty() && s.chars().all(safe) {
+        s.to_string()
+    } else {
+        format!("'{}'", s.replace('\'', "'\\''"))
     }
 }
 

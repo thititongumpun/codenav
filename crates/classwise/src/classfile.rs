@@ -8,8 +8,11 @@ pub const ACC_PRIVATE: u16 = 0x0002;
 pub const ACC_PROTECTED: u16 = 0x0004;
 pub const ACC_STATIC: u16 = 0x0008;
 pub const ACC_FINAL: u16 = 0x0010;
+/// Methods only; on a field this bit means volatile.
+pub const ACC_BRIDGE: u16 = 0x0040;
 pub const ACC_ABSTRACT: u16 = 0x0400;
 pub const ACC_INTERFACE: u16 = 0x0200;
+pub const ACC_SYNTHETIC: u16 = 0x1000;
 pub const ACC_ENUM: u16 = 0x4000;
 pub const ACC_ANNOTATION: u16 = 0x2000;
 
@@ -41,10 +44,12 @@ pub enum CpEntry {
     Methodref(u16, u16),
     InterfaceMethodref(u16, u16),
     NameAndType(u16, u16),
-    MethodHandle,
+    /// Constant pool index of the method or field it points to
+    MethodHandle(u16),
     MethodType,
     Dynamic,
-    InvokeDynamic,
+    /// NameAndType index
+    InvokeDynamic(u16),
     Module,
     Package,
 }
@@ -66,6 +71,30 @@ pub enum AnnotationValue {
     Array(Vec<AnnotationValue>),
 }
 
+impl AnnotationValue {
+    fn shown(&self, name: &str) -> String {
+        match self {
+            AnnotationValue::String(s) => {
+                format!("\"{}\"", redact::value(name, s, redact::Style::Log))
+            }
+            AnnotationValue::Array(items) => {
+                // {"--token", "x"}, {"POSTGRES_PASSWORD", "x"}, @BasicAuth({"user", "x"})
+                let label = |i: usize| match items.get(i.wrapping_sub(1)) {
+                    Some(AnnotationValue::String(s)) if !s.contains('=') && redact::is_secret_key(s) => s.as_str(),
+                    _ => name,
+                };
+                let login = name.to_ascii_lowercase().contains("auth") && items.len() == 2;
+                let label = |i: usize| if login && i == 1 { "password" } else { label(i) };
+                let shown = items.iter().enumerate().map(|(i, v)| v.shown(label(i)));
+                let items: Vec<String> = shown.collect();
+                format!("[{}]", items.join(", "))
+            }
+            AnnotationValue::Annotation(_) | AnnotationValue::Enum { .. } => self.to_string(),
+            other => redact::value(name, &other.to_string(), redact::Style::Log).into_owned(),
+        }
+    }
+}
+
 impl fmt::Display for AnnotationValue {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -83,7 +112,7 @@ impl fmt::Display for AnnotationValue {
             AnnotationValue::Long(v) => write!(f, "{v}L"),
             AnnotationValue::Short(v) => write!(f, "{v}"),
             AnnotationValue::Boolean(v) => write!(f, "{v}"),
-            AnnotationValue::String(v) => write!(f, "\"{v}\""),
+            AnnotationValue::String(_) | AnnotationValue::Array(_) => f.write_str(&self.shown("")),
             AnnotationValue::Enum {
                 type_name,
                 const_name,
@@ -94,16 +123,6 @@ impl fmt::Display for AnnotationValue {
             }
             AnnotationValue::Class(desc) => write!(f, "{}.class", descriptor_to_dotted(desc)),
             AnnotationValue::Annotation(ann) => write!(f, "{ann}"),
-            AnnotationValue::Array(items) => {
-                write!(f, "[")?;
-                for (i, item) in items.iter().enumerate() {
-                    if i > 0 {
-                        write!(f, ", ")?;
-                    }
-                    write!(f, "{item}")?;
-                }
-                write!(f, "]")
-            }
         }
     }
 }
@@ -125,11 +144,34 @@ impl Annotation {
         if self.values.is_empty() {
             return String::new();
         }
-        self.values
+        self.shown_values()
             .iter()
             .map(|(k, v)| format!("{k}={v}"))
             .collect::<Vec<_>>()
             .join(", ")
+    }
+
+    /// The values as printed, with secrets masked: `@Property(name="db.password", value="x")`.
+    pub fn shown_values(&self) -> Vec<(String, String)> {
+        let named = self.values.iter().find_map(|(k, v)| match v {
+            AnnotationValue::String(s) if redact::is_name_field(k) && redact::is_secret_key(s) => {
+                Some(s.as_str())
+            }
+            _ => None,
+        });
+        // @Password("x"), @Encrypt(key="x")
+        let kind = self.simple_name();
+        let below = format!("{kind}.key");
+        let name = |k: &str| match named {
+            Some(n) if redact::is_value_field(k) => n.to_string(),
+            None if matches!(k, "value" | "key") && redact::is_secret_key(kind) => kind.to_string(),
+            None if matches!(k, "value" | "key") && redact::is_secret_key(&below) => below.clone(),
+            _ => k.to_string(),
+        };
+        self.values
+            .iter()
+            .map(|(k, v)| (k.clone(), v.shown(&name(k))))
+            .collect()
     }
 }
 
@@ -204,6 +246,10 @@ pub struct ClassFile {
     pub annotations: Vec<Annotation>,
     pub fields: Vec<FieldInfo>,
     pub methods: Vec<MethodInfo>,
+    /// `(owner, name, descriptor)` of `Foo::bar` targets with the searched method name
+    pub method_refs: Vec<(String, String, String)>,
+    /// Types that `invokedynamic` sites return, i.e. the interfaces of lambdas (and `String`)
+    pub lambda_types: Vec<String>,
 }
 
 impl ClassFile {
@@ -759,8 +805,8 @@ pub fn parse_class_with_mode(bytes: &[u8], mode: ParseMode<'_>) -> Result<ClassF
                 cp[i] = CpEntry::NameAndType(r.read_u16()?, r.read_u16()?);
             }
             15 => {
-                r.skip(3)?;
-                cp[i] = CpEntry::MethodHandle;
+                r.skip(1)?;
+                cp[i] = CpEntry::MethodHandle(r.read_u16()?);
             }
             16 => {
                 r.skip(2)?;
@@ -771,8 +817,8 @@ pub fn parse_class_with_mode(bytes: &[u8], mode: ParseMode<'_>) -> Result<ClassF
                 cp[i] = CpEntry::Dynamic;
             }
             18 => {
-                r.skip(4)?;
-                cp[i] = CpEntry::InvokeDynamic;
+                r.skip(2)?;
+                cp[i] = CpEntry::InvokeDynamic(r.read_u16()?);
             }
             19 => {
                 r.skip(2)?;
@@ -836,6 +882,26 @@ pub fn parse_class_with_mode(bytes: &[u8], mode: ParseMode<'_>) -> Result<ClassF
             .any(|e| matches!(e, CpEntry::Utf8(s) if s == method_name)),
     };
 
+    let mut method_refs = Vec::new();
+    if let ParseMode::Callers { method_name } = mode {
+        for e in cp.iter().filter(|_| should_parse_code) {
+            let CpEntry::MethodHandle(target) = e else { continue };
+            if !matches!(cp.get(*target as usize), Some(CpEntry::Fieldref(..))) {
+                method_refs.extend(cp_member_ref(&cp, *target).filter(|(_, n, _)| n == method_name));
+            }
+        }
+    }
+    let mut lambda_types: Vec<String> = Vec::new();
+    for e in cp.iter().filter(|_| mode == ParseMode::MetadataOnly) {
+        let CpEntry::InvokeDynamic(nat) = e else { continue };
+        let Some(CpEntry::NameAndType(_, desc)) = cp.get(*nat as usize) else { continue };
+        let Some(CpEntry::Utf8(desc)) = cp.get(*desc as usize) else { continue };
+        let returned = desc.rsplit_once(")L").and_then(|(_, t)| t.strip_suffix(';'));
+        if let Some(t) = returned.filter(|t| !lambda_types.iter().any(|seen| seen == t)) {
+            lambda_types.push(t.to_string());
+        }
+    }
+
     let methods_count = r.read_u16()? as usize;
     let mut methods = Vec::with_capacity(methods_count);
     for _ in 0..methods_count {
@@ -896,6 +962,8 @@ pub fn parse_class_with_mode(bytes: &[u8], mode: ParseMode<'_>) -> Result<ClassF
         annotations,
         fields,
         methods,
+        method_refs,
+        lambda_types,
     })
 }
 
@@ -916,6 +984,9 @@ pub fn format_access_flags(flags: u16) -> String {
     }
     if flags & ACC_FINAL != 0 {
         out.push("final");
+    }
+    if flags & ACC_SYNTHETIC != 0 {
+        out.push("synthetic");
     }
     if flags & ACC_ANNOTATION != 0 {
         out.push("@interface");

@@ -40,7 +40,8 @@ pub fn fit_json_to_budget(
     trim_order: &[&str],
 ) -> String {
     let serialized = serde_json::to_string(&Value::Object(obj.clone())).unwrap_or_default();
-    let Some(budget) = budget_bytes else {
+    // One byte for the newline that is printed after it
+    let Some(budget) = budget_bytes.map(|b| b.saturating_sub(1)) else {
         return serialized;
     };
     if serialized.len() <= budget {
@@ -97,10 +98,8 @@ pub fn fit_json_to_budget(
         if minimal.len() <= budget {
             return minimal;
         }
-        if budget >= 2 {
-            return "{}".to_string();
-        }
-        return String::new();
+        // No JSON is shorter than this, whatever the budget
+        return "{}".to_string();
     }
 
     cur

@@ -1,7 +1,11 @@
 pub mod engine;
+mod expr;
 pub mod extract;
 pub mod format;
 pub mod indirection;
+pub mod lex;
 pub mod model;
+mod mounts;
 pub mod normalize;
+pub mod sql;
 pub mod walker;

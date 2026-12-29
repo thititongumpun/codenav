@@ -2,14 +2,14 @@ use crate::archive::stream_single_spec;
 use crate::budget::{fit_json_to_budget, truncate_utf8_with_footer};
 use crate::cli::{GlobalOpts, ShowArgs};
 use crate::debloat::{debloat_json, debloat_text};
-use crate::model::{lookup_dot_path, Level, ParsedHandle, Record, RecordBody};
-use crate::redact::{redact_json_value, redact_str, RedactConfig};
-use crate::timestamp::format_ts_ms;
+use crate::model::{lookup_dot_path, DisplayRoot, Level, ParsedHandle, Record, RecordBody};
+use crate::redact::{mask_record, redact_json_value, redact_named, redact_str, RedactConfig};
+use crate::timestamp::format_ts;
 use serde_json::{json, Value};
 use std::ops::ControlFlow;
 
 pub fn run_show(args: &ShowArgs, global: &GlobalOpts) -> Result<String, (i32, String)> {
-    let parsed = ParsedHandle::parse(&args.handle).ok_or_else(|| {
+    let mut parsed = ParsedHandle::parse(&args.handle).ok_or_else(|| {
         (
             2,
             format!(
@@ -19,44 +19,52 @@ pub fn run_show(args: &ShowArgs, global: &GlobalOpts) -> Result<String, (i32, St
         )
     })?;
 
-    let lo = parsed.index.saturating_sub(args.around as u64).max(1);
-    let hi = parsed.index.saturating_add(args.around as u64);
-
-    let mut collected: Vec<Record> = Vec::new();
-    let mut target_found = false;
-
-    stream_single_spec(&parsed.stream, global.full, |rec| {
-        let idx = rec.index;
-        if idx >= lo && idx <= hi {
-            if idx == parsed.index {
-                target_found = true;
-            }
-            collected.push(rec);
-        }
-        if idx >= hi {
-            return ControlFlow::Break(());
-        }
-        ControlFlow::Continue(())
-    })
-    .map_err(|e| (2, e))?;
-
-    if !target_found {
-        return Err((
-            2,
-            format!(
-                "record {} not found in {}",
-                args.handle, parsed.stream
-            ),
-        ));
+    if !args.paths.is_empty() {
+        parsed.stream = DisplayRoot::from_paths(&args.paths).resolve(&parsed.stream);
     }
 
-    let redact_cfg = RedactConfig::from_flags(global.no_redact, global.redact_pii);
+    // A file can hold JSON rows (`#n`) and text lines (`:n`). The written kind comes first;
+    // `rows.json:5` still opens `rows.json#5` when there is no line 5.
+    let other = if parsed.sep == ':' { '#' } else { ':' };
+    let mut found = None;
+    for sep in [parsed.sep, other] {
+        found = collect_around(&parsed.stream, sep, parsed.index, args.around, global.full)
+            .map_err(|e| {
+                let hint = if e.starts_with("path not found") && args.paths.is_empty() {
+                    format!(
+                        " (handles are relative to the path given to map/q: lognav show {} <that path>)",
+                        args.handle
+                    )
+                } else {
+                    String::new()
+                };
+                (2, e + &hint)
+            })?;
+        if found.is_some() {
+            parsed.sep = sep;
+            break;
+        }
+    }
+    let Some((index, collected)) = found else {
+        return Err((
+            2,
+            format!("record {} not found in {}", args.handle, parsed.stream),
+        ));
+    };
+    parsed.index = index;
+
+    let redact_cfg = RedactConfig::from_flags(global.no_redact, global.redact_pii)?;
+    let collected: Vec<Record> = collected
+        .into_iter()
+        .map(|r| mask_record(r, redact_cfg))
+        .collect();
 
     // Inspect a single field in full (useful for shrunk fat fields)
     if let Some(ref field_name) = args.field {
         let target = collected
             .iter()
-            .find(|r| r.index == parsed.index)
+            .filter(|r| r.index == parsed.index)
+            .max_by_key(|r| r.level)
             .expect("target exists");
         return render_single_field(target, field_name, redact_cfg, global);
     }
@@ -78,6 +86,51 @@ pub fn run_show(args: &ShowArgs, global: &GlobalOpts) -> Result<String, (i32, St
         redact_cfg,
         global,
     ))
+}
+
+/// The record at `index` and its neighbours of the same kind, with the index it really has:
+/// `path:line` from grep may point inside a stack trace, which belongs to the record above it.
+fn collect_around(
+    stream: &str,
+    sep: char,
+    index: u64,
+    around: usize,
+    full: bool,
+) -> Result<Option<(u64, Vec<Record>)>, String> {
+    let lo = index.saturating_sub(around as u64).max(1);
+    let hi = index.saturating_add(around as u64);
+    let mut collected: Vec<Record> = Vec::new();
+    let mut before: Option<Record> = None;
+
+    stream_single_spec(stream, full, |rec| {
+        if rec.sep != sep {
+            return ControlFlow::Continue(());
+        }
+        // One physical line can hold several records (`\r` progress bars)
+        if rec.index > hi {
+            return ControlFlow::Break(());
+        }
+        if rec.index >= lo {
+            collected.push(rec);
+        } else {
+            before = Some(rec);
+        }
+        ControlFlow::Continue(())
+    })?;
+
+    if collected.iter().any(|r| r.index == index) {
+        return Ok(Some((index, collected)));
+    }
+    let inner = collected.iter().rposition(|r| r.index < index);
+    let inner = inner.map(|i| collected[i].clone()).or(before);
+    let Some(rec) = inner.filter(|r| sep == ':' && r.index + r.lines > index) else {
+        return Ok(None);
+    };
+    let at = rec.index;
+    if !collected.iter().any(|r| r.index == at) {
+        collected.insert(0, rec);
+    }
+    Ok(Some((at, collected)))
 }
 
 fn render_single_field(
@@ -102,25 +155,20 @@ fn render_single_field(
             "raw" => Some(Value::String(raw.clone())),
             _ => None,
         },
-        RecordBody::Text { msg, raw } => match field {
-            "msg" | "message" => Some(Value::String(msg.clone())),
-            "raw" | "line" => Some(Value::String(raw.clone())),
-            _ => None,
-        },
+        RecordBody::Text { msg, raw, attrs } => {
+            let attr = attrs.as_ref().and_then(|a| lookup_dot_path(a, field));
+            attr.cloned().or(match field {
+                "msg" | "message" => Some(Value::String(msg.clone())),
+                "raw" | "line" => Some(Value::String(raw.clone())),
+                _ => None,
+            })
+        }
     };
 
-    let mut val = field_val.ok_or_else(|| {
-        (
-            2,
-            format!("field '{field}' not found on {}", rec.handle()),
-        )
-    })?;
+    let mut val =
+        field_val.ok_or_else(|| (2, format!("field '{field}' not found on {}", rec.handle())))?;
 
-    if crate::redact::is_secret_key(field) && redact_cfg.redact_secrets {
-        val = Value::String("<redacted>".to_string());
-    } else {
-        redact_json_value(&mut val, redact_cfg);
-    }
+    redact_named(field, &mut val, redact_cfg, &mut Vec::new());
 
     if global.json {
         let mut root = serde_json::Map::new();
@@ -134,7 +182,11 @@ fn render_single_field(
         Value::String(s) => s.clone(),
         other => serde_json::to_string_pretty(other).unwrap_or_else(|_| other.to_string()),
     };
-    let out = format!("{} .{field} ({}B)\n{rendered}\n", rec.handle(), rendered.len());
+    let out = format!(
+        "{} .{field} ({}B)\n{rendered}\n",
+        rec.handle(),
+        rendered.len()
+    );
     if let Some(max_b) = global.effective_budget() {
         if out.len() > max_b {
             return Ok(truncate_utf8_with_footer(
@@ -167,10 +219,7 @@ fn render_show_text(
         } else {
             ""
         };
-        let ts_tag = rec
-            .ts_ms
-            .map(|ms| format!(" {}", format_ts_ms(ms, rec.ts_has_year)))
-            .unwrap_or_default();
+        let ts_tag = rec.ts_tag(None);
         let lvl_tag = if rec.level != Level::Unknown {
             format!(" [{}]", rec.level.as_short())
         } else {
@@ -241,8 +290,8 @@ fn render_show_json(
         let mut obj = serde_json::Map::new();
         obj.insert("handle".to_string(), json!(rec.handle()));
         obj.insert("target".to_string(), json!(rec.index == parsed.index));
-        if let Some(ms) = rec.ts_ms {
-            obj.insert("ts".to_string(), json!(format_ts_ms(ms, rec.ts_has_year)));
+        if let Some(ts) = rec.ts {
+            obj.insert("ts".to_string(), json!(format_ts(ts)));
         }
         if rec.level != Level::Unknown {
             obj.insert("level".to_string(), json!(rec.level.as_name()));
@@ -253,7 +302,8 @@ fn render_show_json(
 
     let mut root = serde_json::Map::new();
     if around == 0 {
-        if let Some(rec) = records.iter().find(|r| r.index == parsed.index) {
+        let target = records.iter().filter(|r| r.index == parsed.index);
+        if let Some(rec) = target.max_by_key(|r| r.level) {
             if let Value::Object(map) = to_val(rec) {
                 root = map;
             }

@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime};
 
 use ignore::WalkBuilder;
@@ -43,6 +44,26 @@ pub struct WorkspaceIndex {
     pub scan_ms: u64,
     pub jar_files_scanned: usize,
     pub parse_errors: usize,
+    /// (what it is, path) for input that may hold classes but was not read.
+    pub not_scanned: Vec<(&'static str, String)>,
+}
+
+/// Splits `x.jar!/META-INF/versions/9/p/A.class` into the base entry's location and release 9.
+/// Locations outside a versioned folder are release 0.
+pub fn split_release(location: &str) -> (String, u32) {
+    const VERSIONS: &str = "META-INF/versions/";
+    let split = location.split_once(VERSIONS).and_then(|(before, rest)| {
+        let (release, entry) = rest.split_once('/')?;
+        Some((format!("{before}{entry}"), release.parse().ok()?))
+    });
+    split.unwrap_or_else(|| (location.to_string(), 0))
+}
+
+fn relative(root: &Path, path: &Path) -> String {
+    path.strip_prefix(root)
+        .unwrap_or(path)
+        .to_string_lossy()
+        .replace('\\', "/")
 }
 
 pub fn should_skip_jar(path: &Path) -> bool {
@@ -70,45 +91,62 @@ pub fn load_workspace(
     // Map: filename (e.g. `OrderService.java`) -> Vec<(normalized_rel_path, mtime)>
     let mut java_by_name: HashMap<String, Vec<(String, Option<SystemTime>)>> = HashMap::new();
 
+    let mut not_scanned: Vec<(&'static str, String)> = Vec::new();
+    let skipped_modules: Arc<Mutex<Vec<PathBuf>>> = Arc::default();
+    let skipped = Arc::clone(&skipped_modules);
+
     let walker = WalkBuilder::new(root)
         .standard_filters(false)
         .hidden(false)
-        .filter_entry(|entry| {
+        .filter_entry(move |entry| {
             if entry.depth() == 0 {
                 return true;
             }
             if entry.file_type().map(|ft| ft.is_dir()).unwrap_or(false) {
                 let name = entry.file_name().to_str().unwrap_or("");
+                if name == "node_modules" {
+                    if let Ok(mut paths) = skipped.lock() {
+                        paths.push(entry.path().to_path_buf());
+                    }
+                }
                 return !SKIP_DIRS.contains(&name);
             }
             true
         })
         .build();
 
-    for entry in walker.flatten() {
+    let mut unreadable = 0usize;
+    for entry in walker {
+        let Ok(entry) = entry else {
+            unreadable += 1;
+            continue;
+        };
+        let path = entry.path();
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        if entry.path_is_symlink() && entry.depth() > 0 {
+            if path.is_dir() || matches!(ext.as_str(), "class" | "jar" | "war" | "ear") {
+                not_scanned.push(("symlink(s)", relative(root, path)));
+            }
+            continue;
+        }
         if !entry.file_type().map(|ft| ft.is_file()).unwrap_or(false) {
             continue;
         }
-        let path = entry.path();
-        let ext = match path.extension().and_then(|e| e.to_str()) {
-            Some(e) => e.to_ascii_lowercase(),
-            None => continue,
-        };
         match ext.as_str() {
             "class" => {
                 let mtime = entry.metadata().ok().and_then(|m| m.modified().ok());
                 class_entries.push((path.to_path_buf(), mtime));
             }
-            "jar" if include_jars && !should_skip_jar(path) => {
+            "jar" | "war" | "ear" if include_jars && !should_skip_jar(path) => {
                 jar_paths.push(path.to_path_buf());
             }
             "java" => {
                 let mtime = entry.metadata().ok().and_then(|m| m.modified().ok());
-                let rel = path
-                    .strip_prefix(root)
-                    .unwrap_or(path)
-                    .to_string_lossy()
-                    .replace('\\', "/");
+                let rel = relative(root, path);
                 if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
                     java_by_name
                         .entry(name.to_string())
@@ -122,14 +160,19 @@ pub fn load_workspace(
 
     let (mut classes, mut parse_errors) =
         parse_loose_classes(root, &class_entries, &java_by_name, mode);
+    parse_errors += unreadable;
+    if let Ok(paths) = skipped_modules.lock() {
+        not_scanned.extend(paths.iter().map(|p| ("node_modules folder(s)", relative(root, p))));
+    }
 
     let mut jar_files_scanned = 0usize;
     let mut total_jar_bytes = 0u64;
 
     if include_jars {
-        'jars: for jar_path in &jar_paths {
+        let mut unread_from = None;
+        'jars: for (jar_index, jar_path) in jar_paths.iter().enumerate() {
             if total_jar_bytes >= MAX_TOTAL_JAR_BYTES {
-                parse_errors += 1;
+                unread_from = Some(jar_index);
                 break;
             }
             let file = match File::open(jar_path) {
@@ -147,16 +190,12 @@ pub fn load_workspace(
                 }
             };
             jar_files_scanned += 1;
-            let jar_rel = jar_path
-                .strip_prefix(root)
-                .unwrap_or(jar_path)
-                .to_string_lossy()
-                .replace('\\', "/");
+            let jar_rel = relative(root, jar_path);
 
             for idx in 0..archive.len() {
                 let remaining = MAX_TOTAL_JAR_BYTES.saturating_sub(total_jar_bytes);
                 if remaining == 0 {
-                    parse_errors += 1;
+                    unread_from = Some(jar_index);
                     break 'jars;
                 }
                 let mut item = match archive.by_index(idx) {
@@ -167,6 +206,11 @@ pub fn load_workspace(
                     }
                 };
                 let name = item.name().to_string();
+                if (name.ends_with(".jar") || name.ends_with(".war"))
+                    && !should_skip_jar(Path::new(&name))
+                {
+                    not_scanned.push(("nested jar(s)", format!("{jar_rel}!/{name}")));
+                }
                 if !name.ends_with(".class") || name == "module-info.class" {
                     continue;
                 }
@@ -185,7 +229,7 @@ pub fn load_workspace(
                     continue;
                 }
                 if read_len > remaining {
-                    parse_errors += 1;
+                    unread_from = Some(jar_index);
                     break 'jars;
                 }
                 total_jar_bytes += read_len;
@@ -201,6 +245,11 @@ pub fn load_workspace(
                 }
             }
         }
+        if let Some(from) = unread_from {
+            not_scanned.extend(jar_paths[from..].iter().map(|p| {
+                ("jar(s) not fully read, 128 MB class limit reached", relative(root, p))
+            }));
+        }
     }
 
     classes.sort_by(|a, b| a.class.this_class.cmp(&b.class.this_class));
@@ -210,6 +259,7 @@ pub fn load_workspace(
         scan_ms: start.elapsed().as_millis() as u64,
         jar_files_scanned,
         parse_errors,
+        not_scanned,
     })
 }
 
@@ -287,13 +337,9 @@ fn parse_class_chunk(
                 continue;
             }
         };
+        let rel = relative(root, path);
         let (source_path, staleness) =
-            find_source_and_staleness(&cf, *class_mtime, java_by_name);
-        let rel = path
-            .strip_prefix(root)
-            .unwrap_or(path)
-            .to_string_lossy()
-            .replace('\\', "/");
+            find_source_and_staleness(root, &rel, &cf, *class_mtime, java_by_name);
         classes.push(LoadedClass {
             class: cf,
             location: rel,
@@ -305,7 +351,32 @@ fn parse_class_chunk(
     (classes, errors)
 }
 
+/// The package a `.java` file declares, slashed; empty for the default package.
+fn java_package(path: &Path) -> Option<String> {
+    let bytes = std::fs::read(path).ok()?;
+    let text = String::from_utf8_lossy(&bytes);
+    let mut rest = text.trim_start_matches('\u{feff}').trim_start();
+    // Comments (a licence header) and annotations may stand before the declaration
+    while let Some(after) = if rest.starts_with("/*") {
+        rest.split_once("*/")
+    } else if rest.starts_with("//") || rest.starts_with('@') {
+        rest.split_once('\n')
+    } else {
+        None
+    } {
+        rest = after.1.trim_start();
+    }
+    let declared = rest
+        .strip_prefix("package")
+        .filter(|r| r.starts_with(char::is_whitespace))
+        .and_then(|r| r.split(';').next())
+        .unwrap_or_default();
+    Some(declared.trim().replace('.', "/"))
+}
+
 fn find_source_and_staleness(
+    root: &Path,
+    class_rel: &str,
     cf: &ClassFile,
     class_mtime: Option<SystemTime>,
     java_by_name: &HashMap<String, Vec<(String, Option<SystemTime>)>>,
@@ -321,38 +392,45 @@ fn find_source_and_staleness(
         None => return (None, Staleness::Unknown),
     };
 
-    let pkg_prefix = cf
-        .this_class
-        .rsplit_once('/')
-        .map(|(pkg, _)| format!("{pkg}/{sf}"))
-        .unwrap_or_else(|| sf.clone());
-    let pkg_suffix = format!("/{pkg_prefix}");
+    let package = cf.this_class.rsplit_once('/').map_or("", |(pkg, _)| pkg);
+    let pkg_path = format!("{package}/{sf}");
+    let pkg_suffix = format!("/{pkg_path}");
 
-    let matched = candidates
+    let mut matched: Vec<_> = candidates
         .iter()
-        .find(|(rel, _)| rel == &pkg_prefix || rel.ends_with(&pkg_suffix))
-        .or_else(|| {
-            if candidates.len() == 1 {
-                Some(&candidates[0])
-            } else {
-                None
-            }
-        });
-
-    match matched {
-        Some((rel, java_mtime)) => {
-            let staleness = match (*java_mtime, class_mtime) {
-                (Some(jm), Some(cm)) => {
-                    if jm > cm {
-                        Staleness::Stale
-                    } else {
-                        Staleness::Fresh
-                    }
-                }
-                _ => Staleness::Unknown,
-            };
-            (Some(rel.clone()), staleness)
-        }
-        None => (None, Staleness::Unknown),
+        .filter(|(rel, _)| !package.is_empty() && (rel == &pkg_path || rel.ends_with(&pkg_suffix)))
+        .collect();
+    if matched.is_empty() {
+        // The folder does not name the package, so only the file itself can confirm it.
+        matched = candidates
+            .iter()
+            .filter(|(rel, _)| java_package(&root.join(rel)).as_deref() == Some(package))
+            .collect();
     }
+
+    // Modules can hold the same class: take the source nearest to the .class, or none on a tie.
+    let shared_folders = |rel: &str| {
+        rel.split('/')
+            .zip(class_rel.split('/'))
+            .take_while(|(a, b)| a == b)
+            .count()
+    };
+    let nearest = matched.iter().map(|(rel, _)| shared_folders(rel)).max();
+    matched.retain(|(rel, _)| Some(shared_folders(rel)) == nearest);
+
+    let states: Vec<Staleness> = matched
+        .iter()
+        .map(|(_, java_mtime)| match (*java_mtime, class_mtime) {
+            (Some(jm), Some(cm)) if jm > cm => Staleness::Stale,
+            (Some(_), Some(_)) => Staleness::Fresh,
+            _ => Staleness::Unknown,
+        })
+        .collect();
+    // On a tie the path stays open, but the state is known when all candidates agree.
+    let agreed = states.first().filter(|first| states.iter().all(|s| s == *first));
+    let path = match matched[..] {
+        [(rel, _)] => Some(rel.clone()),
+        _ => None,
+    };
+    (path, agreed.copied().unwrap_or(Staleness::Unknown))
 }

@@ -132,6 +132,9 @@ pub struct Hit {
     pub snippet: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub via: Option<String>,
+    /// `host[:port]` of a `CALL` whose URL is absolute once constants and config are resolved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -154,6 +157,9 @@ pub struct TraceResult {
     pub kind: Option<ContractKind>,
     pub hits: Vec<Hit>,
     pub unresolved: Vec<UnresolvedHit>,
+    /// Source files over the size limit, not read.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skipped: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -164,6 +170,9 @@ pub struct ExtractedAnchor {
     pub role: Role,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub via: Option<String>,
+    /// Set when the anchor is on another line than the one asked for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line: Option<usize>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -171,6 +180,9 @@ pub struct FromResult {
     pub source_file: String,
     pub source_line: usize,
     pub extracted: Vec<ExtractedAnchor>,
+    /// Contract sites on the line itself whose name is not known.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unresolved: Vec<UnresolvedHit>,
     pub traces: Vec<TraceResult>,
 }
 
@@ -179,7 +191,11 @@ pub struct ContractSummary {
     pub kind: ContractKind,
     pub anchor: String,
     pub roles: BTreeMap<String, usize>,
+    /// This repo should own the other side of the contract and does not.
     pub orphan: bool,
+    /// The other side belongs to a third party, the OS/CI runtime, or a system catalog.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub external: bool,
     pub hits: Vec<Hit>,
 }
 
@@ -187,4 +203,7 @@ pub struct ContractSummary {
 pub struct LsResult {
     pub contracts: Vec<ContractSummary>,
     pub unresolved: Vec<UnresolvedHit>,
+    /// Source files over the size limit, not read.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skipped: Vec<String>,
 }

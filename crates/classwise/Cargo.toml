@@ -11,6 +11,7 @@ path = "src/main.rs"
 [dependencies]
 clap = { version = "4.5", features = ["derive"] }
 ignore = "0.4"
+redact = { path = "../redact" }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 zip = { version = "2.2", default-features = false, features = ["deflate"] }

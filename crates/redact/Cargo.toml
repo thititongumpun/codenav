@@ -1,0 +1,12 @@
+[package]
+name = "redact"
+version.workspace = true
+edition.workspace = true
+description = "Secret masking shared by the codenav tools"
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+aho-corasick = "1"
+regex = { version = "1", default-features = false, features = ["std", "perf", "unicode-case", "unicode-perl"] }

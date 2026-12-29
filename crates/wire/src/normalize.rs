@@ -1,52 +1,16 @@
+use crate::expr::re;
 use crate::model::ContractKind;
 use regex::Regex;
 use std::sync::OnceLock;
 
 fn re_http_verb_prefix() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| {
-        Regex::new(r"^(?i)(GET|POST|PUT|DELETE|PATCH|HEAD|OPTIONS)\s+(.+)$").unwrap()
-    })
+    RE.get_or_init(|| Regex::new(r"^(?i)(GET|POST|PUT|DELETE|PATCH|HEAD|OPTIONS)\s+(.+)$").unwrap())
 }
 
 fn re_scheme_host() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| Regex::new(r"^(?i)https?://[^/\s]+|(?i)wss?://[^/\s]+").unwrap())
-}
-
-fn re_dollar_brace() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"\$\{[^}]+\}").unwrap())
-}
-
-fn re_curly_param() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"\{[^}]*\}").unwrap())
-}
-
-fn re_angle_param() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"<[^>]+>").unwrap())
-}
-
-fn re_bracket_param() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"\[\.\.\.[^\]]+\]|\[[^\]]+\]").unwrap())
-}
-
-fn re_colon_param() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"^:[A-Za-z_][A-Za-z0-9_]*(\([^)]*\))?$").unwrap())
-}
-
-fn re_kotlin_var() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"^\$[A-Za-z_][A-Za-z0-9_]*$").unwrap())
-}
-
-fn re_printf_spec() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"%[sdvfuxXo]").unwrap())
 }
 
 fn is_verb_route_target(rest: &str) -> bool {
@@ -64,9 +28,7 @@ fn is_verb_route_target(rest: &str) -> bool {
         let host = &r[..slash_idx];
         !host.is_empty()
             && !host.chars().any(|c| c.is_whitespace())
-            && (host.contains('.')
-                || host.contains(':')
-                || host.eq_ignore_ascii_case("localhost"))
+            && (host.contains('.') || host.contains(':') || host.eq_ignore_ascii_case("localhost"))
     } else {
         false
     }
@@ -88,10 +50,7 @@ pub fn split_http_verb(raw: &str) -> (Option<&str>, &str) {
 
 /// Strip a Go 1.22+ ServeMux `METHOD host/path` prefix to `/path` when `verb_present` is true.
 fn strip_servemux_host(verb_present: bool, path: &str) -> &str {
-    if verb_present
-        && !path.starts_with('/')
-        && !path.contains("://")
-    {
+    if verb_present && !path.starts_with('/') && !path.contains("://") {
         if let Some(slash_idx) = path.find('/') {
             return &path[slash_idx..];
         }
@@ -130,55 +89,159 @@ pub fn normalize_route(raw: &str) -> String {
         }
     }
 
-    // Strip query string and fragment
-    if let Some(idx) = s.find(['?', '#']) {
-        s.truncate(idx);
-    }
-
-    // Go 1.22+ ServeMux exact-end marker `/{$}` is not a wildcard segment
-    if s.contains("{$}") {
-        s = s.replace("{$}", "");
-    }
-
-    // Replace inline param syntaxes before segment cleanup
-    s = re_dollar_brace().replace_all(&s, "*").to_string();
-    s = re_curly_param().replace_all(&s, "*").to_string();
-    s = re_angle_param().replace_all(&s, "*").to_string();
-    s = re_bracket_param().replace_all(&s, "*").to_string();
-    s = re_printf_spec().replace_all(&s, "*").to_string();
-
-    // Process segments cleanly
     let mut segments: Vec<String> = Vec::new();
-    for seg in s.split('/') {
+    for seg in wildcard_params(&s).split('/') {
         let seg = seg.trim();
         if seg.is_empty() {
             continue;
         }
-        if re_colon_param().is_match(seg) || re_kotlin_var().is_match(seg) {
+        let is_kotlin_var = seg.strip_prefix('$').is_some_and(|n| {
+            n.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+                && n.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        });
+        if seg.contains(CATCH_ALL) {
+            segments.push("**".to_string());
+        } else if is_kotlin_var || seg.bytes().all(|b| b == b'*') {
             segments.push("*".to_string());
-        } else if seg.contains('*') {
-            // e.g. `order-*` or `*` -> collapse purely wildcarded segments
-            if seg.chars().all(|c| c == '*') {
-                segments.push("*".to_string());
-            } else {
-                segments.push(seg.to_string());
-            }
         } else {
             segments.push(seg.to_string());
         }
     }
+    format!("/{}", segments.join("/"))
+}
 
-    if segments.is_empty() {
-        "/".to_string()
-    } else {
-        format!("/{}", segments.join("/"))
+/// Marks a parameter that matches any number of segments until it is written as `**`.
+const CATCH_ALL: char = '\u{2}';
+
+/// Replace every path parameter with `*` or `CATCH_ALL`, and drop the query string and fragment.
+fn wildcard_params(path: &str) -> String {
+    let mut out = String::new();
+    let mut i = 0;
+    let star = |out: &mut String| {
+        if !out.ends_with(['*', CATCH_ALL]) {
+            out.push('*');
+        }
+    };
+    while i < path.len() {
+        let rest = &path[i..];
+        let c = rest.chars().next().unwrap();
+        let at_segment_start = out.is_empty() || out.ends_with('/');
+        let open = if rest.starts_with("${") { 1 } else { 0 };
+        match rest.as_bytes()[open] {
+            b'?' | b'#' => break,
+            bracket @ (b'{' | b'[' | b'<') => {
+                if let Some(len) = bracketed_len(&rest[open..], bracket) {
+                    let inner = &rest[open + 1..open + len - 1];
+                    if inner == "$" {
+                        // Go 1.22 `/{$}`: end marker, not a parameter
+                    } else if bracket == b'[' && inner.starts_with("...") {
+                        out.push_str("*/");
+                        out.push(CATCH_ALL);
+                    } else if open == 0 && is_catch_all(inner) {
+                        out.push(CATCH_ALL);
+                    } else {
+                        star(&mut out);
+                    }
+                    i += open + len;
+                    continue;
+                }
+            }
+            b':' if at_segment_start
+                && rest[1..].starts_with(|c: char| c.is_ascii_alphabetic() || c == '_') =>
+            {
+                i += 1 + rest[1..]
+                    .bytes()
+                    .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_')
+                    .count();
+                // `:id{[0-9]+}` (Hono), `:id(\d+)` (Express)
+                if let Some(b @ (b'{' | b'(')) = path.as_bytes().get(i).copied() {
+                    i += bracketed_len(&path[i..], b).unwrap_or(0);
+                }
+                if path[i..].starts_with(['*', '+']) {
+                    i += 1;
+                    out.push(CATCH_ALL);
+                    continue;
+                }
+                star(&mut out);
+                // `/:id?/orders`: an optional parameter, not a query string
+                if path[i..].starts_with("?/") || &path[i..] == "?" {
+                    i += 1;
+                }
+                // `/:from-:to`: one segment, several parameters
+                while let Some(c) = re!(r"^[-.]:[A-Za-z_]\w*").find(&path[i..]) {
+                    out.push_str(&path[i..i + 1]);
+                    out.push('*');
+                    i += c.end();
+                }
+                continue;
+            }
+            b'*' if at_segment_start => {
+                let seg = rest.split('/').next().unwrap_or("");
+                let name = seg.trim_start_matches('*');
+                // `**`, or a named wildcard such as gin's `*filepath`
+                if seg.starts_with("**")
+                    || !name.is_empty()
+                        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                {
+                    out.push(CATCH_ALL);
+                    i += seg.len();
+                    continue;
+                }
+            }
+            b'%' if rest[1..].starts_with(['s', 'd', 'v', 'f', 'u', 'x', 'X', 'o']) => {
+                star(&mut out);
+                i += 2;
+                continue;
+            }
+            _ => {}
+        }
+        out.push(c);
+        i += c.len_utf8();
     }
+    out
+}
+
+/// Byte length of the bracketed text at the start of `s`, nested brackets included.
+fn bracketed_len(s: &str, open: u8) -> Option<usize> {
+    let close = match open {
+        b'{' => b'}',
+        b'[' => b']',
+        b'(' => b')',
+        _ => b'>',
+    };
+    let mut depth = 0;
+    for (i, b) in s.bytes().enumerate() {
+        if b == open {
+            depth += 1;
+        } else if b == close {
+            depth -= 1;
+            if depth == 0 {
+                return Some(i + 1);
+            }
+        }
+    }
+    None
+}
+
+/// `[...slug]` inside `[[...slug]]`, `path...` (Go), `p:path` / `path:p` (Python), `*rest` (axum), `p:.*`, `p..` (Rocket)
+fn is_catch_all(inner: &str) -> bool {
+    inner.starts_with("[...")
+        || inner.starts_with('*')
+        || inner.starts_with("path:")
+        || inner.ends_with("..")
+        || inner.ends_with(":path")
+        || inner.ends_with(":.*")
+        || inner.ends_with(":.+")
 }
 
 /// Join a base route prefix and a relative method/child path cleanly.
 pub fn join_route_paths(prefix: &str, suffix: &str) -> String {
-    let p = prefix.trim().trim_matches(|c| c == '"' || c == '\'' || c == '`');
-    let s_raw = suffix.trim().trim_matches(|c| c == '"' || c == '\'' || c == '`');
+    let p = prefix
+        .trim()
+        .trim_matches(|c| c == '"' || c == '\'' || c == '`');
+    let s_raw = suffix
+        .trim()
+        .trim_matches(|c| c == '"' || c == '\'' || c == '`');
     let (verb, s_no_verb) = split_http_verb(s_raw);
     let s = strip_servemux_host(verb.is_some(), s_no_verb);
 
@@ -250,7 +313,8 @@ pub fn detect_dynamic_prefix_route(raw: &str) -> Option<(Option<String>, String)
     }
 
     static RE_LEAD_KT: OnceLock<Regex> = OnceLock::new();
-    let re_kt = RE_LEAD_KT.get_or_init(|| Regex::new(r"^\$([A-Za-z_][A-Za-z0-9_]*)(/.*)$").unwrap());
+    let re_kt =
+        RE_LEAD_KT.get_or_init(|| Regex::new(r"^\$([A-Za-z_][A-Za-z0-9_]*)(/.*)$").unwrap());
     if let Some(caps) = re_kt.captures(s) {
         let var = caps.get(1).unwrap().as_str().to_string();
         let rest = caps.get(2).unwrap().as_str();
@@ -351,48 +415,84 @@ pub fn route_has_literal_segment(route: &str) -> bool {
         .any(|s| !s.is_empty() && s != "*" && s.chars().any(|c| c != '*'))
 }
 
-/// Check if two normalized routes match (supports `*` segment wildcards on either side).
+/// Check if two normalized routes match (`*` stands for one segment, `**` for any number, on either side).
 /// All-wildcard routes (e.g. `/*`, `/*/*`, `/*/*/*`) NEVER match concrete routes with literal
 /// segments, and matching requires at least one shared literal segment (and at least one shared
 /// non-generic literal segment whenever either route contains non-generic segments).
 pub fn routes_match(a: &str, b: &str) -> bool {
-    if a == "/" && b == "/" {
-        return true;
-    }
     let segs_a: Vec<&str> = a.split('/').filter(|s| !s.is_empty()).collect();
     let segs_b: Vec<&str> = b.split('/').filter(|s| !s.is_empty()).collect();
-    if segs_a.len() != segs_b.len() {
-        return false;
-    }
-    if segs_a.is_empty() {
+    if segs_a.is_empty() && segs_b.is_empty() {
         return true;
     }
     if !route_has_literal_segment(a) || !route_has_literal_segment(b) {
         return false;
     }
+    let needs_domain = segs_a
+        .iter()
+        .chain(&segs_b)
+        .any(|s| !is_generic_route_segment(s));
+    segments_match(&segs_a, &segs_b, false, needs_domain)
+}
 
-    let mut matched_lit = 0usize;
-    let mut matched_non_generic = 0usize;
-    for (sa, sb) in segs_a.iter().zip(segs_b.iter()) {
-        if sa == sb {
-            if *sa != "*" {
-                matched_lit += 1;
-                if !is_generic_route_segment(sa) {
-                    matched_non_generic += 1;
-                }
-            }
-        } else if *sa != "*" && *sb != "*" {
-            return false;
+/// `shared`: a literal that counts as evidence was already matched.
+fn segments_match(a: &[&str], b: &[&str], shared: bool, needs_domain: bool) -> bool {
+    match (a.first(), b.first()) {
+        (None, None) => shared,
+        (Some(&"**"), _) => {
+            (0..=b.len()).any(|n| segments_match(&a[1..], &b[n..], shared, needs_domain))
+        }
+        (_, Some(&"**")) => {
+            (0..=a.len()).any(|n| segments_match(&a[n..], &b[1..], shared, needs_domain))
+        }
+        (Some(&x), Some(&y)) => {
+            // `report-*.json` against `report-7.json` is evidence too.
+            let literal = |s: &str| s.bytes().filter(u8::is_ascii_alphanumeric).count();
+            let counts = x != "*"
+                && y != "*"
+                && (x == y || literal(x).min(literal(y)) >= 3)
+                && (!needs_domain || !is_generic_route_segment(x) && !is_generic_route_segment(y));
+            segment_matches(x, y)
+                && segments_match(&a[1..], &b[1..], shared || counts, needs_domain)
+        }
+        _ => false,
+    }
+}
+
+/// `*` stands for any text inside a segment, on either side: `v*` matches `v1`.
+pub fn segment_matches(a: &str, b: &str) -> bool {
+    if a == b || a == "*" || b == "*" {
+        return true;
+    }
+    match (a.contains('*'), b.contains('*')) {
+        (true, false) => glob_matches(a, b),
+        (false, true) => glob_matches(b, a),
+        (true, true) => {
+            // Two patterns overlap when neither end contradicts the other.
+            let (ha, hb) = (a.split('*').next(), b.split('*').next());
+            let (ta, tb) = (a.rsplit('*').next(), b.rsplit('*').next());
+            let (ha, hb) = (ha.unwrap_or(""), hb.unwrap_or(""));
+            let (ta, tb) = (ta.unwrap_or(""), tb.unwrap_or(""));
+            (ha.starts_with(hb) || hb.starts_with(ha)) && (ta.ends_with(tb) || tb.ends_with(ta))
+        }
+        _ => false,
+    }
+}
+
+fn glob_matches(pattern: &str, text: &str) -> bool {
+    let mut parts = pattern.split('*');
+    let Some(mut rest) = text.strip_prefix(parts.next().unwrap_or("")) else {
+        return false;
+    };
+    let mut parts: Vec<&str> = parts.collect();
+    let last = parts.pop().unwrap_or("");
+    for p in parts {
+        match rest.find(p) {
+            Some(at) => rest = &rest[at + p.len()..],
+            None => return false,
         }
     }
-
-    if matched_lit == 0 {
-        return false;
-    }
-
-    let any_non_generic = segs_a.iter().any(|s| !is_generic_route_segment(s))
-        || segs_b.iter().any(|s| !is_generic_route_segment(s));
-    !any_non_generic || matched_non_generic > 0
+    rest.ends_with(last)
 }
 
 /// Check if a route segment is a generic API/version prefix or wildcard that should not count as a domain match.
@@ -400,7 +500,8 @@ pub fn is_generic_route_segment(seg: &str) -> bool {
     let lower = seg.to_ascii_lowercase();
     lower.is_empty()
         || lower == "*"
-        || matches!(lower.as_str(), "api" | "v1" | "v2" | "v3" | "v4")
+        || lower == "**"
+        || matches!(lower.as_str(), "api" | "v*" | "v1" | "v2" | "v3" | "v4")
 }
 
 /// Extract non-generic domain segments from a normalized route path.
@@ -429,7 +530,9 @@ pub fn partial_route_matches(full_route: &str, partial_route: &str) -> bool {
         let all_compat = full_segs[offset..]
             .iter()
             .zip(part_segs.iter())
-            .all(|(fs, ps)| fs.eq_ignore_ascii_case(ps) || *fs == "*" || *ps == "*");
+            .all(|(fs, ps)| {
+                fs.eq_ignore_ascii_case(ps) || fs.starts_with('*') || ps.starts_with('*')
+            });
         let has_domain_match = full_segs[offset..]
             .iter()
             .zip(part_segs.iter())
@@ -447,19 +550,19 @@ pub fn partial_route_matches(full_route: &str, partial_route: &str) -> bool {
     part_domain.iter().any(|pd| full_domain.contains(pd))
 }
 
-/// Check whether two normalized table names match (`public.orders` matches `orders` and `public.orders`).
+/// Check whether two normalized table names match: the shorter one is a dotted suffix of the longer
+/// (`public.orders` matches `orders`, `public.orders` and `shop.public.orders`).
 pub fn tables_match(a: &str, b: &str) -> bool {
-    let na = normalize_table(a);
-    let nb = normalize_table(b);
-    if na == nb {
-        return true;
-    }
-    let a_has_schema = na.contains('.');
-    let b_has_schema = nb.contains('.');
-    if a_has_schema != b_has_schema {
-        return table_base_name(&na) == table_base_name(&nb);
-    }
-    false
+    let (na, nb) = (normalize_table(a), normalize_table(b));
+    let (long, short) = if na.len() >= nb.len() {
+        (&na, &nb)
+    } else {
+        (&nb, &na)
+    };
+    !short.is_empty()
+        && long
+            .strip_suffix(short.as_str())
+            .is_some_and(|rest| rest.is_empty() || rest.ends_with('.'))
 }
 
 /// Match a candidate hit against a normalized query (and optional query kind).
@@ -477,7 +580,7 @@ pub fn anchors_match(
                 } else {
                     normalize_route(query_norm)
                 };
-                routes_match(&q_route, candidate_norm)
+                q_route == candidate_norm || routes_match(&q_route, candidate_norm)
             } else {
                 false
             }
@@ -491,8 +594,7 @@ pub fn anchors_match(
         }
         ContractKind::Topic => {
             if matches!(query_kind, Some(ContractKind::Topic) | None) {
-                query_norm == candidate_norm
-                    || query_norm.eq_ignore_ascii_case(candidate_norm)
+                query_norm == candidate_norm || query_norm.eq_ignore_ascii_case(candidate_norm)
             } else {
                 false
             }
@@ -516,19 +618,27 @@ pub fn anchors_match(
 }
 
 /// Extract literal search tokens from an anchor for Stage 1 fast prefiltering.
-pub fn extract_prefilter_needles(query_norm: &str, query_kind: Option<ContractKind>) -> Vec<String> {
+pub fn extract_prefilter_needles(
+    query_norm: &str,
+    query_kind: Option<ContractKind>,
+) -> Vec<String> {
     let mut needles = Vec::new();
     match query_kind {
         Some(ContractKind::Route) => {
             let segs: Vec<&str> = query_norm
                 .split('/')
-                .filter(|s| !s.is_empty() && *s != "*")
+                .filter(|s| !s.trim_matches('*').is_empty())
                 .collect();
             for seg in &segs {
                 if !is_generic_route_segment(seg) && seg.len() >= 2 {
                     let s = (*seg).to_string();
                     if !needles.contains(&s) {
                         needles.push(s);
+                    }
+                    // `/lamp-7` may be written `/lamp-${id}`
+                    if seg.contains(['-', '.', '_', '*']) {
+                        let pieces = seg.split(|c: char| !c.is_ascii_alphanumeric());
+                        needles.extend(pieces.filter(|p| p.len() >= 3).map(str::to_string));
                     }
                 }
             }

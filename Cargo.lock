@@ -146,10 +146,11 @@ checksum = "e0921b3876b3a1df8a1c9f912e7f94342458022c2e84288015893d83c4d62a79"
 
 [[package]]
 name = "classwise"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "clap",
  "ignore",
+ "redact",
  "serde",
  "serde_json",
  "zip",
@@ -332,11 +333,12 @@ checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 
 [[package]]
 name = "lognav"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "clap",
  "flate2",
  "memchr",
+ "redact",
  "regex",
  "serde",
  "serde_json",
@@ -396,6 +398,14 @@ name = "r-efi"
 version = "7.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "985ede7b27e96936c369ba18787c9178af0ef38d130792fc88e936242a7071c4"
+
+[[package]]
+name = "redact"
+version = "0.2.1"
+dependencies = [
+ "aho-corasick",
+ "regex",
+]
 
 [[package]]
 name = "regex"
@@ -529,11 +539,12 @@ dependencies = [
 
 [[package]]
 name = "twgrep"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "aho-corasick",
  "clap",
  "ignore",
+ "redact",
  "serde",
  "serde_json",
 ]
@@ -601,11 +612,12 @@ dependencies = [
 
 [[package]]
 name = "wire"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "aho-corasick",
  "clap",
  "ignore",
+ "redact",
  "regex",
  "serde",
  "serde_json",
