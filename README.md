@@ -1,135 +1,168 @@
-# `agent-codenav-bench`
+# `codenav`
 
-> **Do AI coding agents really need heavy codebase wrappers & MCP servers — or is raw `ripgrep` enough?**
-> An empirical, zero-hype polyglot benchmark comparing **5 popular GitHub tools** (`ripgrep`, `codegraph`, `ast-grep`, `probe`, `tilth`) and **profiled top-starred MCP ecosystems** (`serena`, `aider`, `jcodemunch-mcp`) against **3 ultra-thin, zero-index Rust prototypes** (`wire`, `twgrep`, `classwise`).
+> **Three ultra-thin, zero-index Rust CLIs for AI coding agents** — **`wire`**, **`twgrep`**, and **`cw` (`classwise`)**.
+> No database. No background daemon. No stale index. No JVM. Zero MCP schema tax. `1.7–14 ms` latency, `3.4–10.6 MB` RAM.
 
----
-
-## Why This Repo Exists
-
-In 2026, developers are split between two camps:
-1. **"Just use `ripgrep` + `Read`"** — zero index, zero staleness, zero MCP schema tax.
-2. **"Wrap your codebase in a Graph / LSP MCP server"** — semantic symbols, call graphs, lower file-read volume.
-
-We built a **reproducible 6-language microservices fixture** (**Java + Kotlin + Python + TypeScript + Go + Rust + SQL + YAML + Debezium + Docker Compose**, 72 source/config files + 26 real `javac -g` `.class` bytecode files), defined **20 ground-truth tasks** across 4 real engineering categories, and benchmarked **8 runnable binaries** head-to-head on:
-- **File Recall & Distractor (Noise) Rate**
-- **Strict Task-Specific Semantic Pass** (not just "did the filename appear?")
-- **Turn-1 Token Cost** (Output Tokens + live-measured **MCP Schema Tax** per turn)
-- **Latency (`p50` / `p95`), Peak RSS Memory, Binary Size, and Index Disk/Time Cost**
+Built to pair with `ripgrep` + `Read` and close the **3 exact blind spots** where raw grep, static code graphs (`CodeGraph`), AST tools (`ast-grep`), and single-language LSPs (`Serena`) all struggle on real polyglot codebases (**Python, Java, Kotlin, TypeScript/JS, Go, Rust, SQL, YAML, Docker Compose**).
 
 ---
 
-## Headline Results (v0.2 — Verified Runs)
+## The 3 Tools
 
-### 1. Accuracy & Specialization by Task Category (20 Ground-Truth Tasks)
+| Binary | Size | What it solves | Speed / RAM |
+|---|---:|---|---:|
+| **`wire`** | `3.9 MB` | **Cross-boundary contract tracer** — give it one route, Kafka/CDC topic, SQL table, or env key and get both ends (`[SERVE]`/`[CALL]`/`[PRODUCE]`/`[CONSUME]`/`[CONFIG_DEF]`/`[CONFIG_READ]`) across languages + honest `unresolved:` dynamic calls | `13.4 ms` / `10.6 MB` |
+| **`twgrep`** | `2.1 MB` | **Feature-parity differ (`TwinGrep`)** — *"ripgrep finds occurrences; TwinGrep finds differences between implementations."* Compare sibling features across all languages/configs with zero framework rules and spot missing layers (`?`) | `3.4 ms` / `3.9 MB` |
+| **`cw`** *(classwise)* | `2.1 MB` | **Zero-JVM bytecode navigator** — parses compiled `.class` / `.jar` directly in pure Rust (JVM Spec Ch. 4) for compiler-exact overload callers, interface impls, and constant-folded annotations without a 1–3 GB `jdtls` JVM | `1.7 ms` / `3.4 MB` |
 
-| Tool | Stars | App Tasks | Recall (App) | Distractor Rate | SemPass (App) | Cross-Boundary (5) | Feature Parity (5) | JVM Bytecode (5) | Standard Nav (5) |
+---
+
+## Quick Install
+
+Requires Rust (`cargo`). Installs `wire`, `twgrep`, and `cw` into `~/.local/bin`:
+
+```bash
+git clone https://github.com/thititongumpun/codenav.git
+cd codenav
+./install.sh
+```
+
+Or install any single crate directly with Cargo:
+
+```bash
+cargo install --path crates/wire
+cargo install --path crates/twgrep
+cargo install --path crates/classwise
+```
+
+### Use with AI Coding Agents (0 MCP Schema Tax)
+
+Drop [`SKILL.md`](SKILL.md) (~150 tokens total) into your agent's skills directory or `CLAUDE.md` / `AGENTS.md`. Unlike 20–90 tool MCP servers that inject `3,151–30,830` tokens of schema into every single turn, `codenav` runs as plain CLI commands on demand.
+
+---
+
+## Usage Examples
+
+### 1. `wire` — Trace a contract across languages & configs
+
+```bash
+# Find every server, client, YAML indirection, and dynamic URL for a route
+wire trace "/api/v1/orders/{id}" --root .
+
+# Trace a Kafka topic through YAML placeholders (${app.topics.*}) and Debezium JSON
+wire trace "payments.settled.v1" --root .
+
+# Trace from a specific line in any file
+wire from apps/studio/content_router.py:473 --root .
+
+# Audit all routes/topics/tables/env vars and spot single-sided [ORPHAN] contracts
+wire ls --kind route --root .
+```
+
+- Resolves **1-hop prefixes & indirections** (`@RequestMapping` + `@GetMapping`, Go 1.22+ `ServeMux` `"POST /ingest"`, FastAPI `APIRouter`, Axum `.nest`, Kotlin `\${app.topics.*}` → `application.yml`, constants).
+- Always reports dynamic/interpolated URLs & topics honestly under `unresolved:` instead of silent false negatives.
+
+### 2. `twgrep` — Find missing layers by comparing sibling features
+
+```bash
+# Compare 3 complete features against a new feature across Java/Kotlin/Go/Python/TS/SQL
+twgrep compare CreateOrder CancelOrder RefundOrder --target ReturnOrder --root .
+
+# Inspect exact reference lines for one missing slot
+twgrep show OrderPermissionGuard.java --refs CreateOrder,CancelOrder,RefundOrder --target ReturnOrder --root .
+```
+
+- Expands naming variants automatically (`PascalCase`, `camelCase`, `snake_case`, `kebab-case`, `SCREAMING_SNAKE`, dot-case + verb stems).
+- Masks language comments (`//`, `/* */`, `#`, `--`, Python docstrings) so `// TODO: implement returnOrder` never produces false `✓` hits.
+
+### 3. `cw` (`classwise`) — Compiler-exact Java navigation, 0 JVM
+
+```bash
+# Distinguish exact overloads (3-arg vs 2-arg charge) with SourceFile:line
+cw callers com.commerce.order.PaymentProcessor.charge --desc 3 --root build/classes
+
+# List all concrete implementations of an interface + annotations
+cw impl com.commerce.order.PaymentGateway --root build/classes
+
+# Read javac constant-folded annotations (@KafkaListener, @Table, @Value)
+cw annotations KafkaListener --root build/classes
+
+# Compact class/method signature outline
+cw sig com.commerce.order.OrderService --root build/classes
+```
+
+- Checks `.class` vs `.java` mtime and emits `[STALE]` when bytecode is older than source.
+
+---
+
+## Benchmarks vs. Popular GitHub Tools
+
+Full reproducible harness in [`benchmarks/`](benchmarks/) comparing **8 locally executed binaries** (`ripgrep`, `CodeGraph`, `ast-grep`, `probe`, `tilth`, `wire`, `twgrep`, `cw`) across **20 ground-truth tasks** on a 6-language microservices fixture (72 source/config files + 26 compiled `.class` files), plus live-measured MCP schema tax of high-star GitHub ecosystems (`oraios/serena`, `Aider`, `jcodemunch-mcp`).
+
+### Accuracy & Specialization (20 Ground-Truth Tasks)
+
+| Tool | GitHub Stars | App Tasks | Recall (App) | Distractor Rate | SemPass (App) | Cross-Boundary (5) | Feature Parity (5) | JVM Bytecode (5) | Standard Nav (5) |
 |---|---:|---:|---:|---:|---:|:---:|:---:|:---:|:---:|
+| **`wire`** *(codenav)* | — | 8/20 | **76.1%** | 6.2% *(0% CB)* | **7/8 (87.5%)** | **81.8% / 5/5** | n/a | 66.7% / 1/1 | 66.7% / 1/2 |
+| **`twgrep`** *(codenav)* | — | 5/20 | 63.3% | **0.0%** | **5/5 (100%)** | n/a | **63.3% / 5/5** | n/a | n/a |
+| **`cw`** *(codenav)* | — | 10/20 | 56.2% | **0.0%** | **5/10 (50%)** | 15.6% / 0/4 | 50.0% / 0/1 | **90.0% / 5/5** | n/a |
 | **`ripgrep`** | 71,364★ | 20/20 | 72.6% | 42.0% | 4/20 (20%) | 87.7% / 0/5 | 79.2% / 0/5 | 66.7% / 2/5 | 57.0% / 2/5 |
 | **`codegraph`** | 81,404★ | 20/20 | 62.4% | **3.5%** | 4/20 (20%) | 49.5% / 0/5 | 67.5% / 0/5 | 60.0% / 1/5 | **72.4% / 3/5** |
 | **`ast-grep`** | 17,262★ | 20/20 | 35.2% | **2.5%** | 4/20 (20%) | 20.5% / 0/5 | 28.3% / 0/5 | 66.7% / 4/5 | 25.2% / 0/5 |
 | **`probe`** | 761★ | 20/20 | 73.1% | 36.8% | 4/20 (20%) | 74.3% / 0/5 | 64.2% / 0/5 | 83.3% / 2/5 | 70.6% / 2/5 |
 | **`tilth`** | 365★ | 20/20 | **76.0%** | 44.3% | 4/20 (20%) | 87.7% / 0/5 | 79.2% / 0/5 | 73.3% / 1/5 | 64.0% / **3/5** |
-| **`wire`** *(prototype)* | — | 8/20 | **76.1%** | 6.2% *(0% CB)* | **7/8 (87.5%)** | **81.8% / 5/5** | n/a | 66.7% / 1/1 | 66.7% / 1/2 |
-| **`twgrep`** *(prototype)* | — | 5/20 | 63.3% | **0.0%** | **5/5 (100%)** | n/a | **63.3% / 5/5** | n/a | n/a |
-| **`classwise`** *(prototype)* | — | 10/20 | 56.2% | **0.0%** | **5/10 (50%)** | 15.6% / 0/4 | 50.0% / 0/1 | **90.0% / 5/5** | n/a |
 
-> *Honest note:* Our 3 Rust prototypes are **specialists**, not drop-in generalist replacements. None covers all 20 tasks alone — they close the exact blind spots where every generalist (`rg`, `codegraph`, `ast-grep`, `probe`, `tilth`) scored `0/5` or struggled.
+### Token Cost, Latency, Memory & Hidden MCP Schema Tax
 
-### 2. Token Cost, Speed, Memory & Hidden MCP Schema Tax
-
-| Tool | Avg Output Tok | MCP Schema Tax / Turn | Turn-1 Total Tok | Latency p50 (ms) | Peak RSS (MB) | Index Time / Disk | Binary / Runtime |
+| Tool | Avg Out Tok | MCP Schema Tax / Turn | Turn-1 Total Tok | Latency p50 | Peak RSS | Index Time / Disk | Binary / Runtime |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| **`classwise`** *(proto)* | **103** | 0 (+150 CLI) | **253** | **1.71 ms** | **3.38 MB** | 0 ms / 0 KB | **2.08 MB** |
+| **`cw`** *(codenav)* | **103** | 0 (+150 CLI) | **253** | **1.71 ms** | **3.38 MB** | 0 ms / 0 KB | **2.08 MB** |
 | **`ast-grep`** | 186 | 0 (+150 CLI) | 336 | 5.69 ms | 12.38 MB | 0 ms / 0 KB | 55.49 MB |
 | **`ripgrep`** | 364 | 0 | 364 | 6.57 ms | 7.12 MB | 0 ms / 0 KB | 4.98 MB |
-| **`wire`** *(proto)* | 223 | 0 (+150 CLI) | 373 | 14.12 ms | 10.39 MB | 0 ms / 0 KB | **3.79 MB** |
-| **`twgrep`** *(proto)* | 352 | 0 (+150 CLI) | 502 | 3.42 ms | 3.94 MB | 0 ms / 0 KB | **2.00 MB** |
+| **`wire`** *(codenav)* | 228 | 0 (+150 CLI) | 378 | 13.43 ms | 10.58 MB | 0 ms / 0 KB | **3.79 MB** |
+| **`twgrep`** *(codenav)* | 352 | 0 (+150 CLI) | 502 | 3.42 ms | 3.94 MB | 0 ms / 0 KB | **2.00 MB** |
 | **`probe`** | 1,704 | 0 (+150 CLI) | 1,854 | 75.21 ms | 28.24 MB | 0 ms / 0 KB | 55.78 MB |
 | **`tilth`** *(MCP mode)* | 446 | 2,560 *(0 if CLI)* | 3,006 | 10.52 ms | 20.16 MB | 0 ms / 0 KB | 40.00 MB |
 | **`codegraph`** | 1,328 | **3,151** | **4,479** | 156.22 ms | 86.18 MB | 646 ms / 768 KB | 188.62 MB |
 
-### 3. Unbenchmarked High-Star Ecosystem Profile (MCP Schema Tax & JVM Cost)
-
-| Repo | GitHub Stars | Approach | Requires Index | Requires JVM (Java) | MCP Tools | Est. Schema Tax / Turn |
-|---|---:|---|---:|---:|---:|---:|
-| `Aider-AI/aider` | 50,646★ | Tree-sitter PageRank Repo Map | No | No | 0 | 0 |
-| `oraios/serena` | 32,602★ | LSP Semantic MCP Toolkit (`solidlsp`) | No | **Yes (JRE 21+)** | 34–52 | **6,370–11,402 tok** |
-| `jgravelle/jcodemunch-mcp` | 2,933★ | Tree-sitter Symbol Index MCP | Yes | No | 17–91 | **6,640–30,830 tok** |
-| `ast-grep/ast-grep-mcp` | 514★ | Structural AST MCP | No | No | 4 | 1,150 tok |
-| `ThinkyMiner/codeTree` | 31★ | Tree-sitter Skeleton MCP | Yes | No | 23 | 3,484 tok |
+> **Profiled High-Star MCP Ecosystems:** `oraios/serena` (32.6k★) injects **6,370–11,402 tok/turn** (34–52 tools, requires JRE 21+ for Java); `jgravelle/jcodemunch-mcp` (2.9k★) injects **6,640–30,830 tok/turn** (17–91 tools). See [`benchmarks/results/summary.md`](benchmarks/results/summary.md) and [`benchmarks/competitors.json`](benchmarks/competitors.json) for full tables and methodology.
 
 ---
 
-## The 3 Thin Zero-Index Rust Prototypes
-
-1. **`prototypes/wire` (`3.79 MB`) — Zero-Index Cross-Boundary Polyglot Contract Tracer**
-   - Answers *"what is on the other end of this contract?"* across HTTP routes (`@RequestMapping` + `@GetMapping`, FastAPI, Axum, Go `fmt.Sprintf`, TS `fetch`), Kafka/Debezium topics (including Kotlin `\${app.topics.*}` → `application.yml` 1-hop resolution), SQL tables, Env vars, and DI implementations.
-   - Emits explicit `[SERVE]`/`[CALL]`/`[PRODUCE]`/`[CONSUME]`/`[CDC]` roles plus an honest `unresolved:` section for dynamic URLs (`fetch(\`${getApiBase()}/orders/${action}\`)`).
-2. **`prototypes/twgrep` (`2.00 MB`) — Polyglot Feature-Parity Diff (`TwinGrep`)**
-   - *"ripgrep finds occurrences. TwinGrep finds differences between implementations."*
-   - Compares 2–4 sibling features (`CreateOrder`, `CancelOrder`, `RefundOrder`) against a target (`ReturnOrder`) across all languages with **zero framework rules**, outputting a consensus parity matrix that flags missing layers as `?` (`missing_evidence`).
-3. **`prototypes/classwise` (`2.08 MB`, `cw`) — Zero-JVM Bytecode Navigator**
-   - Parses compiled `.class` / `.jar` bytecode directly in pure Rust (JVM Spec Ch. 4: constant pool, `invoke*`, `LineNumberTable`, `RuntimeVisibleAnnotations`) with `.java` mtime staleness detection.
-   - Gives **compiler-exact overload resolution and constant-folded annotations in 1.71 ms and 3.38 MB RAM** — without spawning a 1–3 GB `jdtls` JVM.
-
----
-
-## Real Benchmark-Driven Iteration (`v0.1` → `v0.2`)
-
-Running the benchmark immediately caught genuine bugs in our first prototypes (saved verbatim in [`bench/results/v0.1_baseline_summary.md`](bench/results/v0.1_baseline_summary.md)):
-- **`twgrep` (1/5 → 5/5):** In v0.1, raw lexical scanning matched explanatory comments (`// Intentionally missing checkReturnOrder`) as `✓` implementation evidence. Adding a language-aware, offset-preserving comment masker (`//`, `/* */`, `#`, `--`, Python docstrings) jumped `twgrep` from `1/5` to `5/5` at `3.42 ms` p50.
-- **`wire` (4/5 → 5/5, CB recall 61.3% → 81.8%):** Adding anchor-matched `unresolved:` dynamic URL reporting in `wire trace`, Kotlin `\${...}` YAML placeholder normalization, and generic Go/Python/Java Kafka & URL patterns brought `CB-01`, `CB-03` (6/6), and `CB-05` (6/6) to 5/5 semantic pass.
-
----
-
-## Repository Structure
+## Repository Layout
 
 ```text
-agent-codenav-bench/
-├── fixtures/polyglot-commerce/   # 6-language microservices repo (72 files + 26 compiled .class)
-├── tasks/benchmark_tasks.json    # 20 ground-truth tasks across 4 categories
-├── prototypes/
-│   ├── wire/                     # Rust single-binary cross-boundary contract tracer
-│   ├── twgrep/                   # Rust single-binary feature-parity differ
-│   └── classwise/                # Rust pure-bytecode JVM navigator (zero JVM)
-└── bench/
-    ├── competitors.json          # Live GitHub stars + MCP schema tax measurements
-    ├── run_bench.py              # Reproducible 8-tool × 20-task benchmark harness
+codenav/
+├── Cargo.toml                 # Cargo workspace (wire, twgrep, classwise)
+├── install.sh                 # Build & install all 3 binaries to ~/.local/bin
+├── SKILL.md                   # ~150-token agent skill prompt
+├── crates/
+│   ├── wire/                  # Cross-boundary polyglot contract tracer (14 unit tests)
+│   ├── twgrep/                # Feature-parity matrix differ (12 unit tests)
+│   └── classwise/             # Zero-JVM bytecode navigator `cw` (5 unit tests)
+└── benchmarks/                # Reproducible benchmark suite vs top GitHub tools
+    ├── run_bench.py
+    ├── competitors.json
+    ├── fixtures/polyglot-commerce/
+    ├── tasks/benchmark_tasks.json
     └── results/
-        ├── raw_results.json      # Full machine-readable measurements
-        ├── summary.md            # Latest v0.2 benchmark tables & findings
-        ├── v0.1_baseline_summary.md  # Preserved v0.1 baseline before generic fixes
-        └── chart.html            # Self-contained visual comparison dashboard
 ```
 
 ---
 
-## Reproduce Everything
+## Development & Reproducing Benchmarks
 
 ```bash
-# 1. Build all 3 Rust prototypes
-cargo build --release --manifest-path prototypes/wire/Cargo.toml
-cargo build --release --manifest-path prototypes/twgrep/Cargo.toml
-cargo build --release --manifest-path prototypes/classwise/Cargo.toml
+# Run all 31 Rust unit tests across the workspace
+cargo test --workspace
 
-# 2. Run prototype unit tests (27 tests total)
-cargo test --manifest-path prototypes/wire/Cargo.toml
-cargo test --manifest-path prototypes/twgrep/Cargo.toml
-cargo test --manifest-path prototypes/classwise/Cargo.toml
+# Build all 3 release binaries into target/release/
+cargo build --release --workspace
 
-# 3. Recompile Java bytecode fixture (optional — already compiled)
-javac -g -d fixtures/polyglot-commerce/services/order-java/build/classes \
-  $(find fixtures/polyglot-commerce/services/order-java/src -name '*.java')
-
-# 4. Run full 8-tool × 20-task benchmark
-python3 bench/run_bench.py
+# Run the full 8-tool × 20-task benchmark suite
+python3 benchmarks/run_bench.py
 ```
 
----
+## License
 
-## Verdict
-
-- **Heavy MCP wrappers (`3,151–30,830` schema tokens/turn) are hard to justify as default always-on tools**, and still score `0/5` on cross-boundary contracts and missing-feature parity.
-- **Raw `ripgrep` alone is fast (`6.6 ms`) and free, but leaks `42%` distractor noise** and cannot distinguish roles, missing sibling layers, or JVM overloads/constant-folded annotations.
-- **The winning architecture for polyglot coding agents in 2026 is a zero-index, CLI-first composable stack:** `rg` + `tilth` (CLI) for general navigation + thin Rust specialists (`wire` + `twgrep` + `classwise`) for the blind spots — **~600 tokens total skill hint, 0 KB index, 0 JVM, <15 ms latency**.
+[MIT](LICENSE)

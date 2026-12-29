@@ -25,10 +25,10 @@ from pathlib import Path
 from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-BENCH_DIR = REPO_ROOT / "bench"
-TASKS_FILE = REPO_ROOT / "tasks" / "benchmark_tasks.json"
+BENCH_DIR = REPO_ROOT / "benchmarks"
+TASKS_FILE = BENCH_DIR / "tasks" / "benchmark_tasks.json"
 COMPETITORS_FILE = BENCH_DIR / "competitors.json"
-FIXTURE_ROOT = REPO_ROOT / "fixtures" / "polyglot-commerce"
+FIXTURE_ROOT = BENCH_DIR / "fixtures" / "polyglot-commerce"
 RESULTS_DIR = BENCH_DIR / "results"
 RAW_RESULTS_FILE = RESULTS_DIR / "raw_results.json"
 SUMMARY_FILE = RESULTS_DIR / "summary.md"
@@ -123,39 +123,39 @@ TOOL_DEFS: dict[str, dict[str, Any]] = {
     },
     "wire": {
         "kind": "prototype",
-        "bin": str(REPO_ROOT / "prototypes/wire/target/release/wire"),
+        "bin": str(REPO_ROOT / "target/release/wire"),
         "stars": None,
         "language": "Rust",
         "approach": "zero-index-cross-boundary-contract-tracer",
-        "version_cmd": [str(REPO_ROOT / "prototypes/wire/target/release/wire"), "--version"],
+        "version_cmd": [str(REPO_ROOT / "target/release/wire"), "--version"],
         "mcp_schema_tax_tokens": 0,
         "cli_skill_hint_tokens": 150,
         "effective_prompt_tax_tokens": 150,
-        "schema_tax_note": "CLI-first prototype: 0 MCP tokens + ~150 tok compact skill hint",
+        "schema_tax_note": "CLI-first tool: 0 MCP tokens + ~150 tok compact skill hint",
     },
     "twgrep": {
         "kind": "prototype",
-        "bin": str(REPO_ROOT / "prototypes/twgrep/target/release/twgrep"),
+        "bin": str(REPO_ROOT / "target/release/twgrep"),
         "stars": None,
         "language": "Rust",
         "approach": "zero-index-feature-parity-matrix-differ",
-        "version_cmd": [str(REPO_ROOT / "prototypes/twgrep/target/release/twgrep"), "--version"],
+        "version_cmd": [str(REPO_ROOT / "target/release/twgrep"), "--version"],
         "mcp_schema_tax_tokens": 0,
         "cli_skill_hint_tokens": 150,
         "effective_prompt_tax_tokens": 150,
-        "schema_tax_note": "CLI-first prototype: 0 MCP tokens + ~150 tok compact skill hint",
+        "schema_tax_note": "CLI-first tool: 0 MCP tokens + ~150 tok compact skill hint",
     },
     "classwise": {
         "kind": "prototype",
-        "bin": str(REPO_ROOT / "prototypes/classwise/target/release/cw"),
+        "bin": str(REPO_ROOT / "target/release/cw"),
         "stars": None,
         "language": "Rust",
         "approach": "zero-jvm-bytecode-navigator",
-        "version_cmd": [str(REPO_ROOT / "prototypes/classwise/target/release/cw"), "--version"],
+        "version_cmd": [str(REPO_ROOT / "target/release/cw"), "--version"],
         "mcp_schema_tax_tokens": 0,
         "cli_skill_hint_tokens": 150,
         "effective_prompt_tax_tokens": 150,
-        "schema_tax_note": "CLI-first prototype: 0 MCP tokens + ~150 tok compact skill hint",
+        "schema_tax_note": "CLI-first tool: 0 MCP tokens + ~150 tok compact skill hint",
     },
 }
 

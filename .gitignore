@@ -1,8 +1,9 @@
 # Rust build artifacts
-prototypes/*/target/
+target/
+crates/*/target/
 
-# Downloaded competitor binaries (reproducible via bench/competitors.json)
-bench/.tools/
+# Downloaded benchmark competitor binaries
+benchmarks/.tools/
 
 # Python caches
 __pycache__/
