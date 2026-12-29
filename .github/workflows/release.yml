@@ -10,46 +10,73 @@ permissions:
   contents: write
 
 jobs:
-  build:
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: ubuntu-latest
-            target: x86_64-unknown-linux-gnu
-          - os: macos-latest
-            target: aarch64-apple-darwin
-          - os: macos-latest
-            target: x86_64-apple-darwin
-    runs-on: ${{ matrix.os }}
+  build-linux:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
 
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.target }}
+          targets: x86_64-unknown-linux-gnu
 
       - uses: Swatinem/rust-cache@v2
         with:
-          key: ${{ matrix.target }}
+          key: x86_64-unknown-linux-gnu
 
-      - name: Build release binaries
-        run: cargo build --release --workspace --target ${{ matrix.target }}
+      - name: Build Linux x86_64 release binaries
+        run: cargo build --release --workspace --target x86_64-unknown-linux-gnu
 
-      - name: Package release tarball
+      - name: Package Linux tarball
         run: |
-          tar -C "target/${{ matrix.target }}/release" \
-            -czf "codenav-${{ matrix.target }}.tar.gz" \
+          tar -C "target/x86_64-unknown-linux-gnu/release" \
+            -czf "codenav-x86_64-unknown-linux-gnu.tar.gz" \
             wire twgrep cw
 
       - uses: actions/upload-artifact@v4
         with:
-          name: codenav-${{ matrix.target }}
-          path: codenav-${{ matrix.target }}.tar.gz
+          name: codenav-x86_64-unknown-linux-gnu
+          path: codenav-x86_64-unknown-linux-gnu.tar.gz
+          if-no-files-found: error
+
+  build-macos:
+    runs-on: macos-15-intel
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: macos-universal
+
+      - name: Build macOS arm64 & x86_64 release binaries
+        run: |
+          cargo build --release --workspace --target aarch64-apple-darwin
+          cargo build --release --workspace --target x86_64-apple-darwin
+
+      - name: Package macOS tarballs
+        run: |
+          tar -C "target/aarch64-apple-darwin/release" \
+            -czf "codenav-aarch64-apple-darwin.tar.gz" \
+            wire twgrep cw
+          tar -C "target/x86_64-apple-darwin/release" \
+            -czf "codenav-x86_64-apple-darwin.tar.gz" \
+            wire twgrep cw
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: codenav-macos
+          path: |
+            codenav-aarch64-apple-darwin.tar.gz
+            codenav-x86_64-apple-darwin.tar.gz
           if-no-files-found: error
 
   release:
-    needs: build
+    needs: [build-linux, build-macos]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -68,7 +95,14 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "$GITHUB_REF_NAME" \
-            --generate-notes \
-            dist/codenav-*.tar.gz \
-            dist/SHA256SUMS.txt
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" \
+              dist/codenav-*.tar.gz \
+              dist/SHA256SUMS.txt \
+              --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" \
+              --generate-notes \
+              dist/codenav-*.tar.gz \
+              dist/SHA256SUMS.txt
+          fi
