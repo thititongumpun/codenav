@@ -958,3 +958,39 @@ fn test_match_centered_excerpt_on_long_single_line_markdown() {
     assert!(full_str.len() >= long_row.len());
     assert!(!full_str.contains("<total "));
 }
+
+#[test]
+fn test_json_matched_oversized_string_shows_excerpt_instead_of_shrinking() {
+    let tmp = TempDir::new().unwrap();
+    let long_msg = format!(
+        "jv on 0|app.maps|1|null|10060|8|2|21:ทางคู่ขนาน ถนนบางนา-ตราด {}",
+        "รายละเอียดเส้นทางเพิ่มเติม ".repeat(8)
+    );
+    assert!(long_msg.len() > 160);
+    let fat_b64 = "A".repeat(2000);
+    let line = serde_json::json!({
+        "time": 1798167717221_i64,
+        "event": "map",
+        "msg": long_msg,
+        "b64": fat_b64,
+    })
+    .to_string();
+    let path = write_file(tmp.path(), "events.jsonl", format!("{line}\n").as_bytes());
+
+    let out = bin()
+        .args(["q", "jv (on|off)", path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let stdout = String::from_utf8(out.stdout).expect("valid UTF-8");
+    // Matched oversized field shows excerpt with the match (NEVER `<msg NNB>`)
+    assert!(
+        stdout.contains("jv on 0|app.maps") && !stdout.contains("<msg "),
+        "matched JSON string field should show excerpt instead of <msg NNB>:\n{stdout}"
+    );
+    // Unmatched fat field STILL shrinks cleanly!
+    assert!(
+        stdout.contains("<b64 2000B>"),
+        "unmatched fat field must stay shrunk:\n{stdout}"
+    );
+}

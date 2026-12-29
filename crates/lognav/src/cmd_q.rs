@@ -2,8 +2,7 @@ use crate::archive::{validate_input_paths, walk_streams};
 use crate::budget::{fit_json_to_budget, truncate_utf8_with_footer};
 use crate::cli::{GlobalOpts, QueryArgs};
 use crate::debloat::{
-    debloat_json, debloat_text, excerpt_around_match, project_json_fields,
-    MATCH_EXCERPT_RADIUS_CHARS,
+    debloat_text, excerpt_around_match, project_json_fields, MATCH_EXCERPT_RADIUS_CHARS,
 };
 use crate::model::{
     lookup_dot_path, value_to_compact_str, DisplayRoot, Level, ParsedHandle, Record, RecordBody,
@@ -1274,7 +1273,7 @@ pub fn format_record_body(
             };
             redact_json_value(&mut v, redact_cfg);
             if !full {
-                v = debloat_json(&v);
+                v = crate::debloat::debloat_json_with_match(&v, match_re);
             }
             let text = serde_json::to_string(&v).unwrap_or_default();
             (v, text)

@@ -54,7 +54,13 @@ pub fn estimate_value_bytes(v: &Value) -> usize {
 /// Smart De-bloat for JSON values (default ON, disabled with `--full`):
 /// - Recursively omit `null` keys from objects
 /// - Shrink any field value > 160 bytes into `"<field NNNNB>"`
+/// - When `match_re` matches inside an oversized string field, emit a compact match-centered
+///   excerpt instead of hiding the match behind `"<field NNNNB>"`.
 pub fn debloat_json(val: &Value) -> Value {
+    debloat_json_with_match(val, None)
+}
+
+pub fn debloat_json_with_match(val: &Value, match_re: Option<&Regex>) -> Value {
     match val {
         Value::Object(map) => {
             let mut out = Map::with_capacity(map.len());
@@ -64,14 +70,24 @@ pub fn debloat_json(val: &Value) -> Value {
                 }
                 let sz = estimate_value_bytes(v);
                 if sz > FAT_FIELD_THRESHOLD {
+                    if let (Value::String(s), Some(re)) = (v, match_re) {
+                        if let Some(excerpt) = excerpt_around_match_force(s, re, 72) {
+                            out.insert(k.clone(), Value::String(excerpt));
+                            continue;
+                        }
+                    }
                     out.insert(k.clone(), Value::String(format!("<{k} {sz}B>")));
                 } else {
-                    out.insert(k.clone(), debloat_json(v));
+                    out.insert(k.clone(), debloat_json_with_match(v, match_re));
                 }
             }
             Value::Object(out)
         }
-        Value::Array(arr) => Value::Array(arr.iter().map(debloat_json).collect()),
+        Value::Array(arr) => Value::Array(
+            arr.iter()
+                .map(|item| debloat_json_with_match(item, match_re))
+                .collect(),
+        ),
         other => other.clone(),
     }
 }
@@ -109,6 +125,12 @@ pub fn excerpt_around_match(s: &str, re: &Regex, radius_chars: usize) -> Option<
     {
         return None;
     }
+    excerpt_around_match_force(s, re, radius_chars)
+}
+
+/// Same as `excerpt_around_match`, without the 300-char minimum length gate
+/// (used for oversized JSON string fields > 160 B that match a query regex).
+pub fn excerpt_around_match_force(s: &str, re: &Regex, radius_chars: usize) -> Option<String> {
     let m = re.find(s)?;
     let match_start = m.start();
     // Cap huge regex match spans (e.g. `.*foo`) so the excerpt remains compact
