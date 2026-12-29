@@ -110,7 +110,6 @@ install_prebuilt() {
   local target="$1"
   local asset="codenav-${target}.tar.gz"
   local base_url="https://github.com/${REPO}/releases/latest/download"
-  local tmp_dir
 
   if ! command -v curl >/dev/null 2>&1; then
     echo "Error: 'curl' not found in PATH." >&2
@@ -121,21 +120,21 @@ install_prebuilt() {
     exit 1
   fi
 
-  tmp_dir="$(mktemp -d)"
-  trap 'rm -rf "$tmp_dir"' EXIT
+  TMP_DIR="$(mktemp -d)"
+  trap 'rm -rf "${TMP_DIR:-}"' EXIT
 
   echo "Downloading ${asset}..."
-  curl -fsSL "${base_url}/${asset}" -o "${tmp_dir}/${asset}"
-  curl -fsSL "${base_url}/SHA256SUMS.txt" -o "${tmp_dir}/SHA256SUMS.txt"
+  curl -fsSL "${base_url}/${asset}" -o "${TMP_DIR}/${asset}"
+  curl -fsSL "${base_url}/SHA256SUMS.txt" -o "${TMP_DIR}/SHA256SUMS.txt"
 
   local expected actual
-  expected="$(awk -v file="$asset" '$2 == file || $2 == "*" file {print $1; exit}' "${tmp_dir}/SHA256SUMS.txt")"
+  expected="$(awk -v file="$asset" '$2 == file || $2 == "*" file {print $1; exit}' "${TMP_DIR}/SHA256SUMS.txt")"
   if [ -z "$expected" ]; then
     echo "Error: checksum entry for ${asset} not found in SHA256SUMS.txt." >&2
     exit 1
   fi
 
-  actual="$(compute_sha256 "${tmp_dir}/${asset}")"
+  actual="$(compute_sha256 "${TMP_DIR}/${asset}")"
   if [ "$actual" != "$expected" ]; then
     echo "Error: SHA-256 mismatch for ${asset}." >&2
     echo "  expected: $expected" >&2
@@ -145,12 +144,12 @@ install_prebuilt() {
   echo "Verified SHA-256 for ${asset}"
 
   mkdir -p "$PREFIX"
-  tar -xzf "${tmp_dir}/${asset}" -C "$tmp_dir" wire twgrep cw
+  tar -xzf "${TMP_DIR}/${asset}" -C "$TMP_DIR" wire twgrep cw
 
   for bin in wire twgrep cw; do
     # Remove existing binary first to avoid macOS Apple Silicon code-signature cache SIGKILL
     rm -f "$PREFIX/$bin"
-    install -m 755 "${tmp_dir}/${bin}" "$PREFIX/$bin"
+    install -m 755 "${TMP_DIR}/${bin}" "$PREFIX/$bin"
     echo "Installed $PREFIX/$bin"
   done
 }
