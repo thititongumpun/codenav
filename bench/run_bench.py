@@ -54,14 +54,17 @@ CATEGORIES = [
     "standard_nav",
 ]
 
+_RG_BIN = shutil.which("rg") or "rg"
+_CODEGRAPH_BIN = shutil.which("codegraph") or "codegraph"
+
 TOOL_DEFS: dict[str, dict[str, Any]] = {
     "ripgrep": {
         "kind": "competitor",
-        "bin": "/home/thiti/.local/bin/rg",
+        "bin": _RG_BIN,
         "stars": 71364,
         "language": "Rust",
         "approach": "raw-regex-grep",
-        "version_cmd": ["/home/thiti/.local/bin/rg", "--version"],
+        "version_cmd": [_RG_BIN, "--version"],
         "mcp_schema_tax_tokens": 0,
         "cli_skill_hint_tokens": 0,
         "effective_prompt_tax_tokens": 0,
@@ -69,11 +72,11 @@ TOOL_DEFS: dict[str, dict[str, Any]] = {
     },
     "codegraph": {
         "kind": "competitor",
-        "bin": "/home/thiti/.local/bin/codegraph",
+        "bin": _CODEGRAPH_BIN,
         "stars": 81404,
         "language": "TypeScript/Node+WASM",
         "approach": "tree-sitter-wasm-sqlite-knowledge-graph",
-        "version_cmd": ["/home/thiti/.local/bin/codegraph", "--version"],
+        "version_cmd": [_CODEGRAPH_BIN, "--version"],
         "mcp_schema_tax_tokens": 3151,
         "cli_skill_hint_tokens": 150,
         "effective_prompt_tax_tokens": 3151,
@@ -190,7 +193,7 @@ def measure_binary_size_mb(tool_name: str, bin_path_str: str) -> tuple[float, st
     p = Path(bin_path_str)
     if tool_name == "codegraph":
         resolved = p.resolve()
-        # /home/thiti/.codegraph/versions/v1.0.1/bin/codegraph -> version root dir
+        # ~/.codegraph/versions/v1.0.1/bin/codegraph -> version root dir
         bundle_root = resolved.parent.parent
         if bundle_root.exists() and (bundle_root / "node").exists():
             size_b = dir_size_bytes(bundle_root)

@@ -20,7 +20,7 @@
   "tool_setup": {
     "ripgrep": {
       "kind": "competitor",
-      "bin": "/home/thiti/.local/bin/rg",
+      "bin": "~/.local/bin/rg",
       "version": "ripgrep 16.0.0 (rev 669cb4c755)",
       "stars": 71364,
       "language": "Rust",
@@ -37,13 +37,13 @@
     },
     "codegraph": {
       "kind": "competitor",
-      "bin": "/home/thiti/.local/bin/codegraph",
+      "bin": "~/.local/bin/codegraph",
       "version": "1.0.1",
       "stars": 81404,
       "language": "TypeScript/Node+WASM",
       "approach": "tree-sitter-wasm-sqlite-knowledge-graph",
       "binary_size_mb": 188.62,
-      "binary_size_note": "Full bundled runtime dir (/home/thiti/.codegraph/versions/v1.0.1)",
+      "binary_size_note": "Full bundled runtime dir (~/.codegraph/versions/v1.0.1)",
       "index_time_ms": 849.44,
       "index_disk_kb": 768.2,
       "index_peak_rss_mb": 152.69,
@@ -54,7 +54,7 @@
     },
     "ast-grep": {
       "kind": "competitor",
-      "bin": "/home/thiti/.t3/scratch/2026-12-29-devflow-sp-affailate-video-shopee-c8714b7d/agent-codenav-bench/bench/.tools/ast-grep/ast-grep",
+      "bin": "<repo>/bench/.tools/ast-grep/ast-grep",
       "version": "ast-grep 0.51.4",
       "stars": 17262,
       "language": "Rust",
@@ -71,7 +71,7 @@
     },
     "probe": {
       "kind": "competitor",
-      "bin": "/home/thiti/.t3/scratch/2026-12-29-devflow-sp-affailate-video-shopee-c8714b7d/agent-codenav-bench/bench/.tools/probe/probe-v0.6.0-rc356-x86_64-unknown-linux-musl/probe",
+      "bin": "<repo>/bench/.tools/probe/probe-v0.6.0-rc356-x86_64-unknown-linux-musl/probe",
       "version": "probe-code 0.6.0",
       "stars": 761,
       "language": "Rust",
@@ -88,7 +88,7 @@
     },
     "tilth": {
       "kind": "competitor",
-      "bin": "/home/thiti/.t3/scratch/2026-12-29-devflow-sp-affailate-video-shopee-c8714b7d/agent-codenav-bench/bench/.tools/tilth/tilth",
+      "bin": "<repo>/bench/.tools/tilth/tilth",
       "version": "tilth 0.18.0",
       "stars": 365,
       "language": "Rust",
@@ -105,7 +105,7 @@
     },
     "wire": {
       "kind": "prototype",
-      "bin": "/home/thiti/.t3/scratch/2026-12-29-devflow-sp-affailate-video-shopee-c8714b7d/agent-codenav-bench/prototypes/wire/target/release/wire",
+      "bin": "<repo>/prototypes/wire/target/release/wire",
       "version": "wire 0.1.0",
       "stars": null,
       "language": "Rust",
@@ -122,7 +122,7 @@
     },
     "twgrep": {
       "kind": "prototype",
-      "bin": "/home/thiti/.t3/scratch/2026-12-29-devflow-sp-affailate-video-shopee-c8714b7d/agent-codenav-bench/prototypes/twgrep/target/release/twgrep",
+      "bin": "<repo>/prototypes/twgrep/target/release/twgrep",
       "version": "twgrep 0.1.0",
       "stars": null,
       "language": "Rust",
@@ -139,7 +139,7 @@
     },
     "classwise": {
       "kind": "prototype",
-      "bin": "/home/thiti/.t3/scratch/2026-12-29-devflow-sp-affailate-video-shopee-c8714b7d/agent-codenav-bench/prototypes/classwise/target/release/cw",
+      "bin": "<repo>/prototypes/classwise/target/release/cw",
       "version": "cw 0.1.0",
       "stars": null,
       "language": "Rust",
@@ -3779,7 +3779,7 @@
       ],
       "semantic_pass": false,
       "semantic_reason": "No explicit boundary role tags ([SERVE]/[CALL]) or unresolved dynamic URL flag",
-      "stdout_preview": "Pattern: /api/v1/orders\nPath: /home/thiti/.t3/scratch/2026-12-29-devflow-sp-affailate-video-shopee-c8714b7d/agent-codenav-bench/fixtures/polyglot-commerce\n---\nFile: /home/thiti/.t3/scratch/2026-12-29-devflow-sp-affailate-video-shopee-c8714b7d/agent-codenav-bench/fixtures/polyglot-commerce/apps/web-ts/src/api/orders.ts\n\n9    export async function createOrder(payload: CreateOrderRequest): Promise<Or"
+      "stdout_preview": "Pattern: /api/v1/orders\nPath: <repo>/fixtures/polyglot-commerce\n---\nFile: <repo>/fixtures/polyglot-commerce/apps/web-ts/src/api/orders.ts\n\n9    export async function createOrder(payload: CreateOrderRequest): Promise<Or"
     },
     {
       "tool": "probe",
@@ -3835,7 +3835,7 @@
       ],
       "semantic_pass": false,
       "semantic_reason": "No explicit cross-boundary role classification tags emitted",
-      "stdout_preview": "Pattern: orders.created.v1\nPath: /home/thiti/.t3/scratch/2026-12-29-devflow-sp-affailate-video-shopee-c8714b7d/agent-codenav-bench/fixtures/polyglot-commerce\n---\nFile: /home/thiti/.t3/scratch/2026-12-29-devflow-sp-affailate-video-shopee-c8714b7d/agent-codenav-bench/fixtures/polyglot-commerce/services/fulfillment-go/internal/consumer/orders.go\n\n2    \n3    import \"fmt\"\n4    \n5    // SubscribedTopics"
+      "stdout_preview": "Pattern: orders.created.v1\nPath: <repo>/fixtures/polyglot-commerce\n---\nFile: <repo>/fixtures/polyglot-commerce/services/fulfillment-go/internal/consumer/orders.go\n\n2    \n3    import \"fmt\"\n4    \n5    // SubscribedTopics"
     },
     {
       "tool": "probe",
@@ -3886,7 +3886,7 @@
       ],
       "semantic_pass": false,
       "semantic_reason": "No explicit cross-boundary role classification tags emitted",
-      "stdout_preview": "Pattern: payments.settled.v1 OR payment-settled\nPath: /home/thiti/.t3/scratch/2026-12-29-devflow-sp-affailate-video-shopee-c8714b7d/agent-codenav-bench/fixtures/polyglot-commerce\n---\nFile: /home/thiti/.t3/scratch/2026-12-29-devflow-sp-affailate-video-shopee-c8714b7d/agent-codenav-bench/fixtures/polyglot-commerce/services/ledger-rs/src/format.rs\n\n1    // Distractor formatting helper.\n2    // Note: "
+      "stdout_preview": "Pattern: payments.settled.v1 OR payment-settled\nPath: <repo>/fixtures/polyglot-commerce\n---\nFile: <repo>/fixtures/polyglot-commerce/services/ledger-rs/src/format.rs\n\n1    // Distractor formatting helper.\n2    // Note: "
     },
     {
       "tool": "probe",
@@ -3938,7 +3938,7 @@
       ],
       "semantic_pass": false,
       "semantic_reason": "No explicit cross-boundary role classification tags emitted",
-      "stdout_preview": "Pattern: orders\nPath: /home/thiti/.t3/scratch/2026-12-29-devflow-sp-affailate-video-shopee-c8714b7d/agent-codenav-bench/fixtures/polyglot-commerce\n---\nFile: /home/thiti/.t3/scratch/2026-12-29-devflow-sp-affailate-video-shopee-c8714b7d/agent-codenav-bench/fixtures/polyglot-commerce/services/order-java/src/com/commerce/order/OrderService.java\n\n5    @Service\n...\n12       public OrderService(\n13      "
+      "stdout_preview": "Pattern: orders\nPath: <repo>/fixtures/polyglot-commerce\n---\nFile: <repo>/fixtures/polyglot-commerce/services/order-java/src/com/commerce/order/OrderService.java\n\n5    @Service\n...\n12       public OrderService(\n13      "
     },
     {
       "tool": "probe",
@@ -3991,7 +3991,7 @@
       ],
       "semantic_pass": false,
       "semantic_reason": "No explicit cross-boundary role classification tags emitted",
-      "stdout_preview": "Pattern: STRIPE_WEBHOOK_SECRET\nPath: /home/thiti/.t3/scratch/2026-12-29-devflow-sp-affailate-video-shopee-c8714b7d/agent-codenav-bench/fixtures/polyglot-commerce\n---\nFile: /home/thiti/.t3/scratch/2026-12-29-devflow-sp-affailate-video-shopee-c8714b7d/agent-codenav-bench/fixtures/polyglot-commerce/services/order-java/src/com/commerce/order/StripePaymentGateway.java\n\n6    @Service(\"stripeGateway\")\n7 "
+      "stdout_preview": "Pattern: STRIPE_WEBHOOK_SECRET\nPath: <repo>/fixtures/polyglot-commerce\n---\nFile: <repo>/fixtures/polyglot-commerce/services/order-java/src/com/commerce/order/StripePaymentGateway.java\n\n6    @Service(\"stripeGateway\")\n7 "
     },
     {
       "tool": "probe",
@@ -4043,7 +4043,7 @@
       "matched_distractor_files": [],
       "semantic_pass": false,
       "semantic_reason": "Flagged 0/3 intentional gaps as missing ([]); comment-only matches or lack of parity diffing prevented flagging",
-      "stdout_preview": "Pattern: returnOrder OR return_order OR orders.returned.v1\nPath: /home/thiti/.t3/scratch/2026-12-29-devflow-sp-affailate-video-shopee-c8714b7d/agent-codenav-bench/fixtures/polyglot-commerce\n---\nFile: /home/thiti/.t3/scratch/2026-12-29-devflow-sp-affailate-video-shopee-c8714b7d/agent-codenav-bench/fixtures/polyglot-commerce/services/order-java/src/com/commerce/order/OrderKafkaProducer.java\n\n5    @S"
+      "stdout_preview": "Pattern: returnOrder OR return_order OR orders.returned.v1\nPath: <repo>/fixtures/polyglot-commerce\n---\nFile: <repo>/fixtures/polyglot-commerce/services/order-java/src/com/commerce/order/OrderKafkaProducer.java\n\n5    @S"
     },
     {
       "tool": "probe",
@@ -4089,7 +4089,7 @@
       ],
       "semantic_pass": false,
       "semantic_reason": "Did not explicitly flag missing checkReturnOrder slot",
-      "stdout_preview": "Pattern: OrderPermissionGuard OR checkCreateOrder OR checkCancelOrder OR checkRefundOrder\nPath: /home/thiti/.t3/scratch/2026-12-29-devflow-sp-affailate-video-shopee-c8714b7d/agent-codenav-bench/fixtures/polyglot-commerce\n---\nFile: /home/thiti/.t3/scratch/2026-12-29-devflow-sp-affailate-video-shopee-c8714b7d/agent-codenav-bench/fixtures/polyglot-commerce/services/order-java/src/com/commerce/order/O"
+      "stdout_preview": "Pattern: OrderPermissionGuard OR checkCreateOrder OR checkCancelOrder OR checkRefundOrder\nPath: <repo>/fixtures/polyglot-commerce\n---\nFile: <repo>/fixtures/polyglot-commerce/services/order-java/src/com/commerce/order/O"
     },
     {
       "tool": "probe",
@@ -4135,7 +4135,7 @@
       "matched_distractor_files": [],
       "semantic_pass": false,
       "semantic_reason": "Did not explicitly flag orders.returned.v1 missing in fulfillment-go/orders.go",
-      "stdout_preview": "Pattern: SubscribedTopics OR OrderKafkaProducer OR orders.returned.v1\nPath: /home/thiti/.t3/scratch/2026-12-29-devflow-sp-affailate-video-shopee-c8714b7d/agent-codenav-bench/fixtures/polyglot-commerce\n---\nFile: /home/thiti/.t3/scratch/2026-12-29-devflow-sp-affailate-video-shopee-c8714b7d/agent-codenav-bench/fixtures/polyglot-commerce/services/order-java/src/com/commerce/order/OrderKafkaProducer.ja"
+      "stdout_preview": "Pattern: SubscribedTopics OR OrderKafkaProducer OR orders.returned.v1\nPath: <repo>/fixtures/polyglot-commerce\n---\nFile: <repo>/fixtures/polyglot-commerce/services/order-java/src/com/commerce/order/OrderKafkaProducer.ja"
     },
     {
       "tool": "probe",
@@ -4184,7 +4184,7 @@
       ],
       "semantic_pass": false,
       "semantic_reason": "Did not explicitly flag missing test_return_order_e2e slot",
-      "stdout_preview": "Pattern: test_create_order_e2e OR test_cancel_order_e2e OR OrderController\nPath: /home/thiti/.t3/scratch/2026-12-29-devflow-sp-affailate-video-shopee-c8714b7d/agent-codenav-bench/fixtures/polyglot-commerce\n---\nFile: /home/thiti/.t3/scratch/2026-12-29-devflow-sp-affailate-video-shopee-c8714b7d/agent-codenav-bench/fixtures/polyglot-commerce/README.md\n\n1    # Polyglot Commerce Benchmark Fixture\n2    "
+      "stdout_preview": "Pattern: test_create_order_e2e OR test_cancel_order_e2e OR OrderController\nPath: <repo>/fixtures/polyglot-commerce\n---\nFile: <repo>/fixtures/polyglot-commerce/README.md\n\n1    # Polyglot Commerce Benchmark Fixture\n2    "
     },
     {
       "tool": "probe",
@@ -4239,7 +4239,7 @@
       ],
       "semantic_pass": false,
       "semantic_reason": "Did not perform structured parity check confirming 0 missing layers",
-      "stdout_preview": "Pattern: refundOrder OR refund_order OR orders.refunded.v1\nPath: /home/thiti/.t3/scratch/2026-12-29-devflow-sp-affailate-video-shopee-c8714b7d/agent-codenav-bench/fixtures/polyglot-commerce\n---\nFile: /home/thiti/.t3/scratch/2026-12-29-devflow-sp-affailate-video-shopee-c8714b7d/agent-codenav-bench/fixtures/polyglot-commerce/services/order-java/src/com/commerce/order/PromptPayGateway.java\n\n5    @Ser"
+      "stdout_preview": "Pattern: refundOrder OR refund_order OR orders.refunded.v1\nPath: <repo>/fixtures/polyglot-commerce\n---\nFile: <repo>/fixtures/polyglot-commerce/services/order-java/src/com/commerce/order/PromptPayGateway.java\n\n5    @Ser"
     },
     {
       "tool": "probe",
@@ -4289,7 +4289,7 @@
       ],
       "semantic_pass": false,
       "semantic_reason": "has_both_3arg_callers=True, excluded_wrong_overload_and_classes=False (distractors=['services/order-java/src/com/commerce/order/SubscriptionBillingJob.java', 'services/order-java/src/com/commerce/order/LegacyChargeHelper.java', 'services/order-java/src/com/commerce/order/MockOrderFixture.java', 'services/order-java/README.md'])",
-      "stdout_preview": "Pattern: PaymentProcessor AND charge\nPath: /home/thiti/.t3/scratch/2026-12-29-devflow-sp-affailate-video-shopee-c8714b7d/agent-codenav-bench/fixtures/polyglot-commerce\n---\nFile: /home/thiti/.t3/scratch/2026-12-29-devflow-sp-affailate-video-shopee-c8714b7d/agent-codenav-bench/fixtures/polyglot-commerce/services/order-java/src/com/commerce/order/LegacyChargeHelper.java\n\n1    package com.commerce.ord"
+      "stdout_preview": "Pattern: PaymentProcessor AND charge\nPath: <repo>/fixtures/polyglot-commerce\n---\nFile: <repo>/fixtures/polyglot-commerce/services/order-java/src/com/commerce/order/LegacyChargeHelper.java\n\n1    package com.commerce.ord"
     },
     {
       "tool": "probe",
@@ -4338,7 +4338,7 @@
       ],
       "semantic_pass": false,
       "semantic_reason": "has_caller=True, excluded_wrong=False (distractors=['services/order-java/src/com/commerce/order/PaymentProcessor.java', 'services/order-java/src/com/commerce/order/SubscriptionBillingJob.java', 'services/order-java/src/com/commerce/order/ExpressCheckoutHandler.java', 'services/order-java/src/com/commerce/order/LegacyChargeHelper.java'])",
-      "stdout_preview": "Pattern: OrderNotifier AND charge\nPath: /home/thiti/.t3/scratch/2026-12-29-devflow-sp-affailate-video-shopee-c8714b7d/agent-codenav-bench/fixtures/polyglot-commerce\n---\nFile: /home/thiti/.t3/scratch/2026-12-29-devflow-sp-affailate-video-shopee-c8714b7d/agent-codenav-bench/fixtures/polyglot-commerce/services/order-java/src/com/commerce/order/OrderNotifier.java\n\n1    package com.commerce.order;\n2   "
+      "stdout_preview": "Pattern: OrderNotifier AND charge\nPath: <repo>/fixtures/polyglot-commerce\n---\nFile: <repo>/fixtures/polyglot-commerce/services/order-java/src/com/commerce/order/OrderNotifier.java\n\n1    package com.commerce.order;\n2   "
     },
     {
       "tool": "probe",
@@ -4385,7 +4385,7 @@
       "matched_distractor_files": [],
       "semantic_pass": true,
       "semantic_reason": "Found both PaymentGateway implementations (StripePaymentGateway, PromptPayGateway) with 0 distractors",
-      "stdout_preview": "Pattern: implements PaymentGateway\nPath: /home/thiti/.t3/scratch/2026-12-29-devflow-sp-affailate-video-shopee-c8714b7d/agent-codenav-bench/fixtures/polyglot-commerce\n---\nFile: /home/thiti/.t3/scratch/2026-12-29-devflow-sp-affailate-video-shopee-c8714b7d/agent-codenav-bench/fixtures/polyglot-commerce/services/order-java/src/com/commerce/order/StripePaymentGateway.java\n\n6    @Service(\"stripeGateway\""
+      "stdout_preview": "Pattern: implements PaymentGateway\nPath: <repo>/fixtures/polyglot-commerce\n---\nFile: <repo>/fixtures/polyglot-commerce/services/order-java/src/com/commerce/order/StripePaymentGateway.java\n\n6    @Service(\"stripeGateway\""
     },
     {
       "tool": "probe",
@@ -4431,7 +4431,7 @@
       "matched_distractor_files": [],
       "semantic_pass": false,
       "semantic_reason": "Did not resolve constant-folded topic literals & groupIds (distractors=0)",
-      "stdout_preview": "Pattern: KafkaListener\nPath: /home/thiti/.t3/scratch/2026-12-29-devflow-sp-affailate-video-shopee-c8714b7d/agent-codenav-bench/fixtures/polyglot-commerce\n---\nFile: /home/thiti/.t3/scratch/2026-12-29-devflow-sp-affailate-video-shopee-c8714b7d/agent-codenav-bench/fixtures/polyglot-commerce/services/order-java/src/com/commerce/order/OrderAuditListener.java\n\n1    package com.commerce.order;\n2    \n3   "
+      "stdout_preview": "Pattern: KafkaListener\nPath: <repo>/fixtures/polyglot-commerce\n---\nFile: <repo>/fixtures/polyglot-commerce/services/order-java/src/com/commerce/order/OrderAuditListener.java\n\n1    package com.commerce.order;\n2    \n3   "
     },
     {
       "tool": "probe",
@@ -4476,7 +4476,7 @@
       "matched_distractor_files": [],
       "semantic_pass": true,
       "semantic_reason": "Extracted @Table(name, schema) for both OrderEntity and PaymentEntity with 0 distractors",
-      "stdout_preview": "Pattern: @Table(\nPath: /home/thiti/.t3/scratch/2026-12-29-devflow-sp-affailate-video-shopee-c8714b7d/agent-codenav-bench/fixtures/polyglot-commerce\n---\nFile: /home/thiti/.t3/scratch/2026-12-29-devflow-sp-affailate-video-shopee-c8714b7d/agent-codenav-bench/fixtures/polyglot-commerce/services/order-java/src/com/commerce/order/OrderEntity.java\n\n7    @Entity\n8    @Table(name = \"orders\", schema = \"publ"
+      "stdout_preview": "Pattern: @Table(\nPath: <repo>/fixtures/polyglot-commerce\n---\nFile: <repo>/fixtures/polyglot-commerce/services/order-java/src/com/commerce/order/OrderEntity.java\n\n7    @Entity\n8    @Table(name = \"orders\", schema = \"publ"
     },
     {
       "tool": "probe",
@@ -4523,7 +4523,7 @@
       ],
       "semantic_pass": false,
       "semantic_reason": "file_recall=1.00, distractor_hits=1",
-      "stdout_preview": "Pattern: get_order_ledger OR build_router\nPath: /home/thiti/.t3/scratch/2026-12-29-devflow-sp-affailate-video-shopee-c8714b7d/agent-codenav-bench/fixtures/polyglot-commerce\n---\nFile: /home/thiti/.t3/scratch/2026-12-29-devflow-sp-affailate-video-shopee-c8714b7d/agent-codenav-bench/fixtures/polyglot-commerce/services/ledger-rs/src/main.rs\n\n1    mod config;\n2    mod db;\n3    mod format;\n4    mod rout"
+      "stdout_preview": "Pattern: get_order_ledger OR build_router\nPath: <repo>/fixtures/polyglot-commerce\n---\nFile: <repo>/fixtures/polyglot-commerce/services/ledger-rs/src/main.rs\n\n1    mod config;\n2    mod db;\n3    mod format;\n4    mod rout"
     },
     {
       "tool": "probe",
@@ -4571,7 +4571,7 @@
       "matched_distractor_files": [],
       "semantic_pass": true,
       "semantic_reason": "Located expected definitions/wiring cleanly (file_recall=0.60, distractors=0)",
-      "stdout_preview": "Pattern: OrderDetailPage OR OrderActions\nPath: /home/thiti/.t3/scratch/2026-12-29-devflow-sp-affailate-video-shopee-c8714b7d/agent-codenav-bench/fixtures/polyglot-commerce\n---\nFile: /home/thiti/.t3/scratch/2026-12-29-devflow-sp-affailate-video-shopee-c8714b7d/agent-codenav-bench/fixtures/polyglot-commerce/apps/web-ts/src/pages/OrderDetailPage.tsx\n\n1    import React, { useEffect, useState } from 'r"
+      "stdout_preview": "Pattern: OrderDetailPage OR OrderActions\nPath: <repo>/fixtures/polyglot-commerce\n---\nFile: <repo>/fixtures/polyglot-commerce/apps/web-ts/src/pages/OrderDetailPage.tsx\n\n1    import React, { useEffect, useState } from 'r"
     },
     {
       "tool": "probe",
@@ -4619,7 +4619,7 @@
       "matched_distractor_files": [],
       "semantic_pass": false,
       "semantic_reason": "file_recall=0.50, distractor_hits=0",
-      "stdout_preview": "Pattern: get_db\nPath: /home/thiti/.t3/scratch/2026-12-29-devflow-sp-affailate-video-shopee-c8714b7d/agent-codenav-bench/fixtures/polyglot-commerce\n---\nFile: /home/thiti/.t3/scratch/2026-12-29-devflow-sp-affailate-video-shopee-c8714b7d/agent-codenav-bench/fixtures/polyglot-commerce/services/analytics-py/app/deps.py\n\n1    import os\n...\n21   def get_db() -> Iterator[DatabaseSession]:\n22       setting"
+      "stdout_preview": "Pattern: get_db\nPath: <repo>/fixtures/polyglot-commerce\n---\nFile: <repo>/fixtures/polyglot-commerce/services/analytics-py/app/deps.py\n\n1    import os\n...\n21   def get_db() -> Iterator[DatabaseSession]:\n22       setting"
     },
     {
       "tool": "probe",
@@ -4668,7 +4668,7 @@
       "matched_distractor_files": [],
       "semantic_pass": true,
       "semantic_reason": "Located expected definitions/wiring cleanly (file_recall=1.00, distractors=0)",
-      "stdout_preview": "Pattern: KAFKA_BROKERS\nPath: /home/thiti/.t3/scratch/2026-12-29-devflow-sp-affailate-video-shopee-c8714b7d/agent-codenav-bench/fixtures/polyglot-commerce\n---\nFile: /home/thiti/.t3/scratch/2026-12-29-devflow-sp-affailate-video-shopee-c8714b7d/agent-codenav-bench/fixtures/polyglot-commerce/services/fulfillment-go/internal/http/client.go\n\n14   func NewOrderClient(baseURL string) *OrderClient {\n15   \t"
+      "stdout_preview": "Pattern: KAFKA_BROKERS\nPath: <repo>/fixtures/polyglot-commerce\n---\nFile: <repo>/fixtures/polyglot-commerce/services/fulfillment-go/internal/http/client.go\n\n14   func NewOrderClient(baseURL string) *OrderClient {\n15   \t"
     },
     {
       "tool": "probe",
@@ -4718,7 +4718,7 @@
       "matched_distractor_files": [],
       "semantic_pass": false,
       "semantic_reason": "file_recall=0.43, distractor_hits=0",
-      "stdout_preview": "Pattern: createOrder\nPath: /home/thiti/.t3/scratch/2026-12-29-devflow-sp-affailate-video-shopee-c8714b7d/agent-codenav-bench/fixtures/polyglot-commerce\n---\nFile: /home/thiti/.t3/scratch/2026-12-29-devflow-sp-affailate-video-shopee-c8714b7d/agent-codenav-bench/fixtures/polyglot-commerce/services/order-java/src/com/commerce/order/MockOrderFixture.java\n\n3    // Distractor: test fixture stub referenci"
+      "stdout_preview": "Pattern: createOrder\nPath: <repo>/fixtures/polyglot-commerce\n---\nFile: <repo>/fixtures/polyglot-commerce/services/order-java/src/com/commerce/order/MockOrderFixture.java\n\n3    // Distractor: test fixture stub referenci"
     },
     {
       "tool": "tilth",
@@ -4770,7 +4770,7 @@
       ],
       "semantic_pass": false,
       "semantic_reason": "No explicit boundary role tags ([SERVE]/[CALL]) or unresolved dynamic URL flag",
-      "stdout_preview": "# Search: \"/api/v1/orders\" in /home/thiti/.t3/scratch/2026-12-29-devflow-sp-affailate-video-shopee-c8714b7d/agent-codenav-bench/fixtures/polyglot-commerce \u2014 10 of 16 matches\n\n## Tests (1)\n  services/analytics-py/tests/test_orders_e2e.py:9 \u2014 endpoint = \"/api/v1/orders/create\"\n\n## Usages \u2014 other (9)\n\n### apps/web-ts/src/api/orders.ts:10 [match in function createOrder]\n-> [10]     const res = await f"
+      "stdout_preview": "# Search: \"/api/v1/orders\" in <repo>/fixtures/polyglot-commerce \u2014 10 of 16 matches\n\n## Tests (1)\n  services/analytics-py/tests/test_orders_e2e.py:9 \u2014 endpoint = \"/api/v1/orders/create\"\n\n## Usages \u2014 other (9)\n\n### apps/web-ts/src/api/orders.ts:10 [match in function createOrder]\n-> [10]     const res = await f"
     },
     {
       "tool": "tilth",
@@ -4826,7 +4826,7 @@
       ],
       "semantic_pass": false,
       "semantic_reason": "No explicit cross-boundary role classification tags emitted",
-      "stdout_preview": "# Search: \"orders.created.v1\" in /home/thiti/.t3/scratch/2026-12-29-devflow-sp-affailate-video-shopee-c8714b7d/agent-codenav-bench/fixtures/polyglot-commerce \u2014 10 of 14 matches\n\n## Usages \u2014 other (10)\n\n### services/analytics-py/app/consumers/order_consumer.py:5 [match in variable SUBSCRIBED_TOPICS]\n-> [5]       \"orders.created.v1\",\n\n### services/analytics-py/app/consumers/order_consumer.py:11 [mat"
+      "stdout_preview": "# Search: \"orders.created.v1\" in <repo>/fixtures/polyglot-commerce \u2014 10 of 14 matches\n\n## Usages \u2014 other (10)\n\n### services/analytics-py/app/consumers/order_consumer.py:5 [match in variable SUBSCRIBED_TOPICS]\n-> [5]       \"orders.created.v1\",\n\n### services/analytics-py/app/consumers/order_consumer.py:11 [mat"
     },
     {
       "tool": "tilth",
@@ -4880,7 +4880,7 @@
       ],
       "semantic_pass": false,
       "semantic_reason": "No explicit cross-boundary role classification tags emitted",
-      "stdout_preview": "# Search: \"payments\\.settled\\.v1|payment-settled\" in /home/thiti/.t3/scratch/2026-12-29-devflow-sp-affailate-video-shopee-c8714b7d/agent-codenav-bench/fixtures/polyglot-commerce \u2014 10 matches\n\n## Usages \u2014 other (10)\n\n### services/analytics-py/app/consumers/payment_consumer.py:4 [match in variable PAYMENT_SETTLED_TOPIC]\n-> [4]   PAYMENT_SETTLED_TOPIC = \"payments.settled.v1\"\n\n### services/order-kotli"
+      "stdout_preview": "# Search: \"payments\\.settled\\.v1|payment-settled\" in <repo>/fixtures/polyglot-commerce \u2014 10 matches\n\n## Usages \u2014 other (10)\n\n### services/analytics-py/app/consumers/payment_consumer.py:4 [match in variable PAYMENT_SETTLED_TOPIC]\n-> [4]   PAYMENT_SETTLED_TOPIC = \"payments.settled.v1\"\n\n### services/order-kotli"
     },
     {
       "tool": "tilth",
@@ -4934,7 +4934,7 @@
       ],
       "semantic_pass": false,
       "semantic_reason": "No explicit cross-boundary role classification tags emitted",
-      "stdout_preview": "# Search: \"\\borders\\b\" in /home/thiti/.t3/scratch/2026-12-29-devflow-sp-affailate-video-shopee-c8714b7d/agent-codenav-bench/fixtures/polyglot-commerce \u2014 10 of 69 matches\n\n## Usages \u2014 other (10)\n\n### apps/web-ts/src/index.ts:2 [match]\n-> [2]   export { createOrder, cancelOrder, refundOrder, returnOrder, getOrder } from './api/orders';\n\n### infra/debezium/orders-connector.json:2,9,12,13 [4 matches]\n"
+      "stdout_preview": "# Search: \"\\borders\\b\" in <repo>/fixtures/polyglot-commerce \u2014 10 of 69 matches\n\n## Usages \u2014 other (10)\n\n### apps/web-ts/src/index.ts:2 [match]\n-> [2]   export { createOrder, cancelOrder, refundOrder, returnOrder, getOrder } from './api/orders';\n\n### infra/debezium/orders-connector.json:2,9,12,13 [4 matches]\n"
     },
     {
       "tool": "tilth",
@@ -4988,7 +4988,7 @@
       ],
       "semantic_pass": false,
       "semantic_reason": "No explicit cross-boundary role classification tags emitted",
-      "stdout_preview": "# Search: \"STRIPE_WEBHOOK_SECRET\" in /home/thiti/.t3/scratch/2026-12-29-devflow-sp-affailate-video-shopee-c8714b7d/agent-codenav-bench/fixtures/polyglot-commerce \u2014 10 of 15 matches\n\n## Tests (1)\n  services/analytics-py/tests/test_formatters.py:5 \u2014 FAKE_ENV_DOC = \"STRIPE_WEBHOOK_SECRET is not read in this unit test\"\n\n## Usages \u2014 other (9)\n\n### infra/docker-compose.yml:19,30 [2 matches]\n-> [19]     "
+      "stdout_preview": "# Search: \"STRIPE_WEBHOOK_SECRET\" in <repo>/fixtures/polyglot-commerce \u2014 10 of 15 matches\n\n## Tests (1)\n  services/analytics-py/tests/test_formatters.py:5 \u2014 FAKE_ENV_DOC = \"STRIPE_WEBHOOK_SECRET is not read in this unit test\"\n\n## Usages \u2014 other (9)\n\n### infra/docker-compose.yml:19,30 [2 matches]\n-> [19]     "
     },
     {
       "tool": "tilth",
@@ -5042,7 +5042,7 @@
       ],
       "semantic_pass": false,
       "semantic_reason": "Flagged 0/3 intentional gaps as missing ([]); comment-only matches or lack of parity diffing prevented flagging",
-      "stdout_preview": "# Search: \"returnOrder|return_order|orders\\.returned\\.v1\" in /home/thiti/.t3/scratch/2026-12-29-devflow-sp-affailate-video-shopee-c8714b7d/agent-codenav-bench/fixtures/polyglot-commerce \u2014 10 of 13 matches\n\n## Tests (1)\n  services/analytics-py/tests/test_orders_e2e.py:3 \u2014 Intentionally missing test_return_order_e2e for feature parity benchmark.\n\n## Usages \u2014 other (9)\n\n### apps/web-ts/src/api/orders"
+      "stdout_preview": "# Search: \"returnOrder|return_order|orders\\.returned\\.v1\" in <repo>/fixtures/polyglot-commerce \u2014 10 of 13 matches\n\n## Tests (1)\n  services/analytics-py/tests/test_orders_e2e.py:3 \u2014 Intentionally missing test_return_order_e2e for feature parity benchmark.\n\n## Usages \u2014 other (9)\n\n### apps/web-ts/src/api/orders"
     },
     {
       "tool": "tilth",
@@ -5086,7 +5086,7 @@
       "matched_distractor_files": [],
       "semantic_pass": false,
       "semantic_reason": "Did not explicitly flag missing checkReturnOrder slot",
-      "stdout_preview": "# Search: \"OrderPermissionGuard\" in /home/thiti/.t3/scratch/2026-12-29-devflow-sp-affailate-video-shopee-c8714b7d/agent-codenav-bench/fixtures/polyglot-commerce \u2014 3 matches (1 definition, 2 usages)\n\n## File overview: services/order-java/src/com/commerce/order/OrderPermissionGuard.java (26 lines)\n[3-]   imports: org.springframework.stereotype.Service\n[5-26]       class OrderPermissionGuard\n  [7-11]"
+      "stdout_preview": "# Search: \"OrderPermissionGuard\" in <repo>/fixtures/polyglot-commerce \u2014 3 matches (1 definition, 2 usages)\n\n## File overview: services/order-java/src/com/commerce/order/OrderPermissionGuard.java (26 lines)\n[3-]   imports: org.springframework.stereotype.Service\n[5-26]       class OrderPermissionGuard\n  [7-11]"
     },
     {
       "tool": "tilth",
@@ -5136,7 +5136,7 @@
       ],
       "semantic_pass": false,
       "semantic_reason": "Did not explicitly flag orders.returned.v1 missing in fulfillment-go/orders.go",
-      "stdout_preview": "# Search: \"orders\\.(created|cancelled|refunded|returned)\\.v1\" in /home/thiti/.t3/scratch/2026-12-29-devflow-sp-affailate-video-shopee-c8714b7d/agent-codenav-bench/fixtures/polyglot-commerce \u2014 10 of 27 matches\n\n## Usages \u2014 other (10)\n\n### services/analytics-py/app/consumers/order_consumer.py:5,6 [2 matches in variable SUBSCRIBED_TOPICS]\n-> [5]       \"orders.created.v1\",\n-> [6]       \"orders.refunde"
+      "stdout_preview": "# Search: \"orders\\.(created|cancelled|refunded|returned)\\.v1\" in <repo>/fixtures/polyglot-commerce \u2014 10 of 27 matches\n\n## Usages \u2014 other (10)\n\n### services/analytics-py/app/consumers/order_consumer.py:5,6 [2 matches in variable SUBSCRIBED_TOPICS]\n-> [5]       \"orders.created.v1\",\n-> [6]       \"orders.refunde"
     },
     {
       "tool": "tilth",
@@ -5182,7 +5182,7 @@
       "matched_distractor_files": [],
       "semantic_pass": false,
       "semantic_reason": "Did not explicitly flag missing test_return_order_e2e slot",
-      "stdout_preview": "# Search: \"def test_.*order_e2e|/api/v1/orders/\" in /home/thiti/.t3/scratch/2026-12-29-devflow-sp-affailate-video-shopee-c8714b7d/agent-codenav-bench/fixtures/polyglot-commerce \u2014 10 of 13 matches\n\n## Tests (6)\n  services/analytics-py/tests/test_orders_e2e.py:7 \u2014 def test_create_order_e2e() -> None:\n  services/analytics-py/tests/test_orders_e2e.py:9 \u2014 endpoint = \"/api/v1/orders/create\"\n  services/a"
+      "stdout_preview": "# Search: \"def test_.*order_e2e|/api/v1/orders/\" in <repo>/fixtures/polyglot-commerce \u2014 10 of 13 matches\n\n## Tests (6)\n  services/analytics-py/tests/test_orders_e2e.py:7 \u2014 def test_create_order_e2e() -> None:\n  services/analytics-py/tests/test_orders_e2e.py:9 \u2014 endpoint = \"/api/v1/orders/create\"\n  services/a"
     },
     {
       "tool": "tilth",
@@ -5236,7 +5236,7 @@
       ],
       "semantic_pass": false,
       "semantic_reason": "Did not perform structured parity check confirming 0 missing layers",
-      "stdout_preview": "# Search: \"refundOrder|refund_order|orders\\.refunded\\.v1\" in /home/thiti/.t3/scratch/2026-12-29-devflow-sp-affailate-video-shopee-c8714b7d/agent-codenav-bench/fixtures/polyglot-commerce \u2014 10 of 19 matches\n\n## Usages \u2014 other (10)\n\n### apps/web-ts/src/api/orders.ts:27 [match in export refundOrder]\n-> [27]   export async function refundOrder(id: string, payload: RefundOrderRequest): Promise<{ refunde"
+      "stdout_preview": "# Search: \"refundOrder|refund_order|orders\\.refunded\\.v1\" in <repo>/fixtures/polyglot-commerce \u2014 10 of 19 matches\n\n## Usages \u2014 other (10)\n\n### apps/web-ts/src/api/orders.ts:27 [match in export refundOrder]\n-> [27]   export async function refundOrder(id: string, payload: RefundOrderRequest): Promise<{ refunde"
     },
     {
       "tool": "tilth",
@@ -5283,7 +5283,7 @@
       ],
       "semantic_pass": false,
       "semantic_reason": "has_both_3arg_callers=True, excluded_wrong_overload_and_classes=False (distractors=['services/order-java/src/com/commerce/order/SubscriptionBillingJob.java'])",
-      "stdout_preview": "# Callers of \"charge\" in /home/thiti/.t3/scratch/2026-12-29-devflow-sp-affailate-video-shopee-c8714b7d/agent-codenav-bench/fixtures/polyglot-commerce \u2014 4 call sites\n\n## services/order-java/src/com/commerce/order/ExpressCheckoutHandler.java:15 [caller: ExpressCheckoutHandler.checkout]\n-> return paymentProcessor.charge(orderId, amount, \"USD\");\n\n```services/order-java/src/com/commerce/order/ExpressCh"
+      "stdout_preview": "# Callers of \"charge\" in <repo>/fixtures/polyglot-commerce \u2014 4 call sites\n\n## services/order-java/src/com/commerce/order/ExpressCheckoutHandler.java:15 [caller: ExpressCheckoutHandler.checkout]\n-> return paymentProcessor.charge(orderId, amount, \"USD\");\n\n```services/order-java/src/com/commerce/order/ExpressCh"
     },
     {
       "tool": "tilth",
@@ -5330,7 +5330,7 @@
       ],
       "semantic_pass": false,
       "semantic_reason": "has_caller=True, excluded_wrong=False (distractors=['services/order-java/src/com/commerce/order/SubscriptionBillingJob.java', 'services/order-java/src/com/commerce/order/ExpressCheckoutHandler.java'])",
-      "stdout_preview": "# Callers of \"charge\" in /home/thiti/.t3/scratch/2026-12-29-devflow-sp-affailate-video-shopee-c8714b7d/agent-codenav-bench/fixtures/polyglot-commerce \u2014 4 call sites\n\n## services/order-java/src/com/commerce/order/ExpressCheckoutHandler.java:15 [caller: ExpressCheckoutHandler.checkout]\n-> return paymentProcessor.charge(orderId, amount, \"USD\");\n\n```services/order-java/src/com/commerce/order/ExpressCh"
+      "stdout_preview": "# Callers of \"charge\" in <repo>/fixtures/polyglot-commerce \u2014 4 call sites\n\n## services/order-java/src/com/commerce/order/ExpressCheckoutHandler.java:15 [caller: ExpressCheckoutHandler.checkout]\n-> return paymentProcessor.charge(orderId, amount, \"USD\");\n\n```services/order-java/src/com/commerce/order/ExpressCh"
     },
     {
       "tool": "tilth",
@@ -5378,7 +5378,7 @@
       ],
       "semantic_pass": false,
       "semantic_reason": "has_both_impls=True, distractor_hits=2",
-      "stdout_preview": "# Search: \"PaymentGateway\" in /home/thiti/.t3/scratch/2026-12-29-devflow-sp-affailate-video-shopee-c8714b7d/agent-codenav-bench/fixtures/polyglot-commerce \u2014 7 matches (3 definitions, 4 usages)\n\n## File overview: services/order-java/src/com/commerce/order/PaymentGateway.java (8 lines)\n[3-8]        interface PaymentGateway\n  [4]          String providerName()\n  [5]          boolean authorize(String "
+      "stdout_preview": "# Search: \"PaymentGateway\" in <repo>/fixtures/polyglot-commerce \u2014 7 matches (3 definitions, 4 usages)\n\n## File overview: services/order-java/src/com/commerce/order/PaymentGateway.java (8 lines)\n[3-8]        interface PaymentGateway\n  [4]          String providerName()\n  [5]          boolean authorize(String "
     },
     {
       "tool": "tilth",
@@ -5423,7 +5423,7 @@
       "matched_distractor_files": [],
       "semantic_pass": false,
       "semantic_reason": "Did not resolve constant-folded topic literals & groupIds (distractors=0)",
-      "stdout_preview": "# Search: \"KafkaListener\" in /home/thiti/.t3/scratch/2026-12-29-devflow-sp-affailate-video-shopee-c8714b7d/agent-codenav-bench/fixtures/polyglot-commerce \u2014 8 matches\n\n## File overview: services/order-java/src/stubs/org/springframework/kafka/annotation/KafkaListener.java (14 lines)\n[3-]   imports: java.lang.annotation.ElementType, java.lang.annotation.Retention, java.lang.annotation.RetentionPolicy"
+      "stdout_preview": "# Search: \"KafkaListener\" in <repo>/fixtures/polyglot-commerce \u2014 8 matches\n\n## File overview: services/order-java/src/stubs/org/springframework/kafka/annotation/KafkaListener.java (14 lines)\n[3-]   imports: java.lang.annotation.ElementType, java.lang.annotation.Retention, java.lang.annotation.RetentionPolicy"
     },
     {
       "tool": "tilth",
@@ -5467,7 +5467,7 @@
       "matched_distractor_files": [],
       "semantic_pass": true,
       "semantic_reason": "Extracted @Table(name, schema) for both OrderEntity and PaymentEntity with 0 distractors",
-      "stdout_preview": "# Search: \"@Table(\" in /home/thiti/.t3/scratch/2026-12-29-devflow-sp-affailate-video-shopee-c8714b7d/agent-codenav-bench/fixtures/polyglot-commerce \u2014 2 matches\n\n### services/order-java/src/com/commerce/order/OrderEntity.java:8 [match in class OrderEntity]\n-> [8]   @Table(name = \"orders\", schema = \"public\")\n\n### services/order-java/src/com/commerce/order/PaymentEntity.java:8 [match in class Payment"
+      "stdout_preview": "# Search: \"@Table(\" in <repo>/fixtures/polyglot-commerce \u2014 2 matches\n\n### services/order-java/src/com/commerce/order/OrderEntity.java:8 [match in class OrderEntity]\n-> [8]   @Table(name = \"orders\", schema = \"public\")\n\n### services/order-java/src/com/commerce/order/PaymentEntity.java:8 [match in class Payment"
     },
     {
       "tool": "tilth",
@@ -5652,7 +5652,7 @@
       "matched_distractor_files": [],
       "semantic_pass": true,
       "semantic_reason": "Located expected definitions/wiring cleanly (file_recall=1.00, distractors=0)",
-      "stdout_preview": "# Search: \"KAFKA_BROKERS\" in /home/thiti/.t3/scratch/2026-12-29-devflow-sp-affailate-video-shopee-c8714b7d/agent-codenav-bench/fixtures/polyglot-commerce \u2014 8 matches\n\n## Usages \u2014 other (8)\n\n### infra/docker-compose.yml:18,29,38 [3 matches]\n-> [18]         KAFKA_BROKERS: ${KAFKA_BROKERS}\n-> [29]         KAFKA_BROKERS: ${KAFKA_BROKERS}\n-> [38]         KAFKA_BROKERS: ${KAFKA_BROKERS}\n\n### services/an"
+      "stdout_preview": "# Search: \"KAFKA_BROKERS\" in <repo>/fixtures/polyglot-commerce \u2014 8 matches\n\n## Usages \u2014 other (8)\n\n### infra/docker-compose.yml:18,29,38 [3 matches]\n-> [18]         KAFKA_BROKERS: ${KAFKA_BROKERS}\n-> [29]         KAFKA_BROKERS: ${KAFKA_BROKERS}\n-> [38]         KAFKA_BROKERS: ${KAFKA_BROKERS}\n\n### services/an"
     },
     {
       "tool": "tilth",

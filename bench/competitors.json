@@ -35,7 +35,7 @@
       "cli_skill_tokens": 0,
       "schema_measurement_method": "cli-only (zero MCP tax)",
       "runnable_locally": true,
-      "command_path_or_cmd": "/home/thiti/.local/bin/rg",
+      "command_path_or_cmd": "~/.local/bin/rg",
       "notes": "Baseline fast regex search (pcre2 enabled). Zero indexing, zero MCP schema overhead."
     },
     {
@@ -55,8 +55,8 @@
       "mcp_total_tokens": 3151,
       "schema_measurement_method": "live local files in antigravity-acp/mcp/codegraph/ (4 JSON files = 5,471 B; instructions.md = 7,131 B; combined = 12,602 B)",
       "runnable_locally": true,
-      "command_path_or_cmd": "/home/thiti/.local/bin/codegraph",
-      "notes": "Symlink to /home/thiti/.codegraph/versions/v1.0.1/bin/codegraph (@colbymchenry/codegraph). Uses web-tree-sitter + tree-sitter-wasms + SQLite .codegraph/ index; supports init/index/sync/status/query CLI and 4-tool MCP server (codegraph_callers, codegraph_explore, codegraph_node, codegraph_search)."
+      "command_path_or_cmd": "~/.local/bin/codegraph",
+      "notes": "Symlink to ~/.codegraph/versions/v1.0.1/bin/codegraph (@colbymchenry/codegraph). Uses web-tree-sitter + tree-sitter-wasms + SQLite .codegraph/ index; supports init/index/sync/status/query CLI and 4-tool MCP server (codegraph_callers, codegraph_explore, codegraph_node, codegraph_search)."
     },
     {
       "name": "aider",
@@ -121,7 +121,7 @@
       "cli_skill_tokens": 150,
       "schema_measurement_method": "cli-only (zero MCP tax; optional ~150-token skill hint)",
       "runnable_locally": true,
-      "command_path_or_cmd": "/home/thiti/.t3/scratch/2026-12-29-devflow-sp-affailate-video-shopee-c8714b7d/agent-codenav-bench/bench/.tools/ast-grep/ast-grep",
+      "command_path_or_cmd": "<repo>/bench/.tools/ast-grep/ast-grep",
       "notes": "Installed glibc x86_64 release binary (musl zip failed to execute on Ubuntu 26.04). Also includes companion sg binary in the same directory."
     },
     {
@@ -186,7 +186,7 @@
       "cli_skill_tokens": 150,
       "schema_measurement_method": "cli-only for Rust binary (probe --mcp is unsupported; MCP wrapper lives in npm @probelabs/probe v0.6.0-rc332)",
       "runnable_locally": true,
-      "command_path_or_cmd": "/home/thiti/.t3/scratch/2026-12-29-devflow-sp-affailate-video-shopee-c8714b7d/agent-codenav-bench/bench/.tools/probe/probe-v0.6.0-rc356-x86_64-unknown-linux-musl/probe",
+      "command_path_or_cmd": "<repo>/bench/.tools/probe/probe-v0.6.0-rc356-x86_64-unknown-linux-musl/probe",
       "notes": "Static musl binary verified via --version (probe-code 0.6.0). Supports search, extract, symbols, query (AST), grep, lsp (optional daemon), benchmark. Default search requires no index and no JVM."
     },
     {
@@ -208,7 +208,7 @@
       "cli_skill_compact_hint_tokens": 150,
       "schema_measurement_method": "live JSON-RPC tools/list via tilth --mcp (6 tools: tilth_search, tilth_read, tilth_list, tilth_deps, tilth_grok, tilth_diff = 10,241 B; 0 B instructions). CLI mode has 0 MCP schema tokens; bundled skills/SKILL.md = 8,164 B (~2,036 tok) if loaded in full.",
       "runnable_locally": true,
-      "command_path_or_cmd": "/home/thiti/.t3/scratch/2026-12-29-devflow-sp-affailate-video-shopee-c8714b7d/agent-codenav-bench/bench/.tools/tilth/tilth",
+      "command_path_or_cmd": "<repo>/bench/.tools/tilth/tilth",
       "notes": "Static musl binary verified via --version (tilth 0.18.0) and live --mcp handshake. 17 languages; supports grok (def+doc+callees+callers+siblings+tests), diff (function-level), overview, and smart outline reads. Zero index and zero JVM required."
     },
     {
