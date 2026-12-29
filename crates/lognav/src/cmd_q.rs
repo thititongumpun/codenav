@@ -315,21 +315,17 @@ fn compact_dist_value(field: &str, v: &Value, redact_cfg: RedactConfig) -> Optio
             first.to_string()
         }
         Value::Object(map) => {
-            if let Some(m) = map
+            let m = map
                 .get("type")
                 .or_else(|| map.get("name"))
                 .or_else(|| map.get("message"))
                 .or_else(|| map.get("msg"))
-                .and_then(Value::as_str)
-            {
-                let first = m.lines().next().unwrap_or(m).trim();
-                if first.is_empty() {
-                    return None;
-                }
-                first.to_string()
-            } else {
+                .and_then(Value::as_str)?;
+            let first = m.lines().next().unwrap_or(m).trim();
+            if first.is_empty() {
                 return None;
             }
+            first.to_string()
         }
         Value::Array(_) => return None,
     };
