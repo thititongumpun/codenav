@@ -1,0 +1,11 @@
+spring:
+  datasource:
+    hikari:
+      maximum-pool-size: ${DB_POOL_MAX:40}
+
+app:
+  topics:
+    payment-settled: payments.settled.v1
+    order-created: orders.created.v1
+  stripe:
+    webhook-secret: ${STRIPE_WEBHOOK_SECRET}

@@ -1,0 +1,190 @@
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::fmt;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum Role {
+    Serve,
+    Call,
+    Produce,
+    Consume,
+    TableDef,
+    Query,
+    Cdc,
+    ConfigDef,
+    ConfigRead,
+    DiImpl,
+}
+
+impl Role {
+    pub fn as_tag(self) -> &'static str {
+        match self {
+            Role::Serve => "SERVE",
+            Role::Call => "CALL",
+            Role::Produce => "PRODUCE",
+            Role::Consume => "CONSUME",
+            Role::TableDef => "TABLE_DEF",
+            Role::Query => "QUERY",
+            Role::Cdc => "CDC",
+            Role::ConfigDef => "CONFIG_DEF",
+            Role::ConfigRead => "CONFIG_READ",
+            Role::DiImpl => "DI_IMPL",
+        }
+    }
+
+    pub fn bracketed(self) -> String {
+        format!("[{}]", self.as_tag())
+    }
+}
+
+impl fmt::Display for Role {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_tag())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ContractKind {
+    Route,
+    Topic,
+    Table,
+    Env,
+    Di,
+}
+
+impl ContractKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ContractKind::Route => "route",
+            ContractKind::Topic => "topic",
+            ContractKind::Table => "table",
+            ContractKind::Env => "env",
+            ContractKind::Di => "di",
+        }
+    }
+}
+
+impl fmt::Display for ContractKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Lang {
+    Java,
+    Kotlin,
+    Python,
+    TypeScript,
+    JavaScript,
+    Go,
+    Rust,
+    Yaml,
+    Toml,
+    Properties,
+    Env,
+    Sql,
+    Json,
+    Dockerfile,
+}
+
+impl Lang {
+    pub fn short(self) -> &'static str {
+        match self {
+            Lang::Java => "java",
+            Lang::Kotlin => "kt",
+            Lang::Python => "py",
+            Lang::TypeScript => "ts",
+            Lang::JavaScript => "js",
+            Lang::Go => "go",
+            Lang::Rust => "rs",
+            Lang::Yaml => "yaml",
+            Lang::Toml => "toml",
+            Lang::Properties => "prop",
+            Lang::Env => "env",
+            Lang::Sql => "sql",
+            Lang::Json => "json",
+            Lang::Dockerfile => "docker",
+        }
+    }
+}
+
+impl fmt::Display for Lang {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.short())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Hit {
+    pub role: Role,
+    pub kind: ContractKind,
+    pub anchor: String,
+    pub raw_anchor: String,
+    pub lang: Lang,
+    pub file: String,
+    pub line: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub symbol: Option<String>,
+    pub snippet: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub via: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnresolvedHit {
+    pub role_hint: Role,
+    pub kind: ContractKind,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub partial_anchor: Option<String>,
+    pub lang: Lang,
+    pub file: String,
+    pub line: usize,
+    pub reason: String,
+    pub snippet: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TraceResult {
+    pub query: String,
+    pub normalized: String,
+    pub kind: Option<ContractKind>,
+    pub hits: Vec<Hit>,
+    pub unresolved: Vec<UnresolvedHit>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExtractedAnchor {
+    pub kind: ContractKind,
+    pub anchor: String,
+    pub raw_anchor: String,
+    pub role: Role,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub via: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FromResult {
+    pub source_file: String,
+    pub source_line: usize,
+    pub extracted: Vec<ExtractedAnchor>,
+    pub traces: Vec<TraceResult>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ContractSummary {
+    pub kind: ContractKind,
+    pub anchor: String,
+    pub roles: BTreeMap<String, usize>,
+    pub orphan: bool,
+    pub hits: Vec<Hit>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LsResult {
+    pub contracts: Vec<ContractSummary>,
+    pub unresolved: Vec<UnresolvedHit>,
+}

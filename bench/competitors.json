@@ -1,0 +1,253 @@
+{
+  "measured_at": "2026-12-29",
+  "host": {
+    "os": "Ubuntu 26.04 LTS x86_64",
+    "java": "OpenJDK 17.0.21.1"
+  },
+  "schema_tax_notes": {
+    "token_estimator": "bytes / 4 (approx ASCII/JSON heuristic)",
+    "cli_first_baseline": "0 MCP schema tokens; ~150-token compact CLI skill hint (note: tilth's full bundled skills/SKILL.md is 8,164 bytes / ~2,036 tokens if eagerly loaded)",
+    "live_measured": [
+      "codegraph (from local Antigravity MCP schema files: 5,471 B tools + 7,131 B instructions.md = 12,602 B / ~3,151 tok)",
+      "tilth --mcp (via live JSON-RPC tools/list: 10,241 B / ~2,560 tok, 0 B instructions)"
+    ],
+    "source_estimated": [
+      "jcodemunch-mcp (parsed 91 Tool() blocks in src/jcodemunch_mcp/server.py)",
+      "serena (parsed docstrings + arg counts of 40 non-JetBrains *Tool classes in src/serena/tools/)",
+      "codeTree (parsed docstrings + arg counts of 23 @mcp.tool defs in src/codetree/server.py)",
+      "ast-grep-mcp (parsed docstrings + arg counts of 4 @mcp.tool defs in main.py)"
+    ]
+  },
+  "competitors": [
+    {
+      "name": "ripgrep",
+      "repo": "BurntSushi/ripgrep",
+      "stars": 71364,
+      "language": "Rust",
+      "license": "Unlicense",
+      "pushed_at": "2026-12-23T18:01:37Z",
+      "version": "16.0.0",
+      "approach": "raw-regex-grep",
+      "requires_index": false,
+      "requires_jvm_for_java": false,
+      "mcp_tool_count": 0,
+      "estimated_schema_tokens": 0,
+      "cli_skill_tokens": 0,
+      "schema_measurement_method": "cli-only (zero MCP tax)",
+      "runnable_locally": true,
+      "command_path_or_cmd": "/home/thiti/.local/bin/rg",
+      "notes": "Baseline fast regex search (pcre2 enabled). Zero indexing, zero MCP schema overhead."
+    },
+    {
+      "name": "codegraph",
+      "repo": "colbymchenry/codegraph",
+      "stars": 81404,
+      "language": "TypeScript",
+      "license": "MIT",
+      "pushed_at": "2026-12-29T07:39:52Z",
+      "version": "1.0.1",
+      "approach": "tree-sitter-wasm-sqlite-knowledge-graph",
+      "requires_index": true,
+      "requires_jvm_for_java": false,
+      "mcp_tool_count": 4,
+      "estimated_schema_tokens": 1368,
+      "mcp_instructions_tokens": 1783,
+      "mcp_total_tokens": 3151,
+      "schema_measurement_method": "live local files in antigravity-acp/mcp/codegraph/ (4 JSON files = 5,471 B; instructions.md = 7,131 B; combined = 12,602 B)",
+      "runnable_locally": true,
+      "command_path_or_cmd": "/home/thiti/.local/bin/codegraph",
+      "notes": "Symlink to /home/thiti/.codegraph/versions/v1.0.1/bin/codegraph (@colbymchenry/codegraph). Uses web-tree-sitter + tree-sitter-wasms + SQLite .codegraph/ index; supports init/index/sync/status/query CLI and 4-tool MCP server (codegraph_callers, codegraph_explore, codegraph_node, codegraph_search)."
+    },
+    {
+      "name": "aider",
+      "repo": "Aider-AI/aider",
+      "stars": 50646,
+      "language": "Python",
+      "license": "Apache-2.0",
+      "pushed_at": "2026-05-22T14:02:20Z",
+      "version": null,
+      "approach": "tree-sitter-pagerank-repomap",
+      "requires_index": false,
+      "requires_jvm_for_java": false,
+      "mcp_tool_count": 0,
+      "estimated_schema_tokens": 0,
+      "schema_measurement_method": "no MCP server (library/terminal-agent repo map)",
+      "runnable_locally": false,
+      "command_path_or_cmd": null,
+      "notes": "Repo Map pioneer (tree-sitter tag extraction + PageRank graph ranking). Not installed in bench/.tools/ because it is a full AI pair-programming CLI rather than a standalone code-nav binary; could be imported as a Python module if needed."
+    },
+    {
+      "name": "serena",
+      "repo": "oraios/serena",
+      "stars": 32602,
+      "language": "Python",
+      "license": "GPL-3.0-or-later",
+      "pushed_at": "2026-12-28T13:31:03Z",
+      "version": "2.1.1.dev0 (main)",
+      "approach": "lsp-semantic-mcp-toolkit",
+      "requires_index": false,
+      "requires_jvm_for_java": true,
+      "mcp_tool_count": 34,
+      "mcp_tool_count_variants": {
+        "total_concrete_tool_classes": 52,
+        "non_jetbrains_tools": 40,
+        "jetbrains_tools": 12,
+        "claude_code_context_max_non_jetbrains": 34,
+        "symbol_memory_config_workflow_subset": 26
+      },
+      "estimated_schema_tokens": 11402,
+      "estimated_schema_tokens_variants": {
+        "non_jetbrains_40_tools": 11402,
+        "symbol_memory_config_workflow_26_tools": 6370
+      },
+      "schema_measurement_method": "source-estimated from src/serena/tools/*.py class+apply docstrings and arg counts (40 non-JetBrains tools ≈ 45,608 B; 26 subset ≈ 25,478 B)",
+      "runnable_locally": false,
+      "command_path_or_cmd": null,
+      "notes": "GitHub API reports license NOASSERTION (pyproject.toml declares GPL-3.0-or-later). Uses SolidLSP; Java requires Eclipse JDTLS with JDTLS_MIN_JDK_VERSION=21 (host has OpenJDK 17, so Serena downloads/extracts a bundled JRE 21 inside the vscode-java VSIX on first Java startup). Heavy Python deps (pywebview, anthropic, tiktoken, flask, mcp) + per-language LSP startup/download overhead. Contexts like claude-code.yml exclude 6 basic file/shell tools by default (prompt also instructs eager loading of deferred tools)."
+    },
+    {
+      "name": "ast-grep",
+      "repo": "ast-grep/ast-grep",
+      "stars": 17262,
+      "language": "Rust",
+      "license": "MIT",
+      "pushed_at": "2026-12-29T05:36:42Z",
+      "version": "0.51.4",
+      "approach": "tree-sitter-structural-ast-cli",
+      "requires_index": false,
+      "requires_jvm_for_java": false,
+      "mcp_tool_count": 0,
+      "estimated_schema_tokens": 0,
+      "cli_skill_tokens": 150,
+      "schema_measurement_method": "cli-only (zero MCP tax; optional ~150-token skill hint)",
+      "runnable_locally": true,
+      "command_path_or_cmd": "/home/thiti/.t3/scratch/2026-12-29-devflow-sp-affailate-video-shopee-c8714b7d/agent-codenav-bench/bench/.tools/ast-grep/ast-grep",
+      "notes": "Installed glibc x86_64 release binary (musl zip failed to execute on Ubuntu 26.04). Also includes companion sg binary in the same directory."
+    },
+    {
+      "name": "ast-grep-mcp",
+      "repo": "ast-grep/ast-grep-mcp",
+      "stars": 514,
+      "language": "Python",
+      "license": "MIT",
+      "pushed_at": "2026-12-26T09:38:37Z",
+      "version": null,
+      "approach": "tree-sitter-structural-ast-mcp",
+      "requires_index": false,
+      "requires_jvm_for_java": false,
+      "mcp_tool_count": 4,
+      "estimated_schema_tokens": 1150,
+      "schema_measurement_method": "source-estimated from main.py (4 @mcp.tool defs: dump_syntax_tree, test_match_code_rule, find_code, find_code_by_rule ≈ 4,601 B)",
+      "runnable_locally": false,
+      "command_path_or_cmd": null,
+      "notes": "Official MCP wrapper around ast-grep CLI. Not installed because the native ast-grep CLI binary runs directly with zero MCP schema tax."
+    },
+    {
+      "name": "jcodemunch-mcp",
+      "repo": "jgravelle/jcodemunch-mcp",
+      "stars": 2933,
+      "language": "Python",
+      "license": "LicenseRef-jCodeMunch-Dual-Use-1",
+      "pushed_at": "2026-12-29T06:42:27Z",
+      "version": "1.108.572 (main)",
+      "approach": "tree-sitter-symbol-index-mcp",
+      "requires_index": true,
+      "requires_jvm_for_java": false,
+      "mcp_tool_count": 91,
+      "mcp_tool_count_variants": {
+        "all_tools": 91,
+        "standard_tier": 78,
+        "core_tier": 17
+      },
+      "estimated_schema_tokens": 30830,
+      "estimated_schema_tokens_variants": {
+        "all_91_tools": 30830,
+        "standard_78_tools": 26471,
+        "core_17_tools": 6640
+      },
+      "schema_measurement_method": "source-estimated from compactified Tool() blocks in src/jcodemunch_mcp/server.py (list_tools spans 234,895 B raw Python; compactified: all 91 ≈ 123,319 B, STANDARD 78 ≈ 105,883 B, CORE 17 ≈ 26,558 B)",
+      "runnable_locally": false,
+      "command_path_or_cmd": null,
+      "notes": "GitHub API reports license NOASSERTION (dual-use: free non-commercial, paid commercial license). 81 languages via tree-sitter; requires indexing (index_repo/index_folder). Ships profile tiers (_TOOL_TIER_CORE=17, _TOOL_TIER_STANDARD=78, full=91) to manage massive MCP schema tax. Also contains a CLI entry point in package. Not installed locally to keep bench lightweight and avoid dual-use commercial constraints."
+    },
+    {
+      "name": "probe",
+      "repo": "probelabs/probe",
+      "stars": 761,
+      "language": "Rust",
+      "license": "Apache-2.0",
+      "pushed_at": "2026-12-22T16:37:49Z",
+      "version": "0.6.0 (v0.6.0-rc356)",
+      "approach": "hybrid-ripgrep-tree-sitter-bm25",
+      "requires_index": false,
+      "requires_jvm_for_java": false,
+      "mcp_tool_count": 0,
+      "estimated_schema_tokens": 0,
+      "cli_skill_tokens": 150,
+      "schema_measurement_method": "cli-only for Rust binary (probe --mcp is unsupported; MCP wrapper lives in npm @probelabs/probe v0.6.0-rc332)",
+      "runnable_locally": true,
+      "command_path_or_cmd": "/home/thiti/.t3/scratch/2026-12-29-devflow-sp-affailate-video-shopee-c8714b7d/agent-codenav-bench/bench/.tools/probe/probe-v0.6.0-rc356-x86_64-unknown-linux-musl/probe",
+      "notes": "Static musl binary verified via --version (probe-code 0.6.0). Supports search, extract, symbols, query (AST), grep, lsp (optional daemon), benchmark. Default search requires no index and no JVM."
+    },
+    {
+      "name": "tilth",
+      "repo": "jahala/tilth",
+      "stars": 365,
+      "language": "Rust",
+      "license": "MIT",
+      "pushed_at": "2026-12-28T11:28:06Z",
+      "version": "0.18.0",
+      "approach": "thin-ripgrep-tree-sitter-cli-and-mcp",
+      "requires_index": false,
+      "requires_jvm_for_java": false,
+      "mcp_tool_count": 6,
+      "estimated_schema_tokens": 2560,
+      "mcp_instructions_tokens": 0,
+      "mcp_total_tokens": 2560,
+      "cli_skill_tokens": 2036,
+      "cli_skill_compact_hint_tokens": 150,
+      "schema_measurement_method": "live JSON-RPC tools/list via tilth --mcp (6 tools: tilth_search, tilth_read, tilth_list, tilth_deps, tilth_grok, tilth_diff = 10,241 B; 0 B instructions). CLI mode has 0 MCP schema tokens; bundled skills/SKILL.md = 8,164 B (~2,036 tok) if loaded in full.",
+      "runnable_locally": true,
+      "command_path_or_cmd": "/home/thiti/.t3/scratch/2026-12-29-devflow-sp-affailate-video-shopee-c8714b7d/agent-codenav-bench/bench/.tools/tilth/tilth",
+      "notes": "Static musl binary verified via --version (tilth 0.18.0) and live --mcp handshake. 17 languages; supports grok (def+doc+callees+callers+siblings+tests), diff (function-level), overview, and smart outline reads. Zero index and zero JVM required."
+    },
+    {
+      "name": "codeTree",
+      "repo": "ThinkyMiner/codeTree",
+      "stars": 31,
+      "language": "Python",
+      "license": "MIT",
+      "pushed_at": "2026-11-12T09:14:39Z",
+      "version": null,
+      "approach": "tree-sitter-mcp-server",
+      "requires_index": true,
+      "requires_jvm_for_java": false,
+      "mcp_tool_count": 23,
+      "estimated_schema_tokens": 3484,
+      "schema_measurement_method": "source-estimated from src/codetree/server.py (23 @mcp.tool defs, docstrings + arg counts ≈ 13,936 B)",
+      "runnable_locally": false,
+      "command_path_or_cmd": null,
+      "notes": "FastMCP server with 23 tools across 10 languages via tree-sitter. Included for MCP schema-tax comparison only; not installed locally."
+    }
+  ],
+  "notable_unbenchmarked": [
+    {
+      "repo": "Graphify-Labs/graphify",
+      "stars": 166142,
+      "language": "Python",
+      "notes": "Spotted in GitHub search for 'tree-sitter mcp' — indexes code + docs + SQL + PDFs into a queryable graph."
+    },
+    {
+      "repo": "DeusData/codebase-memory-mcp",
+      "stars": 50448,
+      "language": "C",
+      "notes": "Spotted in GitHub search for 'tree-sitter mcp' — local code intelligence connecting code, docs, and infra."
+    },
+    {
+      "repo": "tirth8205/code-review-graph",
+      "stars": 33327,
+      "language": "Python",
+      "notes": "Spotted in GitHub search for 'tree-sitter mcp' — local-first persistent code intelligence graph for MCP and CLI."
+    }
+  ]
+}

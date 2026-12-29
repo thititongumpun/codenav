@@ -1,0 +1,47 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: commerce
+      POSTGRES_USER: commerce
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-dev}
+
+  kafka:
+    image: apache/kafka:3.8.0
+    environment:
+      KAFKA_NODE_ID: 1
+
+  order-service:
+    build: ../services/order-kotlin
+    environment:
+      DATABASE_URL: ${DATABASE_URL}
+      KAFKA_BROKERS: ${KAFKA_BROKERS}
+      STRIPE_WEBHOOK_SECRET: ${STRIPE_WEBHOOK_SECRET}
+      DB_POOL_MAX: ${DB_POOL_MAX:-20}
+    depends_on:
+      - postgres
+      - kafka
+
+  analytics-py:
+    build: ../services/analytics-py
+    environment:
+      DATABASE_URL: ${DATABASE_URL}
+      KAFKA_BROKERS: ${KAFKA_BROKERS}
+      STRIPE_WEBHOOK_SECRET: ${STRIPE_WEBHOOK_SECRET}
+    depends_on:
+      - postgres
+      - kafka
+
+  fulfillment-go:
+    build: ../services/fulfillment-go
+    environment:
+      KAFKA_BROKERS: ${KAFKA_BROKERS}
+    depends_on:
+      - kafka
+
+  ledger-rs:
+    build: ../services/ledger-rs
+    environment:
+      DATABASE_URL: ${DATABASE_URL}
+    depends_on:
+      - postgres

@@ -1,0 +1,15 @@
+# Rust build artifacts
+prototypes/*/target/
+
+# Downloaded competitor binaries (reproducible via bench/competitors.json)
+bench/.tools/
+
+# Python caches
+__pycache__/
+*.pyc
+.venv/
+
+# Temporary benchmark dirs & OS junk
+.DS_Store
+.codegraph/
+/tmp/

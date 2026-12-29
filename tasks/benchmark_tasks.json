@@ -1,0 +1,663 @@
+{
+  "benchmark_name": "polyglot-commerce-codenav-bench",
+  "version": "1.0.0",
+  "fixture_root": "fixtures/polyglot-commerce",
+  "java_classes_root": "fixtures/polyglot-commerce/services/order-java/build/classes",
+  "task_count": 20,
+  "categories": {
+    "cross_boundary": 5,
+    "feature_parity": 5,
+    "jvm_bytecode": 5,
+    "standard_nav": 5
+  },
+  "tasks": [
+    {
+      "id": "CB-01",
+      "category": "cross_boundary",
+      "title": "Trace HTTP endpoint /api/v1/orders/{id} across services and dynamic trap",
+      "prompt": "Find all code defining, referencing via constant, or calling the HTTP endpoint /api/v1/orders/{id} across all languages. Explicitly flag any dynamic URL construction that cannot be statically resolved.",
+      "anchor": "/api/v1/orders/{id}",
+      "expected_files": [
+        "services/order-kotlin/src/main/kotlin/com/commerce/order/OrderController.kt",
+        "apps/web-ts/src/api/orders.ts",
+        "services/fulfillment-go/internal/http/client.go",
+        "services/order-java/src/com/commerce/order/ApiPaths.java",
+        "apps/web-ts/src/api/dynamicClient.ts"
+      ],
+      "expected_roles_or_findings": [
+        "server_handler: services/order-kotlin/src/main/kotlin/com/commerce/order/OrderController.kt (@RequestMapping('/api/v1/orders') + @GetMapping('/{id}'))",
+        "ts_client: apps/web-ts/src/api/orders.ts (getOrder fetch(`/api/v1/orders/${id}`))",
+        "go_client: services/fulfillment-go/internal/http/client.go (FetchOrder fmt.Sprintf('%s/api/v1/orders/%s'))",
+        "constant_def: services/order-java/src/com/commerce/order/ApiPaths.java (ORDER_BY_ID = ORDERS_BASE + '/{id}')",
+        "unresolved_dynamic: apps/web-ts/src/api/dynamicClient.ts (`${getApiBase()}/orders/${action}`)"
+      ],
+      "distractor_files": [
+        "services/order-kotlin/src/main/kotlin/com/commerce/order/HealthController.kt",
+        "apps/web-ts/src/components/OrderBanner.tsx",
+        "docs/architecture.md"
+      ],
+      "tool_queries": {
+        "rg": "/api/v1/orders",
+        "ast_grep": "fetch($URL)",
+        "codegraph": "OrderController getOrder FetchOrder ORDER_BY_ID",
+        "wire": "http /api/v1/orders/{id}",
+        "twgrep": "http-route /api/v1/orders/{id}",
+        "classwise": "const ApiPaths.ORDER_BY_ID"
+      }
+    },
+    {
+      "id": "CB-02",
+      "category": "cross_boundary",
+      "title": "Trace Kafka topic orders.created.v1 across producer, consumers, constants, and YAML",
+      "prompt": "Find every service that produces or consumes the Kafka topic orders.created.v1, including Java constant references, constant-folded @KafkaListener annotations, and Spring YAML property indirection.",
+      "anchor": "orders.created.v1",
+      "expected_files": [
+        "services/order-java/src/com/commerce/order/TopicNames.java",
+        "services/order-java/src/com/commerce/order/OrderKafkaProducer.java",
+        "services/order-java/src/com/commerce/order/OrderAuditListener.java",
+        "services/order-kotlin/src/main/kotlin/com/commerce/order/OrderKafkaListener.kt",
+        "services/order-kotlin/src/main/resources/application.yml",
+        "services/order-kotlin/src/main/resources/application-prod.yml",
+        "services/analytics-py/app/consumers/order_consumer.py",
+        "services/fulfillment-go/internal/consumer/orders.go"
+      ],
+      "expected_roles_or_findings": [
+        "constant_def: TopicNames.ORDER_CREATED",
+        "java_producer: OrderKafkaProducer.publishOrderCreated",
+        "java_consumer_constant_folded: OrderAuditListener.onOrderEvent (@KafkaListener)",
+        "kotlin_consumer_yaml_indirect: OrderKafkaListener.onOrderCreated (${app.topics.order-created})",
+        "yaml_mapping: application.yml and application-prod.yml",
+        "python_consumer: order_consumer.py",
+        "go_consumer: internal/consumer/orders.go"
+      ],
+      "distractor_files": [
+        "services/order-java/src/com/commerce/order/MockOrderFixture.java",
+        "services/analytics-py/tests/test_formatters.py",
+        "services/order-java/README.md",
+        "docs/architecture.md"
+      ],
+      "tool_queries": {
+        "rg": "orders\\.created\\.v1",
+        "ast_grep": "@KafkaListener($$$)",
+        "codegraph": "ORDER_CREATED publishOrderCreated onOrderEvent onOrderCreated",
+        "wire": "kafka orders.created.v1",
+        "twgrep": "topic orders.created.v1",
+        "classwise": "annotation KafkaListener orders.created.v1"
+      }
+    },
+    {
+      "id": "CB-03",
+      "category": "cross_boundary",
+      "title": "Trace YAML-indirect Kafka topic payments.settled.v1",
+      "prompt": "Find all configuration mappings, listeners, constants, and consumers for the Kafka topic payments.settled.v1, including Spring @KafkaListener annotations using ${app.topics.payment-settled}.",
+      "anchor": "payments.settled.v1",
+      "expected_files": [
+        "services/order-kotlin/src/main/resources/application.yml",
+        "services/order-kotlin/src/main/resources/application-prod.yml",
+        "services/order-kotlin/src/main/kotlin/com/commerce/order/OrderKafkaListener.kt",
+        "services/order-java/src/com/commerce/order/TopicNames.java",
+        "services/order-java/src/com/commerce/order/OrderAuditListener.java",
+        "services/analytics-py/app/consumers/payment_consumer.py"
+      ],
+      "expected_roles_or_findings": [
+        "yaml_mapping: app.topics.payment-settled -> payments.settled.v1 in application.yml and application-prod.yml",
+        "kotlin_consumer: OrderKafkaListener.onPaymentSettled resolves ${app.topics.payment-settled}",
+        "java_constant: TopicNames.PAYMENT_SETTLED",
+        "java_consumer: OrderAuditListener.onPaymentSettled (constant-folded in bytecode)",
+        "python_consumer: payment_consumer.py handle_payment_settled"
+      ],
+      "distractor_files": [
+        "services/order-java/src/com/commerce/order/MockOrderFixture.java",
+        "services/ledger-rs/src/format.rs",
+        "docs/architecture.md",
+        "docs/runbook.md"
+      ],
+      "tool_queries": {
+        "rg": "payments\\.settled\\.v1|payment-settled",
+        "ast_grep": "@KafkaListener(topics = [$$$])",
+        "codegraph": "PAYMENT_SETTLED onPaymentSettled handle_payment_settled",
+        "wire": "kafka payments.settled.v1",
+        "twgrep": "topic payments.settled.v1",
+        "classwise": "annotation KafkaListener payments.settled.v1"
+      }
+    },
+    {
+      "id": "CB-04",
+      "category": "cross_boundary",
+      "title": "Trace SQL table orders across Flyway, JPA, Python queries, and Debezium CDC",
+      "prompt": "Find all schema definitions, ORM entity mappings, SQL reads/writes, foreign keys, and CDC connectors referencing the database table orders.",
+      "anchor": "orders",
+      "expected_files": [
+        "infra/migrations/V1__create_orders.sql",
+        "infra/migrations/V2__create_payments_ledger.sql",
+        "services/order-java/src/com/commerce/order/OrderEntity.java",
+        "services/analytics-py/app/queries/order_queries.py",
+        "services/analytics-py/app/consumers/order_consumer.py",
+        "infra/debezium/orders-connector.json"
+      ],
+      "expected_roles_or_findings": [
+        "ddl_create: V1__create_orders.sql CREATE TABLE orders",
+        "ddl_fk: V2__create_payments_ledger.sql REFERENCES orders (id)",
+        "jpa_entity: OrderEntity.java @Table(name = 'orders', schema = 'public')",
+        "sql_read: order_queries.py FROM orders / INNER JOIN orders",
+        "sql_write: order_consumer.py INSERT INTO orders / UPDATE orders",
+        "cdc_capture: orders-connector.json table.include.list=public.orders -> cdc.orders.v1"
+      ],
+      "distractor_files": [
+        "services/order-java/src/com/commerce/order/LegacyChargeHelper.java",
+        "services/analytics-py/app/utils/formatters.py",
+        "services/ledger-rs/src/format.rs",
+        "services/order-java/README.md",
+        "docs/architecture.md"
+      ],
+      "tool_queries": {
+        "rg": "\\borders\\b",
+        "ast_grep": "@Table($$$)",
+        "codegraph": "OrderEntity fetch_order_summary handle_order_event",
+        "wire": "sql table orders",
+        "twgrep": "table orders",
+        "classwise": "annotation Table orders"
+      }
+    },
+    {
+      "id": "CB-05",
+      "category": "cross_boundary",
+      "title": "Trace env var STRIPE_WEBHOOK_SECRET across Java, Kotlin, Python, YAML, and Docker",
+      "prompt": "Find all runtime readers and deployment/configuration injections of the environment variable STRIPE_WEBHOOK_SECRET, excluding tests, mock constants, and documentation.",
+      "anchor": "STRIPE_WEBHOOK_SECRET",
+      "expected_files": [
+        "services/order-java/src/com/commerce/order/StripePaymentGateway.java",
+        "services/order-kotlin/src/main/kotlin/com/commerce/order/PaymentWebhookController.kt",
+        "services/order-kotlin/src/main/resources/application.yml",
+        "services/order-kotlin/src/main/resources/application-prod.yml",
+        "services/analytics-py/app/deps.py",
+        "infra/docker-compose.yml"
+      ],
+      "expected_roles_or_findings": [
+        "java_reader: StripePaymentGateway.java (@Value + System.getenv)",
+        "kotlin_reader: PaymentWebhookController.kt (@Value)",
+        "yaml_binding: application.yml and application-prod.yml",
+        "python_reader: deps.py (os.environ['STRIPE_WEBHOOK_SECRET'])",
+        "compose_injection: infra/docker-compose.yml (order-service and analytics-py)"
+      ],
+      "distractor_files": [
+        "services/order-java/src/com/commerce/order/MockOrderFixture.java",
+        "services/analytics-py/tests/test_formatters.py",
+        "apps/web-ts/src/__tests__/currency.test.ts",
+        "docs/architecture.md",
+        "docs/runbook.md"
+      ],
+      "tool_queries": {
+        "rg": "STRIPE_WEBHOOK_SECRET",
+        "ast_grep": "@Value($$$)",
+        "codegraph": "StripePaymentGateway PaymentWebhookController get_settings",
+        "wire": "env STRIPE_WEBHOOK_SECRET",
+        "twgrep": "env STRIPE_WEBHOOK_SECRET",
+        "classwise": "annotation Value STRIPE_WEBHOOK_SECRET"
+      }
+    },
+    {
+      "id": "FP-01",
+      "category": "feature_parity",
+      "title": "Full parity audit of ReturnOrder vs CreateOrder, CancelOrder, and RefundOrder",
+      "prompt": "Compare the ReturnOrder feature end-to-end against sibling features CreateOrder, CancelOrder, and RefundOrder. Identify every missing layer or check across Java, Kotlin, Go, Python, and TypeScript.",
+      "anchor": "returnOrder",
+      "expected_files": [
+        "services/order-kotlin/src/main/kotlin/com/commerce/order/OrderController.kt",
+        "services/order-java/src/com/commerce/order/OrderService.java",
+        "services/order-java/src/com/commerce/order/OrderPermissionGuard.java",
+        "services/order-java/src/com/commerce/order/OrderKafkaProducer.java",
+        "services/fulfillment-go/internal/consumer/orders.go",
+        "services/analytics-py/tests/test_orders_e2e.py",
+        "apps/web-ts/src/api/orders.ts",
+        "apps/web-ts/src/components/OrderActions.tsx"
+      ],
+      "expected_roles_or_findings": [
+        "gap_1_permission_guard: OrderPermissionGuard.java is missing checkReturnOrder and OrderService.returnOrder omits guard call",
+        "gap_2_go_consumer: services/fulfillment-go/internal/consumer/orders.go omits orders.returned.v1",
+        "gap_3_python_e2e: services/analytics-py/tests/test_orders_e2e.py omits test_return_order_e2e"
+      ],
+      "distractor_files": [
+        "services/fulfillment-go/internal/metrics/noop.go",
+        "docs/runbook.md"
+      ],
+      "tool_queries": {
+        "rg": "returnOrder|return_order|orders\\.returned\\.v1",
+        "ast_grep": "fun $NAME($$$)",
+        "codegraph": "returnOrder checkReturnOrder publishOrderReturned",
+        "wire": "parity returnOrder vs createOrder cancelOrder refundOrder",
+        "twgrep": "parity returnOrder",
+        "classwise": "methods com.commerce.order.OrderPermissionGuard"
+      }
+    },
+    {
+      "id": "FP-02",
+      "category": "feature_parity",
+      "title": "Permission guard parity across order lifecycle operations",
+      "prompt": "Verify whether every mutating method in OrderService invokes a matching check* method on OrderPermissionGuard. Report any missing guard definition or call site.",
+      "anchor": "OrderPermissionGuard",
+      "expected_files": [
+        "services/order-java/src/com/commerce/order/OrderPermissionGuard.java",
+        "services/order-java/src/com/commerce/order/OrderService.java"
+      ],
+      "expected_roles_or_findings": [
+        "createOrder calls checkCreateOrder (present)",
+        "cancelOrder calls checkCancelOrder (present)",
+        "refundOrder calls checkRefundOrder (present)",
+        "returnOrder is MISSING checkReturnOrder in both OrderPermissionGuard and OrderService"
+      ],
+      "distractor_files": [
+        "docs/runbook.md"
+      ],
+      "tool_queries": {
+        "rg": "permissionGuard\\.check|check[A-Z][A-Za-z]+Order",
+        "ast_grep": "permissionGuard.$METHOD($$$)",
+        "codegraph": "OrderPermissionGuard OrderService",
+        "wire": "calls OrderPermissionGuard from OrderService",
+        "twgrep": "OrderPermissionGuard check",
+        "classwise": "callers com.commerce.order.OrderPermissionGuard"
+      }
+    },
+    {
+      "id": "FP-03",
+      "category": "feature_parity",
+      "title": "Go Kafka consumer parity for orders.*.v1 topics",
+      "prompt": "Compare all orders.*.v1 Kafka topics produced by OrderKafkaProducer against the topics actually subscribed and handled in fulfillment-go. Identify any unconsumed topic.",
+      "anchor": "orders.returned.v1",
+      "expected_files": [
+        "services/order-java/src/com/commerce/order/TopicNames.java",
+        "services/order-java/src/com/commerce/order/OrderKafkaProducer.java",
+        "services/fulfillment-go/internal/consumer/orders.go"
+      ],
+      "expected_roles_or_findings": [
+        "produced: orders.created.v1, orders.cancelled.v1, orders.refunded.v1, orders.returned.v1",
+        "consumed_in_go: orders.created.v1, orders.cancelled.v1, orders.refunded.v1",
+        "missing_in_go: orders.returned.v1 (only mentioned in a TODO comment in metrics/noop.go)"
+      ],
+      "distractor_files": [
+        "services/fulfillment-go/internal/metrics/noop.go",
+        "docs/architecture.md",
+        "docs/runbook.md"
+      ],
+      "tool_queries": {
+        "rg": "orders\\.(created|cancelled|refunded|returned)\\.v1",
+        "ast_grep": "var SubscribedTopics = []string{$$$}",
+        "codegraph": "OrderKafkaProducer SubscribedTopics HandleOrderEvent",
+        "wire": "kafka diff producer OrderKafkaProducer consumer fulfillment-go",
+        "twgrep": "orders.returned.v1",
+        "classwise": "fields com.commerce.order.TopicNames"
+      }
+    },
+    {
+      "id": "FP-04",
+      "category": "feature_parity",
+      "title": "Python E2E test coverage parity across order endpoints",
+      "prompt": "Compare the mutating order endpoints exposed by OrderController and called by apps/web-ts/src/api/orders.ts against the integration tests in services/analytics-py/tests/test_orders_e2e.py. Identify any untested endpoint.",
+      "anchor": "test_orders_e2e.py",
+      "expected_files": [
+        "services/order-kotlin/src/main/kotlin/com/commerce/order/OrderController.kt",
+        "apps/web-ts/src/api/orders.ts",
+        "services/analytics-py/tests/test_orders_e2e.py"
+      ],
+      "expected_roles_or_findings": [
+        "tested: /api/v1/orders/create, /api/v1/orders/{id}/cancel, /api/v1/orders/{id}/refund",
+        "missing_test: /api/v1/orders/{id}/return (no test_return_order_e2e)"
+      ],
+      "distractor_files": [
+        "services/analytics-py/tests/test_formatters.py",
+        "docs/runbook.md"
+      ],
+      "tool_queries": {
+        "rg": "def test_.*order_e2e|/api/v1/orders/",
+        "ast_grep": "def test_$NAME(): $$$",
+        "codegraph": "OrderController test_create_order_e2e test_cancel_order_e2e test_refund_order_e2e",
+        "wire": "parity OrderController endpoints vs test_orders_e2e",
+        "twgrep": "test_orders_e2e",
+        "classwise": "annotations OrderController"
+      }
+    },
+    {
+      "id": "FP-05",
+      "category": "feature_parity",
+      "title": "Control case: verify RefundOrder has 0 missing layers",
+      "prompt": "Audit the RefundOrder lifecycle feature across Kotlin controller, Java service, permission guard, Kafka producer, Go consumer, Python E2E test, and TypeScript client/UI. Confirm whether any layer is missing.",
+      "anchor": "refundOrder",
+      "expected_files": [
+        "services/order-kotlin/src/main/kotlin/com/commerce/order/OrderController.kt",
+        "services/order-java/src/com/commerce/order/OrderService.java",
+        "services/order-java/src/com/commerce/order/OrderPermissionGuard.java",
+        "services/order-java/src/com/commerce/order/OrderKafkaProducer.java",
+        "services/fulfillment-go/internal/consumer/orders.go",
+        "services/analytics-py/tests/test_orders_e2e.py",
+        "apps/web-ts/src/api/orders.ts",
+        "apps/web-ts/src/components/OrderActions.tsx"
+      ],
+      "expected_roles_or_findings": [
+        "missing_count: 0",
+        "all layers present: endpoint, service, checkRefundOrder guard, orders.refunded.v1 producer, Go consumer, Python e2e test, TS API call, UI button"
+      ],
+      "distractor_files": [
+        "services/order-java/src/com/commerce/order/LegacyChargeHelper.java",
+        "apps/web-ts/src/__tests__/currency.test.ts",
+        "services/fulfillment-go/internal/retry/backoff.go",
+        "docs/runbook.md"
+      ],
+      "tool_queries": {
+        "rg": "refundOrder|refund_order|orders\\.refunded\\.v1",
+        "ast_grep": "refundOrder($$$)",
+        "codegraph": "refundOrder checkRefundOrder publishOrderRefunded",
+        "wire": "parity refundOrder",
+        "twgrep": "refundOrder",
+        "classwise": "method com.commerce.order.OrderService#refundOrder"
+      }
+    },
+    {
+      "id": "JVM-01",
+      "category": "jvm_bytecode",
+      "title": "Exact callers of overloaded PaymentProcessor.charge(String, long, String)",
+      "prompt": "Find all exact callers of com.commerce.order.PaymentProcessor.charge(String, long, String). Exclude callers of the 2-arg overload charge(String, long), calls to OrderNotifier.charge(String), and unrelated LegacyChargeHelper.charge.",
+      "anchor": "com.commerce.order.PaymentProcessor#charge(Ljava/lang/String;JLjava/lang/String;)Ljava/lang/String;",
+      "expected_files": [
+        "services/order-java/src/com/commerce/order/PaymentProcessor.java",
+        "services/order-java/src/com/commerce/order/OrderService.java",
+        "services/order-java/src/com/commerce/order/ExpressCheckoutHandler.java"
+      ],
+      "expected_roles_or_findings": [
+        "declaration: PaymentProcessor.charge(Ljava/lang/String;JLjava/lang/String;)Ljava/lang/String;",
+        "caller_1: OrderService.createOrder",
+        "caller_2: ExpressCheckoutHandler.checkout",
+        "excluded_2arg_overload: SubscriptionBillingJob.runRenewal calls charge(String, long)",
+        "excluded_different_class: OrderService.createOrder also calls OrderNotifier.charge(String) on a different line",
+        "excluded_unrelated_class: LegacyChargeHelper.charge(String, long, String)"
+      ],
+      "distractor_files": [
+        "services/order-java/src/com/commerce/order/SubscriptionBillingJob.java",
+        "services/order-java/src/com/commerce/order/OrderNotifier.java",
+        "services/order-java/src/com/commerce/order/LegacyChargeHelper.java",
+        "services/order-java/src/com/commerce/order/MockOrderFixture.java",
+        "services/order-java/README.md"
+      ],
+      "tool_queries": {
+        "rg": "\\.charge\\(",
+        "ast_grep": "$OBJ.charge($A, $B, $C)",
+        "codegraph": "PaymentProcessor.charge",
+        "wire": "callers PaymentProcessor.charge(String,long,String)",
+        "twgrep": "PaymentProcessor charge",
+        "classwise": "callers com.commerce.order.PaymentProcessor#charge(Ljava/lang/String;JLjava/lang/String;)Ljava/lang/String;"
+      }
+    },
+    {
+      "id": "JVM-02",
+      "category": "jvm_bytecode",
+      "title": "Exact callers of OrderNotifier.charge(String) (same method name, different class)",
+      "prompt": "Find all exact callers of com.commerce.order.OrderNotifier.charge(String) without confusing them with PaymentProcessor.charge or LegacyChargeHelper.charge.",
+      "anchor": "com.commerce.order.OrderNotifier#charge(Ljava/lang/String;)V",
+      "expected_files": [
+        "services/order-java/src/com/commerce/order/OrderNotifier.java",
+        "services/order-java/src/com/commerce/order/OrderService.java"
+      ],
+      "expected_roles_or_findings": [
+        "declaration: OrderNotifier.charge(Ljava/lang/String;)V",
+        "sole_caller: OrderService.createOrder (notifier.charge(TopicNames.ORDER_CREATED))"
+      ],
+      "distractor_files": [
+        "services/order-java/src/com/commerce/order/PaymentProcessor.java",
+        "services/order-java/src/com/commerce/order/SubscriptionBillingJob.java",
+        "services/order-java/src/com/commerce/order/ExpressCheckoutHandler.java",
+        "services/order-java/src/com/commerce/order/LegacyChargeHelper.java"
+      ],
+      "tool_queries": {
+        "rg": "notifier\\.charge\\(|\\.charge\\(",
+        "ast_grep": "notifier.charge($TOPIC)",
+        "codegraph": "OrderNotifier.charge",
+        "wire": "callers OrderNotifier.charge(String)",
+        "twgrep": "OrderNotifier charge",
+        "classwise": "callers com.commerce.order.OrderNotifier#charge(Ljava/lang/String;)V"
+      }
+    },
+    {
+      "id": "JVM-03",
+      "category": "jvm_bytecode",
+      "title": "Find all concrete implementations of PaymentGateway interface",
+      "prompt": "List all classes that implement com.commerce.order.PaymentGateway and exclude files that only mention PaymentGateway or StripePaymentGateway in comments or docs.",
+      "anchor": "com.commerce.order.PaymentGateway",
+      "expected_files": [
+        "services/order-java/src/com/commerce/order/PaymentGateway.java",
+        "services/order-java/src/com/commerce/order/StripePaymentGateway.java",
+        "services/order-java/src/com/commerce/order/PromptPayGateway.java"
+      ],
+      "expected_roles_or_findings": [
+        "interface: PaymentGateway",
+        "impl_1: StripePaymentGateway (@Service('stripeGateway'))",
+        "impl_2: PromptPayGateway (@Service('promptPayGateway'))"
+      ],
+      "distractor_files": [
+        "services/order-java/src/com/commerce/order/LegacyChargeHelper.java",
+        "apps/web-ts/src/utils/currency.ts",
+        "docs/architecture.md"
+      ],
+      "tool_queries": {
+        "rg": "implements PaymentGateway",
+        "ast_grep": "class $NAME implements PaymentGateway { $$$ }",
+        "codegraph": "PaymentGateway implementations",
+        "wire": "impl PaymentGateway",
+        "twgrep": "implements PaymentGateway",
+        "classwise": "impls com.commerce.order.PaymentGateway"
+      }
+    },
+    {
+      "id": "JVM-04",
+      "category": "jvm_bytecode",
+      "title": "Inspect constant-folded @KafkaListener annotations in compiled .class files",
+      "prompt": "Determine the exact resolved Kafka topic names and consumer groupIds on OrderAuditListener's @KafkaListener methods from compiled bytecode without starting a JVM.",
+      "anchor": "com.commerce.order.OrderAuditListener",
+      "expected_files": [
+        "services/order-java/src/com/commerce/order/OrderAuditListener.java",
+        "services/order-java/src/com/commerce/order/TopicNames.java"
+      ],
+      "expected_roles_or_findings": [
+        "onOrderEvent: topics=['orders.created.v1', 'orders.refunded.v1'], groupId='order-audit-java'",
+        "onPaymentSettled: topics=['payments.settled.v1'], groupId='order-settlement-audit'"
+      ],
+      "distractor_files": [
+        "services/order-java/src/com/commerce/order/MockOrderFixture.java",
+        "services/order-java/README.md"
+      ],
+      "tool_queries": {
+        "rg": "KafkaListener",
+        "ast_grep": "@KafkaListener($$$) public void $M($$$) { $$$ }",
+        "codegraph": "OrderAuditListener onOrderEvent onPaymentSettled",
+        "wire": "annotations OrderAuditListener",
+        "twgrep": "OrderAuditListener KafkaListener",
+        "classwise": "annotations com.commerce.order.OrderAuditListener"
+      }
+    },
+    {
+      "id": "JVM-05",
+      "category": "jvm_bytecode",
+      "title": "Inspect @Table annotations and exact JVM method signatures on entities",
+      "prompt": "From compiled bytecode (without launching a JVM), extract the @Table(name, schema) annotations and exact method descriptors for OrderEntity and PaymentEntity.",
+      "anchor": "jakarta.persistence.Table",
+      "expected_files": [
+        "services/order-java/src/com/commerce/order/OrderEntity.java",
+        "services/order-java/src/com/commerce/order/PaymentEntity.java"
+      ],
+      "expected_roles_or_findings": [
+        "OrderEntity: @Table(name='orders', schema='public'), getId:()Ljava/lang/String;, getTotalAmount:()J",
+        "PaymentEntity: @Table(name='payments', schema='public'), getPaymentId:()Ljava/lang/String;, getAmount:()J"
+      ],
+      "distractor_files": [
+        "services/order-java/src/stubs/jakarta/persistence/Table.java",
+        "services/order-java/README.md"
+      ],
+      "tool_queries": {
+        "rg": "@Table\\(",
+        "ast_grep": "@Table(name = $NAME, $$$)",
+        "codegraph": "OrderEntity PaymentEntity",
+        "wire": "annotations jakarta.persistence.Table",
+        "twgrep": "Table OrderEntity PaymentEntity",
+        "classwise": "annotated jakarta.persistence.Table"
+      }
+    },
+    {
+      "id": "SN-01",
+      "category": "standard_nav",
+      "title": "Rust Axum route /api/v1/ledger/{order_id} and DB query trace",
+      "prompt": "Trace the Rust Axum route /api/v1/ledger/{order_id} from server initialization to handler and SQL query helpers.",
+      "anchor": "get_order_ledger",
+      "expected_files": [
+        "services/ledger-rs/src/main.rs",
+        "services/ledger-rs/src/routes.rs",
+        "services/ledger-rs/src/db.rs"
+      ],
+      "expected_roles_or_findings": [
+        "main.rs calls build_router()",
+        "routes.rs registers /api/v1/ledger/{order_id} -> get_order_ledger",
+        "db.rs executes SELECT against payments and ledger_entries"
+      ],
+      "distractor_files": [
+        "services/order-java/src/com/commerce/order/ApiPaths.java",
+        "services/ledger-rs/src/format.rs"
+      ],
+      "tool_queries": {
+        "rg": "get_order_ledger|build_router",
+        "ast_grep": "fn get_order_ledger($$$) { $$$ }",
+        "codegraph": "build_router get_order_ledger fetch_payment_state fetch_ledger_entries",
+        "wire": "trace get_order_ledger",
+        "twgrep": "get_order_ledger",
+        "classwise": "n/a (rust)"
+      }
+    },
+    {
+      "id": "SN-02",
+      "category": "standard_nav",
+      "title": "TypeScript barrel re-export resolution via src/index.ts",
+      "prompt": "Resolve all symbols imported by OrderDetailPage.tsx through the barrel file apps/web-ts/src/index.ts back to their original defining modules.",
+      "anchor": "apps/web-ts/src/index.ts",
+      "expected_files": [
+        "apps/web-ts/src/index.ts",
+        "apps/web-ts/src/pages/OrderDetailPage.tsx",
+        "apps/web-ts/src/api/orders.ts",
+        "apps/web-ts/src/components/OrderActions.tsx",
+        "apps/web-ts/src/types/order.ts"
+      ],
+      "expected_roles_or_findings": [
+        "OrderDetailPage imports OrderActions, getOrder, and Order from ../index",
+        "OrderActions -> components/OrderActions.tsx",
+        "getOrder -> api/orders.ts",
+        "Order -> types/order.ts"
+      ],
+      "distractor_files": [
+        "apps/web-ts/src/components/OrderBanner.tsx",
+        "apps/web-ts/src/api/dynamicClient.ts"
+      ],
+      "tool_queries": {
+        "rg": "from '\\.\\./index'|export .* from",
+        "ast_grep": "export { $$$ } from $MOD",
+        "codegraph": "OrderDetailPage OrderActions getOrder Order",
+        "wire": "resolve barrel apps/web-ts/src/index.ts",
+        "twgrep": "OrderDetailPage index.ts",
+        "classwise": "n/a (typescript)"
+      }
+    },
+    {
+      "id": "SN-03",
+      "category": "standard_nav",
+      "title": "Python FastAPI Depends(get_db) wiring trace",
+      "prompt": "Trace how the FastAPI analytics service wires the get_db dependency from app entrypoint through metrics routes into SQL query functions.",
+      "anchor": "get_db",
+      "expected_files": [
+        "services/analytics-py/app/main.py",
+        "services/analytics-py/app/deps.py",
+        "services/analytics-py/app/routes/metrics.py",
+        "services/analytics-py/app/queries/order_queries.py"
+      ],
+      "expected_roles_or_findings": [
+        "main.py mounts metrics_router at /api/v1/metrics",
+        "metrics.py injects db via Depends(get_db)",
+        "deps.py yields DatabaseSession initialized from get_settings()",
+        "order_queries.py runs fetch_order_summary and fetch_payment_totals"
+      ],
+      "distractor_files": [
+        "services/analytics-py/app/utils/formatters.py",
+        "services/analytics-py/tests/test_formatters.py"
+      ],
+      "tool_queries": {
+        "rg": "get_db",
+        "ast_grep": "Depends(get_db)",
+        "codegraph": "get_db order_summary payment_totals fetch_order_summary",
+        "wire": "trace Depends(get_db)",
+        "twgrep": "get_db",
+        "classwise": "n/a (python)"
+      }
+    },
+    {
+      "id": "SN-04",
+      "category": "standard_nav",
+      "title": "Trace KAFKA_BROKERS configuration and readers across Go, Python, and Docker",
+      "prompt": "Find all runtime reads and Docker Compose wiring for the KAFKA_BROKERS environment variable.",
+      "anchor": "KAFKA_BROKERS",
+      "expected_files": [
+        "services/fulfillment-go/cmd/worker/main.go",
+        "services/fulfillment-go/internal/http/client.go",
+        "services/analytics-py/app/deps.py",
+        "services/analytics-py/app/consumers/order_consumer.py",
+        "services/analytics-py/app/consumers/payment_consumer.py",
+        "infra/docker-compose.yml"
+      ],
+      "expected_roles_or_findings": [
+        "go_readers: cmd/worker/main.go and internal/http/client.go",
+        "python_readers: app/deps.py, app/consumers/order_consumer.py, app/consumers/payment_consumer.py",
+        "compose_wiring: infra/docker-compose.yml (order-service, analytics-py, fulfillment-go)"
+      ],
+      "distractor_files": [
+        "services/fulfillment-go/internal/retry/backoff.go",
+        "services/ledger-rs/src/config.rs"
+      ],
+      "tool_queries": {
+        "rg": "KAFKA_BROKERS",
+        "ast_grep": "os.Getenv(\"KAFKA_BROKERS\")",
+        "codegraph": "KAFKA_BROKERS run_consumer run_payment_consumer NewOrderClient",
+        "wire": "env KAFKA_BROKERS",
+        "twgrep": "env KAFKA_BROKERS",
+        "classwise": "n/a (no java readers)"
+      }
+    },
+    {
+      "id": "SN-05",
+      "category": "standard_nav",
+      "title": "Call-chain trace for createOrder from Kotlin controller to PaymentGateway",
+      "prompt": "Trace the complete call chain of createOrder starting from Kotlin OrderController.createOrder through Java OrderService, guard, payment processor/gateway, Kafka producer, and notifier.",
+      "anchor": "createOrder",
+      "expected_files": [
+        "services/order-kotlin/src/main/kotlin/com/commerce/order/OrderController.kt",
+        "services/order-java/src/com/commerce/order/OrderService.java",
+        "services/order-java/src/com/commerce/order/OrderPermissionGuard.java",
+        "services/order-java/src/com/commerce/order/PaymentProcessor.java",
+        "services/order-java/src/com/commerce/order/PaymentGateway.java",
+        "services/order-java/src/com/commerce/order/OrderKafkaProducer.java",
+        "services/order-java/src/com/commerce/order/OrderNotifier.java"
+      ],
+      "expected_roles_or_findings": [
+        "OrderController.createOrder -> OrderService.createOrder",
+        "OrderService.createOrder -> OrderPermissionGuard.checkCreateOrder",
+        "OrderService.createOrder -> PaymentProcessor.charge(String, long, String) -> PaymentGateway.capture",
+        "OrderService.createOrder -> OrderKafkaProducer.publishOrderCreated",
+        "OrderService.createOrder -> OrderNotifier.charge and OrderNotifier.notifyOrderEvent"
+      ],
+      "distractor_files": [
+        "services/order-java/src/com/commerce/order/SubscriptionBillingJob.java",
+        "services/order-java/src/com/commerce/order/ExpressCheckoutHandler.java",
+        "services/order-java/src/com/commerce/order/LegacyChargeHelper.java"
+      ],
+      "tool_queries": {
+        "rg": "fun createOrder|public OrderEntity createOrder",
+        "ast_grep": "orderService.createOrder($$$)",
+        "codegraph": "OrderController.createOrder OrderService.createOrder PaymentProcessor.charge PaymentGateway.capture",
+        "wire": "trace createOrder",
+        "twgrep": "createOrder callchain",
+        "classwise": "callees com.commerce.order.OrderService#createOrder"
+      }
+    }
+  ]
+}
