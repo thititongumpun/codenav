@@ -359,7 +359,7 @@ mod tests {
         let mut pats = Vec::new();
         pats.extend(expand_feature("CreateOrder"));
         pats.extend(expand_feature("CancelOrder"));
-        pats.sort_by(|a, b| b.pattern.len().cmp(&a.pattern.len()));
+        pats.sort_by_key(|b| std::cmp::Reverse(b.pattern.len()));
 
         assert_eq!(
             normalize_path("services/order/CreateOrderHandler.java", &pats),

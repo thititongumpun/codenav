@@ -117,7 +117,7 @@ func getOrder(id string) {
 "#,
     );
 
-    let res = run_trace("/api/v1/orders/:id", &[ws.root.clone()]);
+    let res = run_trace("/api/v1/orders/:id", std::slice::from_ref(&ws.root));
     assert_eq!(res.normalized, "/api/v1/orders/*");
     assert!(
         res.hits
@@ -142,7 +142,7 @@ func getOrder(id string) {
     );
 
     // Also verify `/api/v1/orders/create`
-    let create_res = run_trace("/api/v1/orders/create", &[ws.root.clone()]);
+    let create_res = run_trace("/api/v1/orders/create", std::slice::from_ref(&ws.root));
     assert!(create_res
         .hits
         .iter()
@@ -189,7 +189,7 @@ public class PaymentPublisher {
 "#,
     );
 
-    let res = run_trace("payments.settled.v1", &[ws.root.clone()]);
+    let res = run_trace("payments.settled.v1", std::slice::from_ref(&ws.root));
     assert!(
         res.hits.iter().any(|h| h.role == Role::Consume
             && h.lang == Lang::Java
@@ -245,7 +245,7 @@ def start_worker(dynamic_topic):
 "#,
     );
 
-    let route_res = run_trace("/api/v1/orders/{id}", &[ws.root.clone()]);
+    let route_res = run_trace("/api/v1/orders/{id}", std::slice::from_ref(&ws.root));
     assert!(
         route_res
             .hits
@@ -270,7 +270,7 @@ def start_worker(dynamic_topic):
         text
     );
 
-    let topic_res = run_trace("payments.settled", &[ws.root.clone()]);
+    let topic_res = run_trace("payments.settled", std::slice::from_ref(&ws.root));
     assert!(
         topic_res
             .unresolved
@@ -405,7 +405,7 @@ export async function GET() {
     );
 
     // Verify Table + Query + CDC across SQL, Rust, Python, Debezium JSON
-    let tbl_res = run_trace("orders", &[ws.root.clone()]);
+    let tbl_res = run_trace("orders", std::slice::from_ref(&ws.root));
     assert!(tbl_res.hits.iter().any(|h| h.role == Role::TableDef && h.lang == Lang::Sql));
     assert!(tbl_res.hits.iter().any(|h| h.role == Role::TableDef && h.lang == Lang::Python));
     assert!(tbl_res.hits.iter().any(|h| h.role == Role::Query && h.lang == Lang::Sql));
@@ -413,12 +413,12 @@ export async function GET() {
     assert!(tbl_res.hits.iter().any(|h| h.role == Role::Cdc && h.lang == Lang::Json));
 
     // Verify CDC derived topic `cdc.public.orders` links Debezium JSON -> Rust consumer!
-    let cdc_topic = run_trace("cdc.public.orders", &[ws.root.clone()]);
+    let cdc_topic = run_trace("cdc.public.orders", std::slice::from_ref(&ws.root));
     assert!(cdc_topic.hits.iter().any(|h| h.role == Role::Cdc && h.lang == Lang::Json));
     assert!(cdc_topic.hits.iter().any(|h| h.role == Role::Consume && h.lang == Lang::Rust));
 
     // Verify Env var across Docker Compose -> Rust, Python, Go, TS
-    let env_res = run_trace("DATABASE_URL", &[ws.root.clone()]);
+    let env_res = run_trace("DATABASE_URL", std::slice::from_ref(&ws.root));
     assert!(env_res.hits.iter().any(|h| h.role == Role::ConfigDef && h.lang == Lang::Yaml));
     assert!(env_res.hits.iter().any(|h| h.role == Role::ConfigRead && h.lang == Lang::Rust));
     assert!(env_res.hits.iter().any(|h| h.role == Role::ConfigRead && h.lang == Lang::Python));
@@ -426,18 +426,18 @@ export async function GET() {
     assert!(env_res.hits.iter().any(|h| h.role == Role::ConfigRead && h.lang == Lang::TypeScript));
 
     // Verify Route across Rust Axum, Go Gin, TS Next.js
-    let route_res = run_trace("/api/v1/orders/{id}", &[ws.root.clone()]);
+    let route_res = run_trace("/api/v1/orders/{id}", std::slice::from_ref(&ws.root));
     assert!(route_res.hits.iter().any(|h| h.role == Role::Serve && h.lang == Lang::Rust));
     assert!(route_res.hits.iter().any(|h| h.role == Role::Serve && h.lang == Lang::Go));
     assert!(route_res.hits.iter().any(|h| h.role == Role::Serve && h.lang == Lang::TypeScript));
 
     // Verify DI across Rust & Kotlin
-    let di_res = run_trace("PaymentGateway", &[ws.root.clone()]);
+    let di_res = run_trace("PaymentGateway", std::slice::from_ref(&ws.root));
     assert!(di_res.hits.iter().any(|h| h.role == Role::DiImpl && h.lang == Lang::Rust));
     assert!(di_res.hits.iter().any(|h| h.role == Role::DiImpl && h.lang == Lang::Kotlin));
 
     // Verify Topic across Python producer, Go producer, TS consumer
-    let topic_res = run_trace("order.audit", &[ws.root.clone()]);
+    let topic_res = run_trace("order.audit", std::slice::from_ref(&ws.root));
     assert!(topic_res.hits.iter().any(|h| h.role == Role::Produce && h.lang == Lang::Python));
     assert!(topic_res.hits.iter().any(|h| h.role == Role::Produce && h.lang == Lang::Go));
     assert!(topic_res.hits.iter().any(|h| h.role == Role::Consume && h.lang == Lang::TypeScript));
@@ -467,7 +467,7 @@ export const load = (id: string) => fetch(`/api/v1/orders/${id}`);
     );
 
     // Test `wire from` pointing at `@GetMapping("/{id}")` (line 4)
-    let from_res = run_from("api/OrderController.java:4", &[ws.root.clone()]).unwrap();
+    let from_res = run_from("api/OrderController.java:4", std::slice::from_ref(&ws.root)).unwrap();
     assert_eq!(from_res.extracted.len(), 1);
     assert_eq!(from_res.extracted[0].anchor, "/api/v1/orders/*");
     assert_eq!(from_res.traces.len(), 1);
@@ -475,7 +475,7 @@ export const load = (id: string) => fetch(`/api/v1/orders/${id}`);
     assert!(from_res.traces[0].hits.iter().any(|h| h.role == Role::Call));
 
     // Test `wire ls --kind route` orphan detection
-    let ls_res = run_ls(Some(ContractKind::Route), &[ws.root.clone()]);
+    let ls_res = run_ls(Some(ContractKind::Route), std::slice::from_ref(&ws.root));
     let paired = ls_res
         .contracts
         .iter()
@@ -544,7 +544,7 @@ public interface OrdersFeignClient {
         r#"kafkaTemplate.send("orders.created.v2", "noise");"#,
     );
 
-    let topic_res = run_trace("orders.created.v2", &[ws.root.clone()]);
+    let topic_res = run_trace("orders.created.v2", std::slice::from_ref(&ws.root));
     assert!(
         topic_res
             .hits
@@ -558,7 +558,7 @@ public interface OrdersFeignClient {
         "target/ directory must be skipped"
     );
 
-    let route_res = run_trace("/api/v1/orders/{id}", &[ws.root.clone()]);
+    let route_res = run_trace("/api/v1/orders/{id}", std::slice::from_ref(&ws.root));
     assert!(
         route_res
             .hits
@@ -631,7 +631,7 @@ export async function emitTs(action: string) {
     );
 
     // 1. Tracing `/api/v1/orders/*` surfaces both dynamic `/orders/${action}` calls, NOT `/payments/${action}`
-    let route_res = run_trace("/api/v1/orders/*", &[ws.root.clone()]);
+    let route_res = run_trace("/api/v1/orders/*", std::slice::from_ref(&ws.root));
     assert!(
         route_res
             .unresolved
@@ -666,7 +666,7 @@ export async function emitTs(action: string) {
     assert!(!parsed["unresolved"].as_array().unwrap().is_empty());
 
     // 2. Also overlaps when anchor has extra trailing segments or longer non-domain segment
-    let cancel_res = run_trace("/api/v1/orders/{id}/cancel", &[ws.root.clone()]);
+    let cancel_res = run_trace("/api/v1/orders/{id}/cancel", std::slice::from_ref(&ws.root));
     assert!(
         cancel_res
             .unresolved
@@ -675,7 +675,7 @@ export async function emitTs(action: string) {
         "expected /orders/* overlap for /api/v1/orders/{{id}}/cancel, got: {:?}",
         cancel_res.unresolved
     );
-    let confirm_res = run_trace("/api/v1/orders/confirmation", &[ws.root.clone()]);
+    let confirm_res = run_trace("/api/v1/orders/confirmation", std::slice::from_ref(&ws.root));
     assert!(
         confirm_res
             .unresolved
@@ -686,7 +686,7 @@ export async function emitTs(action: string) {
     );
 
     // 3. Dynamic topic prefix overlap for `orders.created.v1`
-    let topic_res = run_trace("orders.created.v1", &[ws.root.clone()]);
+    let topic_res = run_trace("orders.created.v1", std::slice::from_ref(&ws.root));
     assert!(
         topic_res
             .unresolved
@@ -743,7 +743,7 @@ class PaymentListener(
 "#,
     );
 
-    let topic_res = run_trace("payments.settled.v1", &[ws.root.clone()]);
+    let topic_res = run_trace("payments.settled.v1", std::slice::from_ref(&ws.root));
     let consume_hit = topic_res
         .hits
         .iter()
@@ -772,7 +772,7 @@ class PaymentListener(
     );
 
     // `@Value("\${app.topics.payment-settled}")` should also resolve cleanly as CONFIG_READ
-    let env_res = run_trace("app.topics.payment-settled", &[ws.root.clone()]);
+    let env_res = run_trace("app.topics.payment-settled", std::slice::from_ref(&ws.root));
     assert!(
         env_res
             .hits
@@ -907,7 +907,7 @@ def start():
     );
 
     // Verify Go fmt.Sprintf URLs produce [CALL] hits and ignore .json file paths
-    let route_res = run_trace("/api/v1/orders/{id}", &[ws.root.clone()]);
+    let route_res = run_trace("/api/v1/orders/{id}", std::slice::from_ref(&ws.root));
     assert!(
         route_res
             .hits
@@ -932,7 +932,7 @@ def start():
         "expected Java CONFIG_DEF hit for ApiPaths.ORDERS_BASE, got: {:?}",
         route_res.hits
     );
-    let ls_routes = run_ls(Some(ContractKind::Route), &[ws.root.clone()]);
+    let ls_routes = run_ls(Some(ContractKind::Route), std::slice::from_ref(&ws.root));
     assert!(
         !ls_routes.contracts.iter().any(|c| c.anchor.contains("config.json")),
         "file path fmt.Sprintf should not be emitted as route: {:?}",
@@ -940,7 +940,7 @@ def start():
     );
 
     // Verify Java constant positional arg with trailing named arg
-    let base_res = run_trace("/api/v1/orders", &[ws.root.clone()]);
+    let base_res = run_trace("/api/v1/orders", std::slice::from_ref(&ws.root));
     assert!(
         base_res
             .hits
@@ -951,7 +951,7 @@ def start():
     );
 
     // Verify Java bare send(TopicNames.ORDER_CREATED, ...) + CONFIG_DEF + non-contract filtering
-    let order_created = run_trace("orders.created.v1", &[ws.root.clone()]);
+    let order_created = run_trace("orders.created.v1", std::slice::from_ref(&ws.root));
     assert!(
         order_created
             .hits
@@ -976,7 +976,7 @@ def start():
         "httpClient.send must not be tagged as Kafka PRODUCE: {:?}",
         order_created.hits
     );
-    let ls_env = run_ls(Some(ContractKind::Env), &[ws.root.clone()]);
+    let ls_env = run_ls(Some(ContractKind::Env), std::slice::from_ref(&ws.root));
     assert!(
         !ls_env.contracts.iter().any(|c| c.anchor.contains("ERROR_NOT_FOUND")),
         "non-contract string constant should not be emitted as CONFIG_DEF: {:?}",
@@ -992,7 +992,7 @@ def start():
         "expected Go multi-line ReaderConfig CONSUME for orders.created.v1, got: {:?}",
         order_created.hits
     );
-    let cancelled = run_trace("orders.cancelled.v1", &[ws.root.clone()]);
+    let cancelled = run_trace("orders.cancelled.v1", std::slice::from_ref(&ws.root));
     assert!(
         cancelled.hits.iter().any(|h| h.role == Role::Consume && h.lang == Lang::Go),
         "expected Go ConsumerConfig Topic CONSUME for orders.cancelled.v1, got: {:?}",
@@ -1003,7 +1003,7 @@ def start():
         "expected Python Consumer(...).subscribe CONSUME for orders.cancelled.v1, got: {:?}",
         cancelled.hits
     );
-    let settled = run_trace("payments.settled.v1", &[ws.root.clone()]);
+    let settled = run_trace("payments.settled.v1", std::slice::from_ref(&ws.root));
     assert!(
         settled.hits.iter().any(|h| h.role == Role::Consume && h.lang == Lang::Go),
         "expected Go Topics: []string CONSUME for payments.settled.v1, got: {:?}",
@@ -1014,13 +1014,13 @@ def start():
         "expected Python KafkaConsumer 2nd positional arg CONSUME for payments.settled.v1, got: {:?}",
         settled.hits
     );
-    let failed = run_trace("payments.failed.v1", &[ws.root.clone()]);
+    let failed = run_trace("payments.failed.v1", std::slice::from_ref(&ws.root));
     assert!(
         failed.hits.iter().any(|h| h.role == Role::Consume && h.lang == Lang::Go),
         "expected Go Topics: []string 2nd item CONSUME for payments.failed.v1, got: {:?}",
         failed.hits
     );
-    let dispatched = run_trace("shipping.dispatched.v1", &[ws.root.clone()]);
+    let dispatched = run_trace("shipping.dispatched.v1", std::slice::from_ref(&ws.root));
     assert!(
         dispatched.hits.iter().any(|h| h.role == Role::Consume && h.lang == Lang::Go),
         "expected Go SubscribeTopics CONSUME for shipping.dispatched.v1, got: {:?}",
@@ -1031,7 +1031,7 @@ def start():
         "expected Python c.subscribe([...]) CONSUME for shipping.dispatched.v1, got: {:?}",
         dispatched.hits
     );
-    let audited = run_trace("orders.audited.v1", &[ws.root.clone()]);
+    let audited = run_trace("orders.audited.v1", std::slice::from_ref(&ws.root));
     assert!(
         audited.hits.iter().any(|h| h.role == Role::Produce && h.lang == Lang::Go),
         "expected Go kafka.Writer PRODUCE for orders.audited.v1, got: {:?}",
@@ -1094,7 +1094,7 @@ URL = "https://other.example.com/news/archive/"
 "#,
     );
 
-    let ingest = run_trace("/ingest", &[ws.root.clone()]);
+    let ingest = run_trace("/ingest", std::slice::from_ref(&ws.root));
     assert!(
         ingest
             .hits
@@ -1112,7 +1112,7 @@ URL = "https://other.example.com/news/archive/"
         ingest.hits
     );
 
-    let items = run_trace("/items/{id}", &[ws.root.clone()]);
+    let items = run_trace("/items/{id}", std::slice::from_ref(&ws.root));
     assert!(
         items
             .hits
@@ -1122,7 +1122,7 @@ URL = "https://other.example.com/news/archive/"
         items.hits
     );
 
-    let health = run_trace("/healthz", &[ws.root.clone()]);
+    let health = run_trace("/healthz", std::slice::from_ref(&ws.root));
     assert!(
         health
             .hits
@@ -1132,7 +1132,7 @@ URL = "https://other.example.com/news/archive/"
         health.hits
     );
 
-    let ls = run_ls(Some(ContractKind::Route), &[ws.root.clone()]);
+    let ls = run_ls(Some(ContractKind::Route), std::slice::from_ref(&ws.root));
     assert!(
         !ls.contracts.iter().any(|c| c.anchor.starts_with("/POST/") || c.anchor.starts_with("/GET/") || c.anchor.starts_with("/DELETE/")),
         "ServeMux verb prefixes must not remain in route anchors: {:?}",
@@ -1186,7 +1186,7 @@ def check(req, headers, data, session, client):
 "#,
     );
 
-    let ls = run_ls(Some(ContractKind::Route), &[ws.root.clone()]);
+    let ls = run_ls(Some(ContractKind::Route), std::slice::from_ref(&ws.root));
     assert!(
         ls.contracts.is_empty(),
         "header/dict/query/session .get/.Get calls must NOT emit routes, got: {:?}",
@@ -1239,7 +1239,7 @@ export async function ping(version: string) {
 "#,
     );
 
-    let res = run_trace("/api/promo-revalidate", &[ws.root.clone()]);
+    let res = run_trace("/api/promo-revalidate", std::slice::from_ref(&ws.root));
     assert!(
         res.hits
             .iter()
@@ -1258,7 +1258,7 @@ export async function ping(version: string) {
         res.unresolved
     );
 
-    let ls = run_ls(Some(ContractKind::Route), &[ws.root.clone()]);
+    let ls = run_ls(Some(ContractKind::Route), std::slice::from_ref(&ws.root));
     assert!(
         !ls.contracts
             .iter()
@@ -1310,7 +1310,7 @@ func postPhoto(ctx context.Context, studioHTTP *http.Client, studioURL, reelID s
 "#,
     );
 
-    let hot = run_trace("/content/news/hot", &[ws.root.clone()]);
+    let hot = run_trace("/content/news/hot", std::slice::from_ref(&ws.root));
     assert!(
         hot.hits
             .iter()
@@ -1333,7 +1333,7 @@ func postPhoto(ctx context.Context, studioHTTP *http.Client, studioURL, reelID s
         hot.hits
     );
 
-    let status = run_trace("/content/news/status", &[ws.root.clone()]);
+    let status = run_trace("/content/news/status", std::slice::from_ref(&ws.root));
     assert!(
         status
             .hits
@@ -1343,7 +1343,7 @@ func postPhoto(ctx context.Context, studioHTTP *http.Client, studioURL, reelID s
         status.hits
     );
 
-    let latest = run_trace("/content/news/latest", &[ws.root.clone()]);
+    let latest = run_trace("/content/news/latest", std::slice::from_ref(&ws.root));
     assert!(
         latest
             .hits
@@ -1362,7 +1362,7 @@ fn test_missing_root_exits_with_code_2() {
     ));
     let _ = fs::remove_dir_all(&missing);
 
-    assert!(validate_roots(&[missing.clone()]).is_err());
+    assert!(validate_roots(std::slice::from_ref(&missing)).is_err());
 
     let bin = env!("CARGO_BIN_EXE_wire");
     for args in [
@@ -1421,7 +1421,7 @@ export async function callOrderAction(action: string, body?: unknown): Promise<R
 "#,
     );
 
-    let res = run_trace("/api/v1/orders/{id}", &[ws.root.clone()]);
+    let res = run_trace("/api/v1/orders/{id}", std::slice::from_ref(&ws.root));
     assert!(
         res.unresolved.iter().any(|u| {
             u.file == "apps/web-ts/src/api/dynamicClient.ts"
@@ -1476,7 +1476,7 @@ public class JaxRsResource {
 "#,
     );
 
-    let ls = run_ls(Some(ContractKind::Route), &[ws.root.clone()]);
+    let ls = run_ls(Some(ContractKind::Route), std::slice::from_ref(&ws.root));
     assert!(
         !ls.contracts.iter().any(|c| c.anchor == "/api/v1/orders/id" || c.anchor == "/id"),
         "@PathVariable must NOT emit a fake route, got: {:?}",
@@ -1533,7 +1533,7 @@ db = os.getenv("DATABASE_URL")
         "SSH_PRIVATE_KEY",
         "ADMIN_PASSWD",
     ] {
-        let res = run_trace(secret_key, &[ws.root.clone()]);
+        let res = run_trace(secret_key, std::slice::from_ref(&ws.root));
         let def = res
             .hits
             .iter()
@@ -1561,7 +1561,7 @@ db = os.getenv("DATABASE_URL")
     }
 
     // Non-secret config values remain visible
-    let db_res = run_trace("DATABASE_URL", &[ws.root.clone()]);
+    let db_res = run_trace("DATABASE_URL", std::slice::from_ref(&ws.root));
     let db_def = db_res
         .hits
         .iter()
@@ -1619,7 +1619,7 @@ async def update_order(id: str):
 "#,
     );
 
-    let order_res = run_trace("/api/v1/orders/{id}", &[ws.root.clone()]);
+    let order_res = run_trace("/api/v1/orders/{id}", std::slice::from_ref(&ws.root));
     assert!(
         order_res
             .hits
@@ -1638,7 +1638,7 @@ async def update_order(id: str):
         order_res.hits
     );
 
-    let bulk_res = run_trace("/api/v1/orders/bulk", &[ws.root.clone()]);
+    let bulk_res = run_trace("/api/v1/orders/bulk", std::slice::from_ref(&ws.root));
     assert!(
         bulk_res
             .hits
@@ -1684,7 +1684,7 @@ impl OrderRepo for PgOrderRepo {}
     );
 
     // Auto-inferred Env for ALL_CAPS yields 0 hits -> retries with kind = None
-    let topic_res = run_trace("ORDER_EVENTS", &[ws.root.clone()]);
+    let topic_res = run_trace("ORDER_EVENTS", std::slice::from_ref(&ws.root));
     assert_eq!(topic_res.kind, Some(ContractKind::Topic));
     assert!(
         topic_res.hits.iter().any(|h| h.role == Role::Produce),
@@ -1697,7 +1697,7 @@ impl OrderRepo for PgOrderRepo {}
         topic_res.hits
     );
 
-    let table_res = run_trace("USER_ACCOUNTS", &[ws.root.clone()]);
+    let table_res = run_trace("USER_ACCOUNTS", std::slice::from_ref(&ws.root));
     assert_eq!(table_res.kind, Some(ContractKind::Table));
     assert!(
         table_res.hits.iter().any(|h| h.role == Role::TableDef),
@@ -1711,7 +1711,7 @@ impl OrderRepo for PgOrderRepo {}
     );
 
     // Explicit `--kind env` must NOT fall back to topic
-    let env_only = run_trace_with_kind("ORDER_EVENTS", Some(ContractKind::Env), &[ws.root.clone()]);
+    let env_only = run_trace_with_kind("ORDER_EVENTS", Some(ContractKind::Env), std::slice::from_ref(&ws.root));
     assert!(
         env_only.hits.is_empty(),
         "explicit --kind env should not return topic hits: {:?}",
@@ -1719,7 +1719,7 @@ impl OrderRepo for PgOrderRepo {}
     );
 
     // Explicit `--kind di` on `wire ls` and `wire trace`
-    let di_ls = run_ls(Some(ContractKind::Di), &[ws.root.clone()]);
+    let di_ls = run_ls(Some(ContractKind::Di), std::slice::from_ref(&ws.root));
     assert!(
         di_ls.contracts.iter().any(|c| c.anchor == "OrderRepo"),
         "expected DI contract OrderRepo in ls --kind di, got: {:?}",
@@ -1777,7 +1777,7 @@ public class Publisher {
 "#,
     );
 
-    let route_res = run_trace("/api/v1/secret-admin", &[ws.root.clone()]);
+    let route_res = run_trace("/api/v1/secret-admin", std::slice::from_ref(&ws.root));
     assert!(
         !route_res
             .hits
@@ -1787,7 +1787,7 @@ public class Publisher {
         route_res.hits
     );
 
-    let topic_res = run_trace("unrelated.topic", &[ws.root.clone()]);
+    let topic_res = run_trace("unrelated.topic", std::slice::from_ref(&ws.root));
     assert!(
         !topic_res
             .hits

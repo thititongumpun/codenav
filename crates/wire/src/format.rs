@@ -45,7 +45,7 @@ pub fn format_trace_text(res: &TraceResult, budget_bytes: usize, full: bool) -> 
     let unres_lines: Vec<String> = res
         .unresolved
         .iter()
-        .map(|u| format_unresolved_line(u))
+        .map(format_unresolved_line)
         .collect();
 
     if full {
@@ -152,7 +152,7 @@ pub fn format_ls_text(res: &LsResult, budget_bytes: usize, full: bool) -> String
     let unres_lines: Vec<String> = res
         .unresolved
         .iter()
-        .map(|u| format_unresolved_line(u))
+        .map(format_unresolved_line)
         .collect();
 
     if full {

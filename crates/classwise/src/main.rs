@@ -3,7 +3,7 @@ mod loader;
 
 use std::collections::{HashMap, HashSet};
 use std::io::{self, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::{Args, Parser, Subcommand};
@@ -777,7 +777,7 @@ fn write_stdout(content: &str) -> io::Result<()> {
     out.flush()
 }
 
-fn validate_root(root: &PathBuf) -> Result<(), RunError> {
+fn validate_root(root: &Path) -> Result<(), RunError> {
     if !root.exists() {
         return Err(RunError::BadRoot(format!(
             "root path does not exist: {}",

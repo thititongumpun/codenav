@@ -602,49 +602,36 @@ fn find_next_method_name(lines: &[&str], start_idx: usize, lang: Lang) -> Option
     static RE_RS_FN: OnceLock<Regex> = OnceLock::new();
     static RE_TS_METHOD: OnceLock<Regex> = OnceLock::new();
 
+    let re = match lang {
+        Lang::Java | Lang::Kotlin => RE_JAVA_METHOD.get_or_init(|| {
+            Regex::new(r"\b(?:fun\s+|(?:public|private|protected|suspend|override|static|final)\s+[\w<>\[\], ?]+\s+)([A-Za-z_][A-Za-z0-9_]*)\s*\(").unwrap()
+        }),
+        Lang::Python => RE_PY_DEF.get_or_init(|| {
+            Regex::new(r"\b(?:async\s+)?def\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(").unwrap()
+        }),
+        Lang::Rust => RE_RS_FN.get_or_init(|| {
+            Regex::new(r"\b(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?fn\s+([A-Za-z_][A-Za-z0-9_]*)").unwrap()
+        }),
+        Lang::TypeScript | Lang::JavaScript => RE_TS_METHOD.get_or_init(|| {
+            Regex::new(r"(?:async\s+)?(?:function\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*\(").unwrap()
+        }),
+        _ => return None,
+    };
+
     let end = (start_idx + 5).min(lines.len());
     for line in &lines[start_idx..end] {
         let t = line.trim();
         if t.is_empty() || t.starts_with('@') || t.starts_with('#') || t.starts_with("//") {
             continue;
         }
-        match lang {
-            Lang::Java | Lang::Kotlin => {
-                let re = RE_JAVA_METHOD.get_or_init(|| {
-                    Regex::new(r"\b(?:fun\s+|(?:public|private|protected|suspend|override|static|final)\s+[\w<>\[\], ?]+\s+)([A-Za-z_][A-Za-z0-9_]*)\s*\(").unwrap()
-                });
-                if let Some(c) = re.captures(t) {
-                    return Some(c.get(1).unwrap().as_str().to_string());
-                }
+        if let Some(c) = re.captures(t) {
+            let name = c.get(1).unwrap().as_str();
+            if matches!(lang, Lang::TypeScript | Lang::JavaScript)
+                && matches!(name, "if" | "for" | "while" | "switch" | "catch" | "return")
+            {
+                continue;
             }
-            Lang::Python => {
-                let re = RE_PY_DEF.get_or_init(|| {
-                    Regex::new(r"\b(?:async\s+)?def\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(").unwrap()
-                });
-                if let Some(c) = re.captures(t) {
-                    return Some(c.get(1).unwrap().as_str().to_string());
-                }
-            }
-            Lang::Rust => {
-                let re = RE_RS_FN.get_or_init(|| {
-                    Regex::new(r"\b(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?fn\s+([A-Za-z_][A-Za-z0-9_]*)").unwrap()
-                });
-                if let Some(c) = re.captures(t) {
-                    return Some(c.get(1).unwrap().as_str().to_string());
-                }
-            }
-            Lang::TypeScript | Lang::JavaScript => {
-                let re = RE_TS_METHOD.get_or_init(|| {
-                    Regex::new(r"(?:async\s+)?(?:function\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*\(").unwrap()
-                });
-                if let Some(c) = re.captures(t) {
-                    let name = c.get(1).unwrap().as_str();
-                    if !matches!(name, "if" | "for" | "while" | "switch" | "catch" | "return") {
-                        return Some(name.to_string());
-                    }
-                }
-            }
-            _ => {}
+            return Some(name.to_string());
         }
     }
     None
@@ -1212,8 +1199,8 @@ fn extract_java_kotlin(
             let ph = format!("${{{}}}", ph_inner);
             if let Some((resolved, via)) = indirection.resolve_placeholder(&ph) {
                 // Find field name on same line or next line
-                for j in i..(i + 3).min(lines.len()) {
-                    if let Some(fc) = re_field_name.captures(lines[j]) {
+                for candidate in lines.iter().take((i + 3).min(lines.len())).skip(i) {
+                    if let Some(fc) = re_field_name.captures(candidate) {
                         let fname = fc.get(1).unwrap().as_str().to_string();
                         local_vars.insert(fname, LocalVar::exact(resolved.clone(), Some(via.clone())));
                         break;
@@ -1796,6 +1783,7 @@ fn extract_named_quoted(args: &str, name: &str) -> Option<String> {
     None
 }
 
+#[allow(clippy::too_many_arguments)]
 fn emit_http_call(
     url_arg: &str,
     sf: &SourceFile,
@@ -2355,6 +2343,7 @@ fn extract_python(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn emit_topic_arg(
     arg: &str,
     role: Role,
@@ -2529,6 +2518,9 @@ fn extract_ts_js(
         Regex::new(r#"^(?:export\s+)?(?:const|let|var)\s+([A-Za-z_][A-Za-z0-9_]*)(?:\s*:\s*[^=]+)?\s*=\s*(.+?)\s*;?\s*$"#).unwrap()
     });
 
+    static RE_FETCH_OPEN: OnceLock<Regex> = OnceLock::new();
+    let re_fetch_open = RE_FETCH_OPEN.get_or_init(|| Regex::new(r"\bfetch\s*\(").unwrap());
+
     // Multi-line helper for KafkaJS `producer.send({\n topic: ... \n})`
     let mut i = 0;
     while i < lines.len() {
@@ -2661,8 +2653,6 @@ fn extract_ts_js(
         }
 
         // fetch(...) (single-line or multi-line `fetch(\n "/api/...",\n)`)
-        static RE_FETCH_OPEN: OnceLock<Regex> = OnceLock::new();
-        let re_fetch_open = RE_FETCH_OPEN.get_or_init(|| Regex::new(r"\bfetch\s*\(").unwrap());
         let fetch_line: Cow<'_, str> = if re_fetch.is_match(trimmed) {
             Cow::Borrowed(trimmed)
         } else if has_unclosed_paren(trimmed) && re_fetch_open.is_match(trimmed) {
@@ -2915,6 +2905,10 @@ fn extract_go(
     let re_sql_go = RE_SQL_GO.get_or_init(|| {
         Regex::new(r#"["`]([^"`]*(?i)(?:SELECT|INSERT|UPDATE|DELETE)\s+[^"`]+)["`]"#).unwrap()
     });
+    static RE_GO_CONCAT_ASSIGN: OnceLock<Regex> = OnceLock::new();
+    let re_ca = RE_GO_CONCAT_ASSIGN.get_or_init(|| {
+        Regex::new(r#"^\s*(?:var\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*:?=\s*(.+)$"#).unwrap()
+    });
 
     let lines: Vec<&str> = content.lines().collect();
     let mut group_prefixes: HashMap<String, String> = HashMap::new();
@@ -2943,10 +2937,6 @@ fn extract_go(
             );
         } else if trimmed.contains('+') && trimmed.contains('/') {
             // Track local URL concatenation assignments like `u := baseURL + "/ingest"` for 1-hop HTTP calls
-            static RE_GO_CONCAT_ASSIGN: OnceLock<Regex> = OnceLock::new();
-            let re_ca = RE_GO_CONCAT_ASSIGN.get_or_init(|| {
-                Regex::new(r#"^\s*(?:var\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*:?=\s*(.+)$"#).unwrap()
-            });
             if let Some(caps) = re_ca.captures(trimmed) {
                 let var_name = caps.get(1).unwrap().as_str();
                 let rhs = caps.get(2).unwrap().as_str().trim();

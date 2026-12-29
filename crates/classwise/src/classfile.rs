@@ -145,6 +145,7 @@ impl fmt::Display for Annotation {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "lowercase")]
+#[allow(clippy::enum_variant_names)]
 pub enum InvokeKind {
     InvokeVirtual,
     InvokeSpecial,
@@ -379,8 +380,8 @@ pub fn descriptor_to_dotted(desc: &str) -> String {
     let s = desc.trim();
     if let Some(inner) = s.strip_prefix('L').and_then(|x| x.strip_suffix(';')) {
         inner.replace('/', ".")
-    } else if s.starts_with('[') {
-        format!("{}[]", descriptor_to_dotted(&s[1..]))
+    } else if let Some(rest) = s.strip_prefix('[') {
+        format!("{}[]", descriptor_to_dotted(rest))
     } else {
         match s {
             "B" => "byte".to_string(),
@@ -639,7 +640,7 @@ fn parse_code_attribute(data: &[u8], cp: &[CpEntry]) -> Result<Vec<InvokeCall>, 
     while pc < code.len() {
         let op = code[pc];
         match op {
-            0xB6 | 0xB7 | 0xB8 | 0xB9 => {
+            0xB6..=0xB9 => {
                 if pc + 2 >= code.len() {
                     break;
                 }

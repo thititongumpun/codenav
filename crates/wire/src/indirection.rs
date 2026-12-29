@@ -262,7 +262,7 @@ impl IndirectionIndex {
     /// 1. Same-file constant first (allows local bare identifiers).
     /// 2. Same-language family & same directory next.
     /// 3. Same-language family across directories ONLY for qualified (`Foo.BAR`) or `UPPER_SNAKE_CASE` constants.
-    /// Never resolves bare lowercase/camelCase variable names (like `url` or `message`) across unrelated files/languages.
+    ///    Never resolves bare lowercase/camelCase variable names (like `url` or `message`) across unrelated files/languages.
     pub fn lookup_const_scoped(
         &self,
         expr: &str,
@@ -913,10 +913,8 @@ fn strip_yaml_comment(val: &str) -> &str {
         match b {
             b'\'' if !in_double => in_single = !in_single,
             b'"' if !in_single => in_double = !in_double,
-            b'#' if !in_single && !in_double => {
-                if i == 0 || bytes[i - 1].is_ascii_whitespace() {
-                    return val[..i].trim_end();
-                }
+            b'#' if !in_single && !in_double && (i == 0 || bytes[i - 1].is_ascii_whitespace()) => {
+                return val[..i].trim_end();
             }
             _ => {}
         }

@@ -608,7 +608,7 @@ mod tests {
         dir
     }
 
-    fn write_fixture_file(root: &PathBuf, rel: &str, content: &str) {
+    fn write_fixture_file(root: &Path, rel: &str, content: &str) {
         let path = root.join(rel);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(path, content).unwrap();
