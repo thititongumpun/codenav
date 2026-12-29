@@ -2,6 +2,12 @@
 
 All notable changes to `wire`, `twgrep`, `cw` and `lognav`. The four tools share one version.
 
+## [Unreleased]
+
+Removed
+
+- The prebuilt binaries of 0.1.0 and 0.2.0, which mask few credentials. Their tags stay.
+
 ## [0.2.1] - 2026-12-29
 
 ### Security
@@ -195,6 +201,7 @@ Added
 - Installer with prebuilt, checksum-verified binaries for Linux x86_64 and macOS arm64 and x86_64.
 - A benchmark with 20 tasks against other code navigation tools.
 
+[Unreleased]: https://github.com/thititongumpun/codenav/compare/v0.2.1...main
 [0.2.1]: https://github.com/thititongumpun/codenav/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/thititongumpun/codenav/compare/v0.1.0...v0.2.0
-[0.1.0]: https://github.com/thititongumpun/codenav/releases/tag/v0.1.0
+[0.1.0]: https://github.com/thititongumpun/codenav/tree/v0.1.0
