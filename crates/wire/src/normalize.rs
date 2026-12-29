@@ -392,10 +392,7 @@ pub fn routes_match(a: &str, b: &str) -> bool {
 
     let any_non_generic = segs_a.iter().any(|s| !is_generic_route_segment(s))
         || segs_b.iter().any(|s| !is_generic_route_segment(s));
-    if any_non_generic && matched_non_generic == 0 {
-        return false;
-    }
-    true
+    !any_non_generic || matched_non_generic > 0
 }
 
 /// Check if a route segment is a generic API/version prefix or wildcard that should not count as a domain match.
