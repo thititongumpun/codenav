@@ -1,5 +1,8 @@
 # `codenav`
 
+[![CI](https://github.com/thititongumpun/codenav/actions/workflows/ci.yml/badge.svg)](https://github.com/thititongumpun/codenav/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/thititongumpun/codenav)](https://github.com/thititongumpun/codenav/releases/latest)
+
 > **Three ultra-thin, zero-index Rust CLIs for AI coding agents** — **`wire`**, **`twgrep`**, and **`cw` (`classwise`)**.
 > No database. No background daemon. No stale index. No JVM. Zero MCP schema tax. `1.4–8.9 ms` p50 latency and `3.4–13.2 MB` RSS on our 72-file polyglot benchmark fixture.
 
@@ -21,25 +24,39 @@ Built to pair with `ripgrep` + `Read` and close **3 specific blind spots** where
 
 ## Quick Install
 
-### Option 1: Install with your AI Agent (Copy & Paste)
+### Option 1: Zero-Rust 1-Line Install (Recommended)
+
+Downloads prebuilt, SHA-256 verified binaries (`wire`, `twgrep`, `cw`) for Linux `x86_64` and macOS `arm64`/`x86_64` into `~/.local/bin` — **no Rust required**:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/thititongumpun/codenav/main/install.sh | bash
+```
+
+Override the install directory with `PREFIX=/custom/bin`:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/thititongumpun/codenav/main/install.sh | PREFIX=/custom/bin bash
+```
+
+### Option 2: Install with your AI Agent (Copy & Paste)
 
 Paste this prompt into **Claude Code, Codex, Cursor, Gemini, or any coding agent**:
 
 ```text
 Install codenav from https://github.com/thititongumpun/codenav:
-1. Clone it to ~/.local/share/codenav and run ./install.sh to build and install `wire`, `twgrep`, and `cw` into ~/.local/bin (ensure ~/.local/bin is in PATH).
+1. Run `curl -fsSL https://raw.githubusercontent.com/thititongumpun/codenav/main/install.sh | bash` to install prebuilt `wire`, `twgrep`, and `cw` binaries into ~/.local/bin (ensure ~/.local/bin is in PATH).
 2. Verify with `wire --version && twgrep --version && cw --version`.
-3. Install SKILL.md into my agent's skills directory (or add its rules to my global CLAUDE.md / AGENTS.md) so you use `wire`, `twgrep`, and `cw` automatically alongside `rg`.
+3. Download SKILL.md from https://raw.githubusercontent.com/thititongumpun/codenav/main/SKILL.md into my agent's skills directory (or add its rules to my global CLAUDE.md / AGENTS.md) so you use `wire`, `twgrep`, and `cw` automatically alongside `rg`.
 ```
 
-### Option 2: Manual Install
+### Option 3: Build from Source
 
 Requires Rust (`cargo`, MSRV 1.75+). Builds and installs `wire`, `twgrep`, and `cw` into `~/.local/bin`:
 
 ```bash
 git clone https://github.com/thititongumpun/codenav.git
 cd codenav
-./install.sh
+./install.sh --from-source
 ```
 
 Or install directly from GitHub in one Cargo invocation:
