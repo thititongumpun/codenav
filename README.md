@@ -19,6 +19,19 @@ Built to pair with `ripgrep` + `Read` and close the **3 exact blind spots** wher
 
 ## Quick Install
 
+### Option 1: Install with your AI Agent (Copy & Paste)
+
+Paste this prompt into **Claude Code, Codex, Cursor, Gemini, or any coding agent**:
+
+```text
+Install codenav from https://github.com/thititongumpun/codenav:
+1. Clone it to a temporary directory (or ~/.local/share/codenav) and run ./install.sh to build and install `wire`, `twgrep`, and `cw` into ~/.local/bin (ensure ~/.local/bin is in PATH).
+2. Verify with `wire --version && twgrep --version && cw --version`.
+3. Install SKILL.md into my agent's skills directory (or add its rules to my global CLAUDE.md / AGENTS.md) so you use `wire`, `twgrep`, and `cw` automatically alongside `rg`.
+```
+
+### Option 2: Manual Install
+
 Requires Rust (`cargo`). Installs `wire`, `twgrep`, and `cw` into `~/.local/bin`:
 
 ```bash
@@ -30,9 +43,9 @@ cd codenav
 Or install any single crate directly with Cargo:
 
 ```bash
-cargo install --path crates/wire
-cargo install --path crates/twgrep
-cargo install --path crates/classwise
+cargo install --git https://github.com/thititongumpun/codenav wire
+cargo install --git https://github.com/thititongumpun/codenav twgrep
+cargo install --git https://github.com/thititongumpun/codenav classwise
 ```
 
 ### Use with AI Coding Agents (0 MCP Schema Tax)
