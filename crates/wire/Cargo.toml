@@ -1,6 +1,6 @@
 [package]
 name = "wire"
-version = "0.1.0"
+version.workspace = true
 edition = "2021"
 description = "Zero-index cross-boundary polyglot contract tracer"
 license.workspace = true

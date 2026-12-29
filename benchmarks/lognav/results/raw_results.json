@@ -1,0 +1,4798 @@
+{
+  "meta": {
+    "timestamp_utc": "2026-12-29T10:49:32Z",
+    "platform": "Linux 6.6.87.2-microsoft-standard-WSL2 (x86_64)",
+    "python_version": "3.14.4",
+    "suite": "all",
+    "warmup": 1,
+    "runs": 3,
+    "timeout_s": 60.0,
+    "budget_bytes": 4096,
+    "selected_tools": [
+      "lognav",
+      "rg",
+      "jq",
+      "jq_stream",
+      "rtk",
+      "python3",
+      "head",
+      "tail"
+    ],
+    "tools": {
+      "lognav": {
+        "available": true
+      },
+      "rg": {
+        "available": true
+      },
+      "jq": {
+        "available": true
+      },
+      "jq_stream": {
+        "available": true
+      },
+      "rtk": {
+        "available": true
+      },
+      "python3": {
+        "available": true
+      },
+      "head": {
+        "available": true
+      },
+      "tail": {
+        "available": true
+      }
+    },
+    "rss_measurement": "gnu"
+  },
+  "tasks": [
+    {
+      "id": "SYN-01",
+      "suite": "synthetic",
+      "category": "discovery",
+      "title": "Discover both singleton exceptions in 0-newline 15 MB JSON array",
+      "target_display": "<BENCH_DATA>/single_line_events.json",
+      "results": [
+        {
+          "tool": "lognav",
+          "status": "ok",
+          "reason": null,
+          "command": [
+            "lognav",
+            "map",
+            "<BENCH_DATA>/single_line_events.json",
+            "--budget-bytes",
+            "4096"
+          ],
+          "runs": [
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 113.91,
+              "peak_rss_mb": 6.71,
+              "stdout_bytes": 2061,
+              "stderr_snippet": ""
+            },
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 113.94,
+              "peak_rss_mb": 6.9,
+              "stdout_bytes": 2061,
+              "stderr_snippet": ""
+            },
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 113.91,
+              "peak_rss_mb": 6.9,
+              "stdout_bytes": 2061,
+              "stderr_snippet": ""
+            }
+          ],
+          "median_ms": 113.91,
+          "p95_ms": 113.94,
+          "max_rss_mb": 6.9,
+          "output_bytes": 2061,
+          "est_tokens": 516,
+          "within_budget": true,
+          "oracle": {
+            "tp": 2,
+            "fn": 0,
+            "recall": 1.0,
+            "matched_needles": [
+              "DeadlockDetectedException",
+              "TlsHandshakeExpiredException"
+            ],
+            "missed_needles": [],
+            "false_positives": 0,
+            "trap_hits": {},
+            "anti_cheat_violations": []
+          }
+        },
+        {
+          "tool": "rg",
+          "status": "ok",
+          "reason": null,
+          "command": [
+            "rg",
+            "-n",
+            "-e",
+            "\"ok\":false",
+            "<BENCH_DATA>/single_line_events.json"
+          ],
+          "runs": [
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 15.57,
+              "peak_rss_mb": 18.94,
+              "stdout_bytes": 15313976,
+              "stderr_snippet": ""
+            },
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 15.75,
+              "peak_rss_mb": 18.94,
+              "stdout_bytes": 15313976,
+              "stderr_snippet": ""
+            },
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 15.71,
+              "peak_rss_mb": 18.94,
+              "stdout_bytes": 15313976,
+              "stderr_snippet": ""
+            }
+          ],
+          "median_ms": 15.71,
+          "p95_ms": 15.75,
+          "max_rss_mb": 18.94,
+          "output_bytes": 15313976,
+          "est_tokens": 3828494,
+          "within_budget": false,
+          "oracle": {
+            "tp": 2,
+            "fn": 0,
+            "recall": 1.0,
+            "matched_needles": [
+              "DeadlockDetectedException",
+              "TlsHandshakeExpiredException"
+            ],
+            "missed_needles": [],
+            "false_positives": 200,
+            "trap_hits": {
+              "err_null": 200
+            },
+            "anti_cheat_violations": []
+          }
+        },
+        {
+          "tool": "jq",
+          "status": "ok",
+          "reason": null,
+          "command": [
+            "jq",
+            "-c",
+            "map(select(.ok == false and .err != null)) | group_by(.err) | map({err: .[0].err, count: length}) | sort_by(.count)",
+            "<BENCH_DATA>/single_line_events.json"
+          ],
+          "runs": [
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 113.88,
+              "peak_rss_mb": 39.14,
+              "stdout_bytes": 185,
+              "stderr_snippet": ""
+            },
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 114.0,
+              "peak_rss_mb": 39.37,
+              "stdout_bytes": 185,
+              "stderr_snippet": ""
+            },
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 114.38,
+              "peak_rss_mb": 39.18,
+              "stdout_bytes": 185,
+              "stderr_snippet": ""
+            }
+          ],
+          "median_ms": 114.0,
+          "p95_ms": 114.34,
+          "max_rss_mb": 39.37,
+          "output_bytes": 185,
+          "est_tokens": 47,
+          "within_budget": true,
+          "oracle": {
+            "tp": 2,
+            "fn": 0,
+            "recall": 1.0,
+            "matched_needles": [
+              "DeadlockDetectedException",
+              "TlsHandshakeExpiredException"
+            ],
+            "missed_needles": [],
+            "false_positives": 0,
+            "trap_hits": {},
+            "anti_cheat_violations": []
+          }
+        },
+        {
+          "tool": "jq_stream",
+          "status": "ok",
+          "reason": null,
+          "command": [
+            "jq_stream",
+            "-c",
+            "--stream",
+            "fromstream(1|truncate_stream(inputs)) | select(.ok == false and .err != null) | .err",
+            "<BENCH_DATA>/single_line_events.json"
+          ],
+          "runs": [
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 514.84,
+              "peak_rss_mb": 3.75,
+              "stdout_bytes": 3017,
+              "stderr_snippet": ""
+            },
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 514.81,
+              "peak_rss_mb": 3.75,
+              "stdout_bytes": 3017,
+              "stderr_snippet": ""
+            },
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 514.72,
+              "peak_rss_mb": 3.56,
+              "stdout_bytes": 3017,
+              "stderr_snippet": ""
+            }
+          ],
+          "median_ms": 514.81,
+          "p95_ms": 514.84,
+          "max_rss_mb": 3.75,
+          "output_bytes": 3017,
+          "est_tokens": 755,
+          "within_budget": true,
+          "oracle": {
+            "tp": 2,
+            "fn": 0,
+            "recall": 1.0,
+            "matched_needles": [
+              "DeadlockDetectedException",
+              "TlsHandshakeExpiredException"
+            ],
+            "missed_needles": [],
+            "false_positives": 0,
+            "trap_hits": {},
+            "anti_cheat_violations": []
+          }
+        },
+        {
+          "tool": "rtk",
+          "status": "ok",
+          "reason": null,
+          "command": [
+            "rtk",
+            "grep",
+            "\"ok\":false",
+            "<BENCH_DATA>/single_line_events.json"
+          ],
+          "runs": [
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 114.08,
+              "peak_rss_mb": 106.18,
+              "stdout_bytes": 114,
+              "stderr_snippet": ""
+            },
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 114.14,
+              "peak_rss_mb": 106.22,
+              "stdout_bytes": 114,
+              "stderr_snippet": ""
+            },
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 114.17,
+              "peak_rss_mb": 106.22,
+              "stdout_bytes": 114,
+              "stderr_snippet": ""
+            }
+          ],
+          "median_ms": 114.14,
+          "p95_ms": 114.17,
+          "max_rss_mb": 106.22,
+          "output_bytes": 114,
+          "est_tokens": 29,
+          "within_budget": true,
+          "oracle": {
+            "tp": 0,
+            "fn": 2,
+            "recall": 0.0,
+            "matched_needles": [],
+            "missed_needles": [
+              "DeadlockDetectedException",
+              "TlsHandshakeExpiredException"
+            ],
+            "false_positives": 0,
+            "trap_hits": {},
+            "anti_cheat_violations": []
+          }
+        },
+        {
+          "tool": "python3",
+          "status": "ok",
+          "reason": null,
+          "command": [
+            "python3",
+            "-c",
+            "import json,collections,sys; rows=json.load(open(sys.argv[1])); c=collections.Counter(r.get('err') for r in rows if isinstance(r,dict) and r.get('ok') is False and r.get('err')); print(json.dumps(sorted(c.items(), key=lambda x:x[1])))",
+            "<BENCH_DATA>/single_line_events.json"
+          ],
+          "runs": [
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 63.78,
+              "peak_rss_mb": 52.21,
+              "stdout_bytes": 136,
+              "stderr_snippet": ""
+            },
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 63.84,
+              "peak_rss_mb": 52.39,
+              "stdout_bytes": 136,
+              "stderr_snippet": ""
+            },
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 113.91,
+              "peak_rss_mb": 52.21,
+              "stdout_bytes": 136,
+              "stderr_snippet": ""
+            }
+          ],
+          "median_ms": 63.84,
+          "p95_ms": 108.9,
+          "max_rss_mb": 52.39,
+          "output_bytes": 136,
+          "est_tokens": 34,
+          "within_budget": true,
+          "oracle": {
+            "tp": 2,
+            "fn": 0,
+            "recall": 1.0,
+            "matched_needles": [
+              "DeadlockDetectedException",
+              "TlsHandshakeExpiredException"
+            ],
+            "missed_needles": [],
+            "false_positives": 0,
+            "trap_hits": {},
+            "anti_cheat_violations": []
+          }
+        },
+        {
+          "tool": "head",
+          "status": "ok",
+          "reason": null,
+          "command": [
+            "head",
+            "-c",
+            "4096",
+            "<BENCH_DATA>/single_line_events.json"
+          ],
+          "runs": [
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 3.38,
+              "peak_rss_mb": 7.88,
+              "stdout_bytes": 4096,
+              "stderr_snippet": ""
+            },
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 3.35,
+              "peak_rss_mb": 7.69,
+              "stdout_bytes": 4096,
+              "stderr_snippet": ""
+            },
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 3.46,
+              "peak_rss_mb": 7.69,
+              "stdout_bytes": 4096,
+              "stderr_snippet": ""
+            }
+          ],
+          "median_ms": 3.38,
+          "p95_ms": 3.45,
+          "max_rss_mb": 7.88,
+          "output_bytes": 4096,
+          "est_tokens": 1024,
+          "within_budget": true,
+          "oracle": {
+            "tp": 0,
+            "fn": 2,
+            "recall": 0.0,
+            "matched_needles": [],
+            "missed_needles": [
+              "DeadlockDetectedException",
+              "TlsHandshakeExpiredException"
+            ],
+            "false_positives": 0,
+            "trap_hits": {},
+            "anti_cheat_violations": []
+          }
+        },
+        {
+          "tool": "tail",
+          "status": "ok",
+          "reason": null,
+          "command": [
+            "tail",
+            "-c",
+            "4096",
+            "<BENCH_DATA>/single_line_events.json"
+          ],
+          "runs": [
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 3.36,
+              "peak_rss_mb": 7.88,
+              "stdout_bytes": 4096,
+              "stderr_snippet": ""
+            },
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 3.34,
+              "peak_rss_mb": 7.69,
+              "stdout_bytes": 4096,
+              "stderr_snippet": ""
+            },
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 3.32,
+              "peak_rss_mb": 7.69,
+              "stdout_bytes": 4096,
+              "stderr_snippet": ""
+            }
+          ],
+          "median_ms": 3.34,
+          "p95_ms": 3.36,
+          "max_rss_mb": 7.88,
+          "output_bytes": 4096,
+          "est_tokens": 1024,
+          "within_budget": true,
+          "oracle": {
+            "tp": 0,
+            "fn": 2,
+            "recall": 0.0,
+            "matched_needles": [],
+            "missed_needles": [
+              "DeadlockDetectedException",
+              "TlsHandshakeExpiredException"
+            ],
+            "false_positives": 0,
+            "trap_hits": {},
+            "anti_cheat_violations": []
+          }
+        }
+      ]
+    },
+    {
+      "id": "SYN-02",
+      "suite": "synthetic",
+      "category": "targeted",
+      "title": "Filter ok=false without payload_b64 blowup or err:null traps",
+      "target_display": "<BENCH_DATA>/single_line_events.json",
+      "results": [
+        {
+          "tool": "lognav",
+          "status": "ok",
+          "reason": null,
+          "command": [
+            "lognav",
+            "q",
+            "<BENCH_DATA>/single_line_events.json",
+            "-w",
+            "ok=false",
+            "--budget-bytes",
+            "4096"
+          ],
+          "runs": [
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 114.18,
+              "peak_rss_mb": 6.9,
+              "stdout_bytes": 3892,
+              "stderr_snippet": ""
+            },
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 114.21,
+              "peak_rss_mb": 6.9,
+              "stdout_bytes": 3892,
+              "stderr_snippet": ""
+            },
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 114.16,
+              "peak_rss_mb": 6.71,
+              "stdout_bytes": 3892,
+              "stderr_snippet": ""
+            }
+          ],
+          "median_ms": 114.18,
+          "p95_ms": 114.21,
+          "max_rss_mb": 6.9,
+          "output_bytes": 3892,
+          "est_tokens": 973,
+          "within_budget": true,
+          "oracle": {
+            "tp": 3,
+            "fn": 0,
+            "recall": 1.0,
+            "matched_needles": [
+              "DeadlockDetectedException",
+              "TlsHandshakeExpiredException",
+              "UnknownHostException"
+            ],
+            "missed_needles": [],
+            "false_positives": 0,
+            "trap_hits": {},
+            "anti_cheat_violations": []
+          }
+        },
+        {
+          "tool": "rg",
+          "status": "ok",
+          "reason": null,
+          "command": [
+            "rg",
+            "-n",
+            "\"ok\":false",
+            "<BENCH_DATA>/single_line_events.json"
+          ],
+          "runs": [
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 15.63,
+              "peak_rss_mb": 18.94,
+              "stdout_bytes": 15313976,
+              "stderr_snippet": ""
+            },
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 15.64,
+              "peak_rss_mb": 18.94,
+              "stdout_bytes": 15313976,
+              "stderr_snippet": ""
+            },
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 15.64,
+              "peak_rss_mb": 18.94,
+              "stdout_bytes": 15313976,
+              "stderr_snippet": ""
+            }
+          ],
+          "median_ms": 15.64,
+          "p95_ms": 15.64,
+          "max_rss_mb": 18.94,
+          "output_bytes": 15313976,
+          "est_tokens": 3828494,
+          "within_budget": false,
+          "oracle": {
+            "tp": 3,
+            "fn": 0,
+            "recall": 1.0,
+            "matched_needles": [
+              "DeadlockDetectedException",
+              "TlsHandshakeExpiredException",
+              "UnknownHostException"
+            ],
+            "missed_needles": [],
+            "false_positives": 200,
+            "trap_hits": {
+              "err_null": 200
+            },
+            "anti_cheat_violations": []
+          }
+        },
+        {
+          "tool": "jq",
+          "status": "ok",
+          "reason": null,
+          "command": [
+            "jq",
+            "-c",
+            ".[] | select(.ok == false) | del(.payload_b64)",
+            "<BENCH_DATA>/single_line_events.json"
+          ],
+          "runs": [
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 113.86,
+              "peak_rss_mb": 39.18,
+              "stdout_bytes": 16841,
+              "stderr_snippet": ""
+            },
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 113.94,
+              "peak_rss_mb": 39.17,
+              "stdout_bytes": 16841,
+              "stderr_snippet": ""
+            },
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 113.94,
+              "peak_rss_mb": 39.17,
+              "stdout_bytes": 16841,
+              "stderr_snippet": ""
+            }
+          ],
+          "median_ms": 113.94,
+          "p95_ms": 113.94,
+          "max_rss_mb": 39.18,
+          "output_bytes": 16841,
+          "est_tokens": 4211,
+          "within_budget": false,
+          "oracle": {
+            "tp": 3,
+            "fn": 0,
+            "recall": 1.0,
+            "matched_needles": [
+              "DeadlockDetectedException",
+              "TlsHandshakeExpiredException",
+              "UnknownHostException"
+            ],
+            "missed_needles": [],
+            "false_positives": 0,
+            "trap_hits": {},
+            "anti_cheat_violations": []
+          }
+        },
+        {
+          "tool": "jq_stream",
+          "status": "ok",
+          "reason": null,
+          "command": [
+            "jq_stream",
+            "-c",
+            "--stream",
+            "fromstream(1|truncate_stream(inputs)) | select(.ok == false) | del(.payload_b64)",
+            "<BENCH_DATA>/single_line_events.json"
+          ],
+          "runs": [
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 515.05,
+              "peak_rss_mb": 3.75,
+              "stdout_bytes": 16841,
+              "stderr_snippet": ""
+            },
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 564.94,
+              "peak_rss_mb": 3.75,
+              "stdout_bytes": 16841,
+              "stderr_snippet": ""
+            },
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 514.76,
+              "peak_rss_mb": 3.75,
+              "stdout_bytes": 16841,
+              "stderr_snippet": ""
+            }
+          ],
+          "median_ms": 515.05,
+          "p95_ms": 559.95,
+          "max_rss_mb": 3.75,
+          "output_bytes": 16841,
+          "est_tokens": 4211,
+          "within_budget": false,
+          "oracle": {
+            "tp": 3,
+            "fn": 0,
+            "recall": 1.0,
+            "matched_needles": [
+              "DeadlockDetectedException",
+              "TlsHandshakeExpiredException",
+              "UnknownHostException"
+            ],
+            "missed_needles": [],
+            "false_positives": 0,
+            "trap_hits": {},
+            "anti_cheat_violations": []
+          }
+        },
+        {
+          "tool": "rtk",
+          "status": "ok",
+          "reason": null,
+          "command": [
+            "rtk",
+            "grep",
+            "\"ok\":false",
+            "<BENCH_DATA>/single_line_events.json"
+          ],
+          "runs": [
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 113.89,
+              "peak_rss_mb": 106.22,
+              "stdout_bytes": 114,
+              "stderr_snippet": ""
+            },
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 113.96,
+              "peak_rss_mb": 106.22,
+              "stdout_bytes": 114,
+              "stderr_snippet": ""
+            },
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 114.2,
+              "peak_rss_mb": 106.22,
+              "stdout_bytes": 114,
+              "stderr_snippet": ""
+            }
+          ],
+          "median_ms": 113.96,
+          "p95_ms": 114.18,
+          "max_rss_mb": 106.22,
+          "output_bytes": 114,
+          "est_tokens": 29,
+          "within_budget": true,
+          "oracle": {
+            "tp": 0,
+            "fn": 3,
+            "recall": 0.0,
+            "matched_needles": [],
+            "missed_needles": [
+              "DeadlockDetectedException",
+              "TlsHandshakeExpiredException",
+              "UnknownHostException"
+            ],
+            "false_positives": 0,
+            "trap_hits": {},
+            "anti_cheat_violations": []
+          }
+        },
+        {
+          "tool": "python3",
+          "status": "ok",
+          "reason": null,
+          "command": [
+            "python3",
+            "-c",
+            "import json,sys; rows=json.load(open(sys.argv[1])); out=[{k:v for k,v in r.items() if k!='payload_b64'} for r in rows if r.get('ok') is False]; print('\\n'.join(json.dumps(x,separators=(',',':')) for x in out))",
+            "<BENCH_DATA>/single_line_events.json"
+          ],
+          "runs": [
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 114.08,
+              "peak_rss_mb": 52.21,
+              "stdout_bytes": 16841,
+              "stderr_snippet": ""
+            },
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 114.06,
+              "peak_rss_mb": 52.39,
+              "stdout_bytes": 16841,
+              "stderr_snippet": ""
+            },
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 114.13,
+              "peak_rss_mb": 52.21,
+              "stdout_bytes": 16841,
+              "stderr_snippet": ""
+            }
+          ],
+          "median_ms": 114.08,
+          "p95_ms": 114.12,
+          "max_rss_mb": 52.39,
+          "output_bytes": 16841,
+          "est_tokens": 4211,
+          "within_budget": false,
+          "oracle": {
+            "tp": 3,
+            "fn": 0,
+            "recall": 1.0,
+            "matched_needles": [
+              "DeadlockDetectedException",
+              "TlsHandshakeExpiredException",
+              "UnknownHostException"
+            ],
+            "missed_needles": [],
+            "false_positives": 0,
+            "trap_hits": {},
+            "anti_cheat_violations": []
+          }
+        },
+        {
+          "tool": "head",
+          "status": "ok",
+          "reason": null,
+          "command": [
+            "head",
+            "-c",
+            "4096",
+            "<BENCH_DATA>/single_line_events.json"
+          ],
+          "runs": [
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 3.51,
+              "peak_rss_mb": 7.69,
+              "stdout_bytes": 4096,
+              "stderr_snippet": ""
+            },
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 3.35,
+              "peak_rss_mb": 7.88,
+              "stdout_bytes": 4096,
+              "stderr_snippet": ""
+            },
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 3.43,
+              "peak_rss_mb": 7.69,
+              "stdout_bytes": 4096,
+              "stderr_snippet": ""
+            }
+          ],
+          "median_ms": 3.43,
+          "p95_ms": 3.5,
+          "max_rss_mb": 7.88,
+          "output_bytes": 4096,
+          "est_tokens": 1024,
+          "within_budget": true,
+          "oracle": {
+            "tp": 0,
+            "fn": 3,
+            "recall": 0.0,
+            "matched_needles": [],
+            "missed_needles": [
+              "DeadlockDetectedException",
+              "TlsHandshakeExpiredException",
+              "UnknownHostException"
+            ],
+            "false_positives": 0,
+            "trap_hits": {},
+            "anti_cheat_violations": []
+          }
+        },
+        {
+          "tool": "tail",
+          "status": "ok",
+          "reason": null,
+          "command": [
+            "tail",
+            "-c",
+            "4096",
+            "<BENCH_DATA>/single_line_events.json"
+          ],
+          "runs": [
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 3.33,
+              "peak_rss_mb": 7.69,
+              "stdout_bytes": 4096,
+              "stderr_snippet": ""
+            },
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 3.33,
+              "peak_rss_mb": 7.88,
+              "stdout_bytes": 4096,
+              "stderr_snippet": ""
+            },
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 3.38,
+              "peak_rss_mb": 7.69,
+              "stdout_bytes": 4096,
+              "stderr_snippet": ""
+            }
+          ],
+          "median_ms": 3.33,
+          "p95_ms": 3.38,
+          "max_rss_mb": 7.88,
+          "output_bytes": 4096,
+          "est_tokens": 1024,
+          "within_budget": true,
+          "oracle": {
+            "tp": 0,
+            "fn": 3,
+            "recall": 0.0,
+            "matched_needles": [],
+            "missed_needles": [
+              "DeadlockDetectedException",
+              "TlsHandshakeExpiredException",
+              "UnknownHostException"
+            ],
+            "false_positives": 0,
+            "trap_hits": {},
+            "anti_cheat_violations": []
+          }
+        }
+      ]
+    },
+    {
+      "id": "SYN-03",
+      "suite": "synthetic",
+      "category": "archive_corrupt",
+      "title": "Read post-NUL fatal error + nested logcat.txt.gz inside mixed zip",
+      "target_display": "<BENCH_DATA>/bundle_mixed.zip",
+      "results": [
+        {
+          "tool": "lognav",
+          "status": "ok",
+          "reason": null,
+          "command": [
+            "lognav",
+            "map",
+            "<BENCH_DATA>/bundle_mixed.zip",
+            "--min-level",
+            "E",
+            "--budget-bytes",
+            "4096"
+          ],
+          "runs": [
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 63.85,
+              "peak_rss_mb": 7.31,
+              "stdout_bytes": 975,
+              "stderr_snippet": ""
+            },
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 63.82,
+              "peak_rss_mb": 7.31,
+              "stdout_bytes": 975,
+              "stderr_snippet": ""
+            },
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 63.85,
+              "peak_rss_mb": 7.31,
+              "stdout_bytes": 975,
+              "stderr_snippet": ""
+            }
+          ],
+          "median_ms": 63.85,
+          "p95_ms": 63.85,
+          "max_rss_mb": 7.31,
+          "output_bytes": 975,
+          "est_tokens": 244,
+          "within_budget": true,
+          "oracle": {
+            "tp": 2,
+            "fn": 0,
+            "recall": 1.0,
+            "matched_needles": [
+              "PostCorruptionFatalException",
+              "LogcatSyncFailure"
+            ],
+            "missed_needles": [],
+            "false_positives": 0,
+            "trap_hits": {},
+            "anti_cheat_violations": []
+          }
+        },
+        {
+          "tool": "rg",
+          "status": "ok",
+          "reason": null,
+          "command": [
+            "rg",
+            "-z",
+            "-n",
+            "-e",
+            "FATAL",
+            "-e",
+            " E ",
+            "<BENCH_DATA>/bundle_mixed.zip"
+          ],
+          "runs": [
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 3.35,
+              "peak_rss_mb": 4.31,
+              "stdout_bytes": 54,
+              "stderr_snippet": ""
+            },
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 3.35,
+              "peak_rss_mb": 4.31,
+              "stdout_bytes": 54,
+              "stderr_snippet": ""
+            },
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 3.44,
+              "peak_rss_mb": 4.31,
+              "stdout_bytes": 54,
+              "stderr_snippet": ""
+            }
+          ],
+          "median_ms": 3.35,
+          "p95_ms": 3.43,
+          "max_rss_mb": 4.31,
+          "output_bytes": 54,
+          "est_tokens": 14,
+          "within_budget": true,
+          "oracle": {
+            "tp": 0,
+            "fn": 2,
+            "recall": 0.0,
+            "matched_needles": [],
+            "missed_needles": [
+              "PostCorruptionFatalException",
+              "LogcatSyncFailure"
+            ],
+            "false_positives": 0,
+            "trap_hits": {},
+            "anti_cheat_violations": []
+          }
+        },
+        {
+          "tool": "jq",
+          "status": "unsupported",
+          "reason": "jq cannot inspect zip archives or nested gzipped logcat"
+        },
+        {
+          "tool": "jq_stream",
+          "status": "unsupported",
+          "reason": "jq --stream cannot inspect zip archives or nested gzipped logcat"
+        },
+        {
+          "tool": "rtk",
+          "status": "crash",
+          "reason": "",
+          "command": [
+            "rtk",
+            "grep",
+            "FATAL",
+            "<BENCH_DATA>/bundle_mixed.zip"
+          ],
+          "runs": [
+            {
+              "status": "crash",
+              "returncode": 1,
+              "wall_ms": 15.6,
+              "peak_rss_mb": 11.44,
+              "stdout_bytes": 22,
+              "stderr_snippet": ""
+            },
+            {
+              "status": "crash",
+              "returncode": 1,
+              "wall_ms": 15.58,
+              "peak_rss_mb": 11.44,
+              "stdout_bytes": 22,
+              "stderr_snippet": ""
+            },
+            {
+              "status": "crash",
+              "returncode": 1,
+              "wall_ms": 15.56,
+              "peak_rss_mb": 11.44,
+              "stdout_bytes": 22,
+              "stderr_snippet": ""
+            }
+          ],
+          "median_ms": 15.58,
+          "p95_ms": 15.6,
+          "max_rss_mb": 11.44,
+          "output_bytes": 22,
+          "est_tokens": 6,
+          "within_budget": true,
+          "oracle": {
+            "tp": 0,
+            "fn": 2,
+            "recall": 0.0,
+            "matched_needles": [],
+            "missed_needles": [
+              "PostCorruptionFatalException",
+              "LogcatSyncFailure"
+            ],
+            "false_positives": 0,
+            "trap_hits": {},
+            "anti_cheat_violations": []
+          }
+        },
+        {
+          "tool": "python3",
+          "status": "ok",
+          "reason": null,
+          "command": [
+            "python3",
+            "-c",
+            "import zipfile,gzip,json,re,sys; zf=zipfile.ZipFile(sys.argv[1]);\nfor n in zf.namelist():\n  if n.endswith(('.png','.apk','.1of2')): continue\n  data=zf.read(n)\n  if n.endswith('.gz'): data=gzip.decompress(data)\n  for ln,raw in enumerate(data.splitlines(),1):\n    if b'\\x00' in raw: continue\n    s=raw.decode('utf-8','replace')\n    if 'FATAL' in s or re.search(r'\\sE\\s+\\w+:', s): print(f'{n}:{ln}: {s[:160]}')",
+            "<BENCH_DATA>/bundle_mixed.zip"
+          ],
+          "runs": [
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 63.76,
+              "peak_rss_mb": 18.24,
+              "stdout_bytes": 2047,
+              "stderr_snippet": ""
+            },
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 63.89,
+              "peak_rss_mb": 18.24,
+              "stdout_bytes": 2047,
+              "stderr_snippet": ""
+            },
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 63.86,
+              "peak_rss_mb": 18.24,
+              "stdout_bytes": 2047,
+              "stderr_snippet": ""
+            }
+          ],
+          "median_ms": 63.86,
+          "p95_ms": 63.89,
+          "max_rss_mb": 18.24,
+          "output_bytes": 2047,
+          "est_tokens": 512,
+          "within_budget": true,
+          "oracle": {
+            "tp": 2,
+            "fn": 0,
+            "recall": 1.0,
+            "matched_needles": [
+              "PostCorruptionFatalException",
+              "LogcatSyncFailure"
+            ],
+            "missed_needles": [],
+            "false_positives": 0,
+            "trap_hits": {},
+            "anti_cheat_violations": []
+          }
+        },
+        {
+          "tool": "head",
+          "status": "ok",
+          "reason": null,
+          "command": [
+            "head",
+            "-c",
+            "4096",
+            "<BENCH_DATA>/bundle_mixed.zip"
+          ],
+          "runs": [
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 3.34,
+              "peak_rss_mb": 7.69,
+              "stdout_bytes": 4096,
+              "stderr_snippet": ""
+            },
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 3.36,
+              "peak_rss_mb": 7.5,
+              "stdout_bytes": 4096,
+              "stderr_snippet": ""
+            },
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 3.31,
+              "peak_rss_mb": 7.69,
+              "stdout_bytes": 4096,
+              "stderr_snippet": ""
+            }
+          ],
+          "median_ms": 3.34,
+          "p95_ms": 3.36,
+          "max_rss_mb": 7.69,
+          "output_bytes": 4096,
+          "est_tokens": 1024,
+          "within_budget": true,
+          "oracle": {
+            "tp": 0,
+            "fn": 2,
+            "recall": 0.0,
+            "matched_needles": [],
+            "missed_needles": [
+              "PostCorruptionFatalException",
+              "LogcatSyncFailure"
+            ],
+            "false_positives": 0,
+            "trap_hits": {},
+            "anti_cheat_violations": []
+          }
+        },
+        {
+          "tool": "tail",
+          "status": "ok",
+          "reason": null,
+          "command": [
+            "tail",
+            "-c",
+            "4096",
+            "<BENCH_DATA>/bundle_mixed.zip"
+          ],
+          "runs": [
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 3.34,
+              "peak_rss_mb": 7.88,
+              "stdout_bytes": 4096,
+              "stderr_snippet": ""
+            },
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 3.36,
+              "peak_rss_mb": 7.88,
+              "stdout_bytes": 4096,
+              "stderr_snippet": ""
+            },
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 3.35,
+              "peak_rss_mb": 7.69,
+              "stdout_bytes": 4096,
+              "stderr_snippet": ""
+            }
+          ],
+          "median_ms": 3.35,
+          "p95_ms": 3.36,
+          "max_rss_mb": 7.88,
+          "output_bytes": 4096,
+          "est_tokens": 1024,
+          "within_budget": true,
+          "oracle": {
+            "tp": 0,
+            "fn": 2,
+            "recall": 0.0,
+            "matched_needles": [],
+            "missed_needles": [
+              "PostCorruptionFatalException",
+              "LogcatSyncFailure"
+            ],
+            "false_positives": 0,
+            "trap_hits": {},
+            "anti_cheat_violations": []
+          }
+        }
+      ]
+    },
+    {
+      "id": "SYN-04",
+      "suite": "synthetic",
+      "category": "discovery",
+      "title": "Discover Metaspace OOM singleton + PSQLException in 15 MB Compose log",
+      "target_display": "<BENCH_DATA>/server_crash.log",
+      "results": [
+        {
+          "tool": "lognav",
+          "status": "ok",
+          "reason": null,
+          "command": [
+            "lognav",
+            "map",
+            "<BENCH_DATA>/server_crash.log",
+            "--budget-bytes",
+            "4096"
+          ],
+          "runs": [
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 264.32,
+              "peak_rss_mb": 7.31,
+              "stdout_bytes": 1249,
+              "stderr_snippet": ""
+            },
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 264.25,
+              "peak_rss_mb": 7.12,
+              "stdout_bytes": 1249,
+              "stderr_snippet": ""
+            },
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 314.32,
+              "peak_rss_mb": 7.31,
+              "stdout_bytes": 1249,
+              "stderr_snippet": ""
+            }
+          ],
+          "median_ms": 264.32,
+          "p95_ms": 309.32,
+          "max_rss_mb": 7.31,
+          "output_bytes": 1249,
+          "est_tokens": 313,
+          "within_budget": true,
+          "oracle": {
+            "tp": 2,
+            "fn": 0,
+            "recall": 1.0,
+            "matched_needles": [
+              "OutOfMemoryError: Metaspace",
+              "PSQLException"
+            ],
+            "missed_needles": [],
+            "false_positives": 0,
+            "trap_hits": {},
+            "anti_cheat_violations": []
+          }
+        },
+        {
+          "tool": "rg",
+          "status": "ok",
+          "reason": null,
+          "command": [
+            "rg",
+            "-n",
+            "-e",
+            "ERROR",
+            "-e",
+            "FATAL",
+            "<BENCH_DATA>/server_crash.log"
+          ],
+          "runs": [
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 7.45,
+              "peak_rss_mb": 18.75,
+              "stdout_bytes": 8826,
+              "stderr_snippet": ""
+            },
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 7.5,
+              "peak_rss_mb": 18.75,
+              "stdout_bytes": 8826,
+              "stderr_snippet": ""
+            },
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 7.49,
+              "peak_rss_mb": 18.75,
+              "stdout_bytes": 8826,
+              "stderr_snippet": ""
+            }
+          ],
+          "median_ms": 7.49,
+          "p95_ms": 7.5,
+          "max_rss_mb": 18.75,
+          "output_bytes": 8826,
+          "est_tokens": 2207,
+          "within_budget": false,
+          "oracle": {
+            "tp": 2,
+            "fn": 0,
+            "recall": 1.0,
+            "matched_needles": [
+              "OutOfMemoryError: Metaspace",
+              "PSQLException"
+            ],
+            "missed_needles": [],
+            "false_positives": 0,
+            "trap_hits": {},
+            "anti_cheat_violations": []
+          }
+        },
+        {
+          "tool": "jq",
+          "status": "unsupported",
+          "reason": "jq cannot parse plain-text Docker Compose logs"
+        },
+        {
+          "tool": "jq_stream",
+          "status": "unsupported",
+          "reason": "jq --stream cannot parse plain-text Docker Compose logs"
+        },
+        {
+          "tool": "rtk",
+          "status": "ok",
+          "reason": null,
+          "command": [
+            "rtk",
+            "log",
+            "<BENCH_DATA>/server_crash.log"
+          ],
+          "runs": [
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 214.18,
+              "peak_rss_mb": 32.76,
+              "stdout_bytes": 1306,
+              "stderr_snippet": ""
+            },
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 214.24,
+              "peak_rss_mb": 32.98,
+              "stdout_bytes": 1306,
+              "stderr_snippet": ""
+            },
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 214.24,
+              "peak_rss_mb": 32.74,
+              "stdout_bytes": 1306,
+              "stderr_snippet": ""
+            }
+          ],
+          "median_ms": 214.24,
+          "p95_ms": 214.24,
+          "max_rss_mb": 32.98,
+          "output_bytes": 1306,
+          "est_tokens": 327,
+          "within_budget": true,
+          "oracle": {
+            "tp": 0,
+            "fn": 2,
+            "recall": 0.0,
+            "matched_needles": [],
+            "missed_needles": [
+              "OutOfMemoryError: Metaspace",
+              "PSQLException"
+            ],
+            "false_positives": 0,
+            "trap_hits": {},
+            "anti_cheat_violations": []
+          }
+        },
+        {
+          "tool": "python3",
+          "status": "ok",
+          "reason": null,
+          "command": [
+            "python3",
+            "-c",
+            "import collections,re,sys; pat=re.compile(r'\\b(ERROR|FATAL)\\b'); c=collections.Counter(); ex={}\nfor ln,line in enumerate(open(sys.argv[1],errors='replace'),1):\n  if pat.search(line):\n    sig=re.sub(r'\\d{4}-\\d{2}-\\d{2}T[\\d:.]+Z?','<ts>',line.strip())\n    sig=re.sub(r'exec-\\d+','exec-N',sig)[:140]\n    c[sig]+=1; ex.setdefault(sig,ln)\nfor sig,cnt in sorted(c.items(),key=lambda x:x[1]): print(f'x{cnt} L{ex[sig]}: {sig}')",
+            "<BENCH_DATA>/server_crash.log"
+          ],
+          "runs": [
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 214.06,
+              "peak_rss_mb": 11.06,
+              "stdout_bytes": 397,
+              "stderr_snippet": ""
+            },
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 214.09,
+              "peak_rss_mb": 11.25,
+              "stdout_bytes": 397,
+              "stderr_snippet": ""
+            },
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 214.1,
+              "peak_rss_mb": 11.25,
+              "stdout_bytes": 397,
+              "stderr_snippet": ""
+            }
+          ],
+          "median_ms": 214.09,
+          "p95_ms": 214.1,
+          "max_rss_mb": 11.25,
+          "output_bytes": 397,
+          "est_tokens": 100,
+          "within_budget": true,
+          "oracle": {
+            "tp": 2,
+            "fn": 0,
+            "recall": 1.0,
+            "matched_needles": [
+              "OutOfMemoryError: Metaspace",
+              "PSQLException"
+            ],
+            "missed_needles": [],
+            "false_positives": 0,
+            "trap_hits": {},
+            "anti_cheat_violations": []
+          }
+        },
+        {
+          "tool": "head",
+          "status": "ok",
+          "reason": null,
+          "command": [
+            "head",
+            "-c",
+            "4096",
+            "<BENCH_DATA>/server_crash.log"
+          ],
+          "runs": [
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 3.42,
+              "peak_rss_mb": 7.69,
+              "stdout_bytes": 4096,
+              "stderr_snippet": ""
+            },
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 3.3,
+              "peak_rss_mb": 7.69,
+              "stdout_bytes": 4096,
+              "stderr_snippet": ""
+            },
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 3.37,
+              "peak_rss_mb": 7.88,
+              "stdout_bytes": 4096,
+              "stderr_snippet": ""
+            }
+          ],
+          "median_ms": 3.37,
+          "p95_ms": 3.42,
+          "max_rss_mb": 7.88,
+          "output_bytes": 4096,
+          "est_tokens": 1024,
+          "within_budget": true,
+          "oracle": {
+            "tp": 0,
+            "fn": 2,
+            "recall": 0.0,
+            "matched_needles": [],
+            "missed_needles": [
+              "OutOfMemoryError: Metaspace",
+              "PSQLException"
+            ],
+            "false_positives": 1,
+            "trap_hits": {
+              "zero_errors": 1
+            },
+            "anti_cheat_violations": []
+          }
+        },
+        {
+          "tool": "tail",
+          "status": "ok",
+          "reason": null,
+          "command": [
+            "tail",
+            "-c",
+            "4096",
+            "<BENCH_DATA>/server_crash.log"
+          ],
+          "runs": [
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 3.32,
+              "peak_rss_mb": 7.69,
+              "stdout_bytes": 4096,
+              "stderr_snippet": ""
+            },
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 3.41,
+              "peak_rss_mb": 7.69,
+              "stdout_bytes": 4096,
+              "stderr_snippet": ""
+            },
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 3.38,
+              "peak_rss_mb": 7.69,
+              "stdout_bytes": 4096,
+              "stderr_snippet": ""
+            }
+          ],
+          "median_ms": 3.38,
+          "p95_ms": 3.41,
+          "max_rss_mb": 7.69,
+          "output_bytes": 4096,
+          "est_tokens": 1024,
+          "within_budget": true,
+          "oracle": {
+            "tp": 0,
+            "fn": 2,
+            "recall": 0.0,
+            "matched_needles": [],
+            "missed_needles": [
+              "OutOfMemoryError: Metaspace",
+              "PSQLException"
+            ],
+            "false_positives": 0,
+            "trap_hits": {},
+            "anti_cheat_violations": []
+          }
+        }
+      ]
+    },
+    {
+      "id": "SYN-05",
+      "suite": "synthetic",
+      "category": "causal_window",
+      "title": "Extract +/-5s time window around shuffled out-of-order anchor",
+      "target_display": "<BENCH_DATA>/single_line_events.json",
+      "results": [
+        {
+          "tool": "lognav",
+          "status": "ok",
+          "reason": null,
+          "command": [
+            "lognav",
+            "q",
+            "<BENCH_DATA>/single_line_events.json",
+            "--around",
+            "1798537494312",
+            "--window",
+            "5s",
+            "--budget-bytes",
+            "4096"
+          ],
+          "runs": [
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 63.76,
+              "peak_rss_mb": 6.89,
+              "stdout_bytes": 4014,
+              "stderr_snippet": ""
+            },
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 63.82,
+              "peak_rss_mb": 6.89,
+              "stdout_bytes": 4014,
+              "stderr_snippet": ""
+            },
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 63.7,
+              "peak_rss_mb": 6.89,
+              "stdout_bytes": 4014,
+              "stderr_snippet": ""
+            }
+          ],
+          "median_ms": 63.76,
+          "p95_ms": 63.81,
+          "max_rss_mb": 6.89,
+          "output_bytes": 4014,
+          "est_tokens": 1004,
+          "within_budget": true,
+          "oracle": {
+            "tp": 2,
+            "fn": 0,
+            "recall": 1.0,
+            "matched_needles": [
+              "CAUSAL_ANCHOR_EVENT",
+              "OOO_WINDOW_NEIGHBOR"
+            ],
+            "missed_needles": [],
+            "false_positives": 0,
+            "trap_hits": {},
+            "anti_cheat_violations": []
+          }
+        },
+        {
+          "tool": "rg",
+          "status": "ok",
+          "reason": null,
+          "command": [
+            "rg",
+            "-n",
+            "CAUSAL_ANCHOR_EVENT",
+            "<BENCH_DATA>/single_line_events.json"
+          ],
+          "runs": [
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 15.6,
+              "peak_rss_mb": 18.94,
+              "stdout_bytes": 15313976,
+              "stderr_snippet": ""
+            },
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 15.62,
+              "peak_rss_mb": 18.94,
+              "stdout_bytes": 15313976,
+              "stderr_snippet": ""
+            },
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 15.66,
+              "peak_rss_mb": 18.94,
+              "stdout_bytes": 15313976,
+              "stderr_snippet": ""
+            }
+          ],
+          "median_ms": 15.62,
+          "p95_ms": 15.66,
+          "max_rss_mb": 18.94,
+          "output_bytes": 15313976,
+          "est_tokens": 3828494,
+          "within_budget": false,
+          "oracle": {
+            "tp": 2,
+            "fn": 0,
+            "recall": 1.0,
+            "matched_needles": [
+              "CAUSAL_ANCHOR_EVENT",
+              "OOO_WINDOW_NEIGHBOR"
+            ],
+            "missed_needles": [],
+            "false_positives": 0,
+            "trap_hits": {},
+            "anti_cheat_violations": []
+          }
+        },
+        {
+          "tool": "jq",
+          "status": "ok",
+          "reason": null,
+          "command": [
+            "jq",
+            "-c",
+            "--argjson",
+            "ts",
+            "1798537494312",
+            ".[] | select((.time - $ts) | fabs <= 5000) | del(.payload_b64)",
+            "<BENCH_DATA>/single_line_events.json"
+          ],
+          "runs": [
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 113.89,
+              "peak_rss_mb": 39.17,
+              "stdout_bytes": 5355,
+              "stderr_snippet": ""
+            },
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 113.88,
+              "peak_rss_mb": 39.17,
+              "stdout_bytes": 5355,
+              "stderr_snippet": ""
+            },
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 113.98,
+              "peak_rss_mb": 39.17,
+              "stdout_bytes": 5355,
+              "stderr_snippet": ""
+            }
+          ],
+          "median_ms": 113.89,
+          "p95_ms": 113.97,
+          "max_rss_mb": 39.17,
+          "output_bytes": 5355,
+          "est_tokens": 1339,
+          "within_budget": false,
+          "oracle": {
+            "tp": 2,
+            "fn": 0,
+            "recall": 1.0,
+            "matched_needles": [
+              "CAUSAL_ANCHOR_EVENT",
+              "OOO_WINDOW_NEIGHBOR"
+            ],
+            "missed_needles": [],
+            "false_positives": 0,
+            "trap_hits": {},
+            "anti_cheat_violations": []
+          }
+        },
+        {
+          "tool": "jq_stream",
+          "status": "ok",
+          "reason": null,
+          "command": [
+            "jq_stream",
+            "-c",
+            "--stream",
+            "--argjson",
+            "ts",
+            "1798537494312",
+            "fromstream(1|truncate_stream(inputs)) | select((.time - $ts) | fabs <= 5000) | del(.payload_b64)",
+            "<BENCH_DATA>/single_line_events.json"
+          ],
+          "runs": [
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 514.73,
+              "peak_rss_mb": 3.56,
+              "stdout_bytes": 0,
+              "stderr_snippet": "jq: error (at <BENCH_DATA>/single_line_events.json:0): null (null) and number (1798537494312) cannot be subtracted\njq: error (at <HOME>/.t3/scratch/2026-12-29-devflow-sp-affailate-video-shopee-"
+            },
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 515.06,
+              "peak_rss_mb": 3.75,
+              "stdout_bytes": 0,
+              "stderr_snippet": "jq: error (at <BENCH_DATA>/single_line_events.json:0): null (null) and number (1798537494312) cannot be subtracted\njq: error (at <HOME>/.t3/scratch/2026-12-29-devflow-sp-affailate-video-shopee-"
+            },
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 514.96,
+              "peak_rss_mb": 3.75,
+              "stdout_bytes": 0,
+              "stderr_snippet": "jq: error (at <BENCH_DATA>/single_line_events.json:0): null (null) and number (1798537494312) cannot be subtracted\njq: error (at <HOME>/.t3/scratch/2026-12-29-devflow-sp-affailate-video-shopee-"
+            }
+          ],
+          "median_ms": 514.96,
+          "p95_ms": 515.05,
+          "max_rss_mb": 3.75,
+          "output_bytes": 0,
+          "est_tokens": 0,
+          "within_budget": true,
+          "oracle": {
+            "tp": 0,
+            "fn": 2,
+            "recall": 0.0,
+            "matched_needles": [],
+            "missed_needles": [
+              "CAUSAL_ANCHOR_EVENT",
+              "OOO_WINDOW_NEIGHBOR"
+            ],
+            "false_positives": 0,
+            "trap_hits": {},
+            "anti_cheat_violations": []
+          }
+        },
+        {
+          "tool": "rtk",
+          "status": "ok",
+          "reason": null,
+          "command": [
+            "rtk",
+            "grep",
+            "CAUSAL_ANCHOR_EVENT",
+            "<BENCH_DATA>/single_line_events.json"
+          ],
+          "runs": [
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 114.1,
+              "peak_rss_mb": 106.03,
+              "stdout_bytes": 114,
+              "stderr_snippet": ""
+            },
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 114.02,
+              "peak_rss_mb": 106.22,
+              "stdout_bytes": 114,
+              "stderr_snippet": ""
+            },
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 114.1,
+              "peak_rss_mb": 106.21,
+              "stdout_bytes": 114,
+              "stderr_snippet": ""
+            }
+          ],
+          "median_ms": 114.1,
+          "p95_ms": 114.1,
+          "max_rss_mb": 106.22,
+          "output_bytes": 114,
+          "est_tokens": 29,
+          "within_budget": true,
+          "oracle": {
+            "tp": 1,
+            "fn": 1,
+            "recall": 0.5,
+            "matched_needles": [
+              "CAUSAL_ANCHOR_EVENT"
+            ],
+            "missed_needles": [
+              "OOO_WINDOW_NEIGHBOR"
+            ],
+            "false_positives": 0,
+            "trap_hits": {},
+            "anti_cheat_violations": []
+          }
+        },
+        {
+          "tool": "python3",
+          "status": "ok",
+          "reason": null,
+          "command": [
+            "python3",
+            "-c",
+            "import json,sys; ts=int(sys.argv[2]); rows=json.load(open(sys.argv[1])); out=[{k:v for k,v in r.items() if k!='payload_b64'} for r in rows if abs(r['time']-ts)<=5000]; print('\\n'.join(json.dumps(x,separators=(',',':')) for x in sorted(out,key=lambda r:r['time'])))",
+            "<BENCH_DATA>/single_line_events.json",
+            "1798537494312"
+          ],
+          "runs": [
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 63.84,
+              "peak_rss_mb": 52.22,
+              "stdout_bytes": 5355,
+              "stderr_snippet": ""
+            },
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 63.8,
+              "peak_rss_mb": 52.22,
+              "stdout_bytes": 5355,
+              "stderr_snippet": ""
+            },
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 63.81,
+              "peak_rss_mb": 52.41,
+              "stdout_bytes": 5355,
+              "stderr_snippet": ""
+            }
+          ],
+          "median_ms": 63.81,
+          "p95_ms": 63.84,
+          "max_rss_mb": 52.41,
+          "output_bytes": 5355,
+          "est_tokens": 1339,
+          "within_budget": false,
+          "oracle": {
+            "tp": 2,
+            "fn": 0,
+            "recall": 1.0,
+            "matched_needles": [
+              "CAUSAL_ANCHOR_EVENT",
+              "OOO_WINDOW_NEIGHBOR"
+            ],
+            "missed_needles": [],
+            "false_positives": 0,
+            "trap_hits": {},
+            "anti_cheat_violations": []
+          }
+        },
+        {
+          "tool": "head",
+          "status": "ok",
+          "reason": null,
+          "command": [
+            "head",
+            "-c",
+            "4096",
+            "<BENCH_DATA>/single_line_events.json"
+          ],
+          "runs": [
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 3.37,
+              "peak_rss_mb": 7.69,
+              "stdout_bytes": 4096,
+              "stderr_snippet": ""
+            },
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 3.32,
+              "peak_rss_mb": 7.5,
+              "stdout_bytes": 4096,
+              "stderr_snippet": ""
+            },
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 3.35,
+              "peak_rss_mb": 7.69,
+              "stdout_bytes": 4096,
+              "stderr_snippet": ""
+            }
+          ],
+          "median_ms": 3.35,
+          "p95_ms": 3.37,
+          "max_rss_mb": 7.69,
+          "output_bytes": 4096,
+          "est_tokens": 1024,
+          "within_budget": true,
+          "oracle": {
+            "tp": 0,
+            "fn": 2,
+            "recall": 0.0,
+            "matched_needles": [],
+            "missed_needles": [
+              "CAUSAL_ANCHOR_EVENT",
+              "OOO_WINDOW_NEIGHBOR"
+            ],
+            "false_positives": 0,
+            "trap_hits": {},
+            "anti_cheat_violations": []
+          }
+        },
+        {
+          "tool": "tail",
+          "status": "ok",
+          "reason": null,
+          "command": [
+            "tail",
+            "-c",
+            "4096",
+            "<BENCH_DATA>/single_line_events.json"
+          ],
+          "runs": [
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 3.45,
+              "peak_rss_mb": 7.69,
+              "stdout_bytes": 4096,
+              "stderr_snippet": ""
+            },
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 3.32,
+              "peak_rss_mb": 7.69,
+              "stdout_bytes": 4096,
+              "stderr_snippet": ""
+            },
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 3.43,
+              "peak_rss_mb": 7.69,
+              "stdout_bytes": 4096,
+              "stderr_snippet": ""
+            }
+          ],
+          "median_ms": 3.43,
+          "p95_ms": 3.45,
+          "max_rss_mb": 7.69,
+          "output_bytes": 4096,
+          "est_tokens": 1024,
+          "within_budget": true,
+          "oracle": {
+            "tp": 0,
+            "fn": 2,
+            "recall": 0.0,
+            "matched_needles": [],
+            "missed_needles": [
+              "CAUSAL_ANCHOR_EVENT",
+              "OOO_WINDOW_NEIGHBOR"
+            ],
+            "false_positives": 0,
+            "trap_hits": {},
+            "anti_cheat_violations": []
+          }
+        }
+      ]
+    },
+    {
+      "id": "SYN-06",
+      "suite": "synthetic",
+      "category": "ci_build",
+      "title": "Separate Python traceback + Rust panic from ANSI, CR progress, and 0-failed noise",
+      "target_display": "<BENCH_DATA>/ci_build.log",
+      "results": [
+        {
+          "tool": "lognav",
+          "status": "ok",
+          "reason": null,
+          "command": [
+            "lognav",
+            "map",
+            "<BENCH_DATA>/ci_build.log",
+            "--min-level",
+            "E",
+            "--budget-bytes",
+            "4096"
+          ],
+          "runs": [
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 114.47,
+              "peak_rss_mb": 7.31,
+              "stdout_bytes": 905,
+              "stderr_snippet": ""
+            },
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 114.43,
+              "peak_rss_mb": 7.12,
+              "stdout_bytes": 905,
+              "stderr_snippet": ""
+            },
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 114.02,
+              "peak_rss_mb": 7.31,
+              "stdout_bytes": 905,
+              "stderr_snippet": ""
+            }
+          ],
+          "median_ms": 114.43,
+          "p95_ms": 114.47,
+          "max_rss_mb": 7.31,
+          "output_bytes": 905,
+          "est_tokens": 227,
+          "within_budget": true,
+          "oracle": {
+            "tp": 2,
+            "fn": 0,
+            "recall": 1.0,
+            "matched_needles": [
+              "python_root_cause",
+              "rust_panic"
+            ],
+            "missed_needles": [],
+            "false_positives": 0,
+            "trap_hits": {},
+            "anti_cheat_violations": []
+          }
+        },
+        {
+          "tool": "rg",
+          "status": "ok",
+          "reason": null,
+          "command": [
+            "rg",
+            "-n",
+            "-e",
+            "ERROR",
+            "-e",
+            "Traceback",
+            "-e",
+            "ValueError",
+            "-e",
+            "RuntimeError",
+            "-e",
+            "panicked at",
+            "<BENCH_DATA>/ci_build.log"
+          ],
+          "runs": [
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 3.41,
+              "peak_rss_mb": 9.19,
+              "stdout_bytes": 410,
+              "stderr_snippet": ""
+            },
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 3.38,
+              "peak_rss_mb": 9.19,
+              "stdout_bytes": 410,
+              "stderr_snippet": ""
+            },
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 3.46,
+              "peak_rss_mb": 9.19,
+              "stdout_bytes": 410,
+              "stderr_snippet": ""
+            }
+          ],
+          "median_ms": 3.41,
+          "p95_ms": 3.46,
+          "max_rss_mb": 9.19,
+          "output_bytes": 410,
+          "est_tokens": 103,
+          "within_budget": true,
+          "oracle": {
+            "tp": 2,
+            "fn": 0,
+            "recall": 1.0,
+            "matched_needles": [
+              "python_root_cause",
+              "rust_panic"
+            ],
+            "missed_needles": [],
+            "false_positives": 0,
+            "trap_hits": {},
+            "anti_cheat_violations": []
+          }
+        },
+        {
+          "tool": "jq",
+          "status": "unsupported",
+          "reason": "jq cannot parse plain-text CI build logs"
+        },
+        {
+          "tool": "jq_stream",
+          "status": "unsupported",
+          "reason": "jq --stream cannot parse plain-text CI build logs"
+        },
+        {
+          "tool": "rtk",
+          "status": "ok",
+          "reason": null,
+          "command": [
+            "rtk",
+            "log",
+            "<BENCH_DATA>/ci_build.log"
+          ],
+          "runs": [
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 63.84,
+              "peak_rss_mb": 11.87,
+              "stdout_bytes": 836,
+              "stderr_snippet": ""
+            },
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 63.93,
+              "peak_rss_mb": 11.49,
+              "stdout_bytes": 836,
+              "stderr_snippet": ""
+            },
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 64.03,
+              "peak_rss_mb": 11.87,
+              "stdout_bytes": 836,
+              "stderr_snippet": ""
+            }
+          ],
+          "median_ms": 63.93,
+          "p95_ms": 64.02,
+          "max_rss_mb": 11.87,
+          "output_bytes": 836,
+          "est_tokens": 209,
+          "within_budget": true,
+          "oracle": {
+            "tp": 2,
+            "fn": 0,
+            "recall": 1.0,
+            "matched_needles": [
+              "python_root_cause",
+              "rust_panic"
+            ],
+            "missed_needles": [],
+            "false_positives": 5,
+            "trap_hits": {
+              "deprecated_warning": 2,
+              "zero_errors": 3
+            },
+            "anti_cheat_violations": []
+          }
+        },
+        {
+          "tool": "python3",
+          "status": "ok",
+          "reason": null,
+          "command": [
+            "python3",
+            "-c",
+            "import re,sys; ansi=re.compile(r'\\x1b\\[[0-9;]*m'); pat=re.compile(r'(Traceback|ValueError:|RuntimeError:|panicked at|index out of bounds)')\nfor ln,line in enumerate(open(sys.argv[1],errors='replace'),1):\n  clean=ansi.sub('',line).split('\\r')[-1].rstrip()\n  if pat.search(clean): print(f'L{ln}: {clean[:180]}')",
+            "<BENCH_DATA>/ci_build.log"
+          ],
+          "runs": [
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 113.9,
+              "peak_rss_mb": 11.25,
+              "stdout_bytes": 322,
+              "stderr_snippet": ""
+            },
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 113.95,
+              "peak_rss_mb": 11.25,
+              "stdout_bytes": 322,
+              "stderr_snippet": ""
+            },
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 114.18,
+              "peak_rss_mb": 11.25,
+              "stdout_bytes": 322,
+              "stderr_snippet": ""
+            }
+          ],
+          "median_ms": 113.95,
+          "p95_ms": 114.16,
+          "max_rss_mb": 11.25,
+          "output_bytes": 322,
+          "est_tokens": 81,
+          "within_budget": true,
+          "oracle": {
+            "tp": 2,
+            "fn": 0,
+            "recall": 1.0,
+            "matched_needles": [
+              "python_root_cause",
+              "rust_panic"
+            ],
+            "missed_needles": [],
+            "false_positives": 0,
+            "trap_hits": {},
+            "anti_cheat_violations": []
+          }
+        },
+        {
+          "tool": "head",
+          "status": "ok",
+          "reason": null,
+          "command": [
+            "head",
+            "-c",
+            "4096",
+            "<BENCH_DATA>/ci_build.log"
+          ],
+          "runs": [
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 3.35,
+              "peak_rss_mb": 7.69,
+              "stdout_bytes": 4096,
+              "stderr_snippet": ""
+            },
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 3.37,
+              "peak_rss_mb": 7.5,
+              "stdout_bytes": 4096,
+              "stderr_snippet": ""
+            },
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 3.33,
+              "peak_rss_mb": 7.5,
+              "stdout_bytes": 4096,
+              "stderr_snippet": ""
+            }
+          ],
+          "median_ms": 3.35,
+          "p95_ms": 3.37,
+          "max_rss_mb": 7.69,
+          "output_bytes": 4096,
+          "est_tokens": 1024,
+          "within_budget": true,
+          "oracle": {
+            "tp": 0,
+            "fn": 2,
+            "recall": 0.0,
+            "matched_needles": [],
+            "missed_needles": [
+              "python_root_cause",
+              "rust_panic"
+            ],
+            "false_positives": 0,
+            "trap_hits": {},
+            "anti_cheat_violations": []
+          }
+        },
+        {
+          "tool": "tail",
+          "status": "ok",
+          "reason": null,
+          "command": [
+            "tail",
+            "-c",
+            "4096",
+            "<BENCH_DATA>/ci_build.log"
+          ],
+          "runs": [
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 3.34,
+              "peak_rss_mb": 7.69,
+              "stdout_bytes": 4096,
+              "stderr_snippet": ""
+            },
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 3.33,
+              "peak_rss_mb": 7.69,
+              "stdout_bytes": 4096,
+              "stderr_snippet": ""
+            },
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 3.36,
+              "peak_rss_mb": 7.69,
+              "stdout_bytes": 4096,
+              "stderr_snippet": ""
+            }
+          ],
+          "median_ms": 3.34,
+          "p95_ms": 3.36,
+          "max_rss_mb": 7.69,
+          "output_bytes": 4096,
+          "est_tokens": 1024,
+          "within_budget": true,
+          "oracle": {
+            "tp": 0,
+            "fn": 2,
+            "recall": 0.0,
+            "matched_needles": [],
+            "missed_needles": [
+              "python_root_cause",
+              "rust_panic"
+            ],
+            "false_positives": 1,
+            "trap_hits": {
+              "deprecated_warning": 1
+            },
+            "anti_cheat_violations": []
+          }
+        }
+      ]
+    },
+    {
+      "id": "SYN-07",
+      "suite": "synthetic",
+      "category": "precursor_window",
+      "title": "Surface buried HikariPool WARN 31s before PSQLException burst",
+      "target_display": "<BENCH_DATA>/server_crash.log",
+      "results": [
+        {
+          "tool": "lognav",
+          "status": "ok",
+          "reason": null,
+          "command": [
+            "lognav",
+            "q",
+            "<BENCH_DATA>/server_crash.log",
+            "--around",
+            "PSQLException",
+            "--window",
+            "35s",
+            "--no-noise",
+            "--budget-bytes",
+            "4096"
+          ],
+          "runs": [
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 564.88,
+              "peak_rss_mb": 9.75,
+              "stdout_bytes": 4042,
+              "stderr_snippet": ""
+            },
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 564.95,
+              "peak_rss_mb": 9.56,
+              "stdout_bytes": 4042,
+              "stderr_snippet": ""
+            },
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 564.85,
+              "peak_rss_mb": 9.75,
+              "stdout_bytes": 4042,
+              "stderr_snippet": ""
+            }
+          ],
+          "median_ms": 564.88,
+          "p95_ms": 564.94,
+          "max_rss_mb": 9.75,
+          "output_bytes": 4042,
+          "est_tokens": 1011,
+          "within_budget": true,
+          "oracle": {
+            "tp": 2,
+            "fn": 0,
+            "recall": 1.0,
+            "matched_needles": [
+              "HikariPool_WARN",
+              "PSQLException"
+            ],
+            "missed_needles": [],
+            "false_positives": 0,
+            "trap_hits": {},
+            "anti_cheat_violations": []
+          }
+        },
+        {
+          "tool": "rg",
+          "status": "ok",
+          "reason": null,
+          "command": [
+            "rg",
+            "-n",
+            "PSQLException",
+            "<BENCH_DATA>/server_crash.log"
+          ],
+          "runs": [
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 7.46,
+              "peak_rss_mb": 18.75,
+              "stdout_bytes": 5448,
+              "stderr_snippet": ""
+            },
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 7.45,
+              "peak_rss_mb": 18.75,
+              "stdout_bytes": 5448,
+              "stderr_snippet": ""
+            },
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 7.47,
+              "peak_rss_mb": 18.75,
+              "stdout_bytes": 5448,
+              "stderr_snippet": ""
+            }
+          ],
+          "median_ms": 7.46,
+          "p95_ms": 7.47,
+          "max_rss_mb": 18.75,
+          "output_bytes": 5448,
+          "est_tokens": 1362,
+          "within_budget": false,
+          "oracle": {
+            "tp": 1,
+            "fn": 1,
+            "recall": 0.5,
+            "matched_needles": [
+              "PSQLException"
+            ],
+            "missed_needles": [
+              "HikariPool_WARN"
+            ],
+            "false_positives": 0,
+            "trap_hits": {},
+            "anti_cheat_violations": []
+          }
+        },
+        {
+          "tool": "jq",
+          "status": "unsupported",
+          "reason": "jq cannot parse plain-text Docker Compose logs"
+        },
+        {
+          "tool": "jq_stream",
+          "status": "unsupported",
+          "reason": "jq --stream cannot parse plain-text Docker Compose logs"
+        },
+        {
+          "tool": "rtk",
+          "status": "ok",
+          "reason": null,
+          "command": [
+            "rtk",
+            "grep",
+            "PSQLException",
+            "<BENCH_DATA>/server_crash.log"
+          ],
+          "runs": [
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 15.59,
+              "peak_rss_mb": 18.38,
+              "stdout_bytes": 2305,
+              "stderr_snippet": ""
+            },
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 15.57,
+              "peak_rss_mb": 18.38,
+              "stdout_bytes": 2305,
+              "stderr_snippet": ""
+            },
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 15.61,
+              "peak_rss_mb": 18.38,
+              "stdout_bytes": 2305,
+              "stderr_snippet": ""
+            }
+          ],
+          "median_ms": 15.59,
+          "p95_ms": 15.61,
+          "max_rss_mb": 18.38,
+          "output_bytes": 2305,
+          "est_tokens": 577,
+          "within_budget": true,
+          "oracle": {
+            "tp": 1,
+            "fn": 1,
+            "recall": 0.5,
+            "matched_needles": [
+              "PSQLException"
+            ],
+            "missed_needles": [
+              "HikariPool_WARN"
+            ],
+            "false_positives": 0,
+            "trap_hits": {},
+            "anti_cheat_violations": []
+          }
+        },
+        {
+          "tool": "python3",
+          "status": "ok",
+          "reason": null,
+          "command": [
+            "python3",
+            "-c",
+            "import re,sys; from datetime import datetime; ts_re=re.compile(r'(\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}\\.\\d+Z)'); lines=[]\nfor ln,l in enumerate(open(sys.argv[1],errors='replace'),1):\n  m=ts_re.search(l)\n  if m: lines.append((ln,datetime.fromisoformat(m.group(1).replace('Z','+00:00')),l.strip()))\nanc=next((t for _,t,l in lines if 'PSQLException' in l),None)\nif anc:\n  for ln,t,l in lines:\n    if abs((t-anc).total_seconds())<=35 and any(k in l for k in ('WARN','ERROR','FATAL')):\n      print(f'L{ln}: {l[:160]}')",
+            "<BENCH_DATA>/server_crash.log"
+          ],
+          "runs": [
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 164.1,
+              "peak_rss_mb": 55.31,
+              "stdout_bytes": 7513,
+              "stderr_snippet": ""
+            },
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 164.2,
+              "peak_rss_mb": 55.5,
+              "stdout_bytes": 7513,
+              "stderr_snippet": ""
+            },
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 164.13,
+              "peak_rss_mb": 55.31,
+              "stdout_bytes": 7513,
+              "stderr_snippet": ""
+            }
+          ],
+          "median_ms": 164.13,
+          "p95_ms": 164.19,
+          "max_rss_mb": 55.5,
+          "output_bytes": 7513,
+          "est_tokens": 1879,
+          "within_budget": false,
+          "oracle": {
+            "tp": 2,
+            "fn": 0,
+            "recall": 1.0,
+            "matched_needles": [
+              "HikariPool_WARN",
+              "PSQLException"
+            ],
+            "missed_needles": [],
+            "false_positives": 0,
+            "trap_hits": {},
+            "anti_cheat_violations": []
+          }
+        },
+        {
+          "tool": "head",
+          "status": "ok",
+          "reason": null,
+          "command": [
+            "head",
+            "-c",
+            "4096",
+            "<BENCH_DATA>/server_crash.log"
+          ],
+          "runs": [
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 7.68,
+              "peak_rss_mb": 7.69,
+              "stdout_bytes": 4096,
+              "stderr_snippet": ""
+            },
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 3.68,
+              "peak_rss_mb": 7.88,
+              "stdout_bytes": 4096,
+              "stderr_snippet": ""
+            },
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 3.52,
+              "peak_rss_mb": 7.69,
+              "stdout_bytes": 4096,
+              "stderr_snippet": ""
+            }
+          ],
+          "median_ms": 3.68,
+          "p95_ms": 7.28,
+          "max_rss_mb": 7.88,
+          "output_bytes": 4096,
+          "est_tokens": 1024,
+          "within_budget": true,
+          "oracle": {
+            "tp": 0,
+            "fn": 2,
+            "recall": 0.0,
+            "matched_needles": [],
+            "missed_needles": [
+              "HikariPool_WARN",
+              "PSQLException"
+            ],
+            "false_positives": 1,
+            "trap_hits": {
+              "zero_errors": 1
+            },
+            "anti_cheat_violations": []
+          }
+        },
+        {
+          "tool": "tail",
+          "status": "ok",
+          "reason": null,
+          "command": [
+            "tail",
+            "-c",
+            "4096",
+            "<BENCH_DATA>/server_crash.log"
+          ],
+          "runs": [
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 3.54,
+              "peak_rss_mb": 7.88,
+              "stdout_bytes": 4096,
+              "stderr_snippet": ""
+            },
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 3.43,
+              "peak_rss_mb": 7.88,
+              "stdout_bytes": 4096,
+              "stderr_snippet": ""
+            },
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 3.38,
+              "peak_rss_mb": 7.69,
+              "stdout_bytes": 4096,
+              "stderr_snippet": ""
+            }
+          ],
+          "median_ms": 3.43,
+          "p95_ms": 3.53,
+          "max_rss_mb": 7.88,
+          "output_bytes": 4096,
+          "est_tokens": 1024,
+          "within_budget": true,
+          "oracle": {
+            "tp": 0,
+            "fn": 2,
+            "recall": 0.0,
+            "matched_needles": [],
+            "missed_needles": [
+              "HikariPool_WARN",
+              "PSQLException"
+            ],
+            "false_positives": 0,
+            "trap_hits": {},
+            "anti_cheat_violations": []
+          }
+        }
+      ]
+    },
+    {
+      "id": "SYN-08",
+      "suite": "synthetic",
+      "category": "drill_down",
+      "title": "Drill down to singleton row handle with fat payload_b64 capped <=4 KB",
+      "target_display": "<BENCH_DATA>/single_line_events.json",
+      "results": [
+        {
+          "tool": "lognav",
+          "status": "ok",
+          "reason": null,
+          "command": [
+            "lognav",
+            "show",
+            "<BENCH_DATA>/single_line_events.json#11300",
+            "--budget-bytes",
+            "4096"
+          ],
+          "runs": [
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 31.84,
+              "peak_rss_mb": 6.52,
+              "stdout_bytes": 411,
+              "stderr_snippet": ""
+            },
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 31.83,
+              "peak_rss_mb": 6.52,
+              "stdout_bytes": 411,
+              "stderr_snippet": ""
+            },
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 31.79,
+              "peak_rss_mb": 6.33,
+              "stdout_bytes": 411,
+              "stderr_snippet": ""
+            }
+          ],
+          "median_ms": 31.83,
+          "p95_ms": 31.84,
+          "max_rss_mb": 6.52,
+          "output_bytes": 411,
+          "est_tokens": 103,
+          "within_budget": true,
+          "oracle": {
+            "tp": 2,
+            "fn": 0,
+            "recall": 1.0,
+            "matched_needles": [
+              "DeadlockDetectedException",
+              "shard-03"
+            ],
+            "missed_needles": [],
+            "false_positives": 0,
+            "trap_hits": {},
+            "anti_cheat_violations": []
+          }
+        },
+        {
+          "tool": "rg",
+          "status": "ok",
+          "reason": null,
+          "command": [
+            "rg",
+            "-n",
+            "DeadlockDetectedException",
+            "<BENCH_DATA>/single_line_events.json"
+          ],
+          "runs": [
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 15.67,
+              "peak_rss_mb": 18.94,
+              "stdout_bytes": 15313976,
+              "stderr_snippet": ""
+            },
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 15.81,
+              "peak_rss_mb": 18.94,
+              "stdout_bytes": 15313976,
+              "stderr_snippet": ""
+            },
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 15.83,
+              "peak_rss_mb": 18.94,
+              "stdout_bytes": 15313976,
+              "stderr_snippet": ""
+            }
+          ],
+          "median_ms": 15.81,
+          "p95_ms": 15.83,
+          "max_rss_mb": 18.94,
+          "output_bytes": 15313976,
+          "est_tokens": 3828494,
+          "within_budget": false,
+          "oracle": {
+            "tp": 2,
+            "fn": 0,
+            "recall": 1.0,
+            "matched_needles": [
+              "DeadlockDetectedException",
+              "shard-03"
+            ],
+            "missed_needles": [],
+            "false_positives": 200,
+            "trap_hits": {
+              "err_null": 200
+            },
+            "anti_cheat_violations": []
+          }
+        },
+        {
+          "tool": "jq",
+          "status": "ok",
+          "reason": null,
+          "command": [
+            "jq",
+            "-c",
+            ".[(11300 - 1)] | del(.payload_b64)",
+            "<BENCH_DATA>/single_line_events.json"
+          ],
+          "runs": [
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 113.92,
+              "peak_rss_mb": 39.17,
+              "stdout_bytes": 168,
+              "stderr_snippet": ""
+            },
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 114.03,
+              "peak_rss_mb": 39.16,
+              "stdout_bytes": 168,
+              "stderr_snippet": ""
+            },
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 114.01,
+              "peak_rss_mb": 39.17,
+              "stdout_bytes": 168,
+              "stderr_snippet": ""
+            }
+          ],
+          "median_ms": 114.01,
+          "p95_ms": 114.03,
+          "max_rss_mb": 39.17,
+          "output_bytes": 168,
+          "est_tokens": 42,
+          "within_budget": true,
+          "oracle": {
+            "tp": 2,
+            "fn": 0,
+            "recall": 1.0,
+            "matched_needles": [
+              "DeadlockDetectedException",
+              "shard-03"
+            ],
+            "missed_needles": [],
+            "false_positives": 0,
+            "trap_hits": {},
+            "anti_cheat_violations": []
+          }
+        },
+        {
+          "tool": "jq_stream",
+          "status": "ok",
+          "reason": null,
+          "command": [
+            "jq_stream",
+            "-c",
+            "--stream",
+            "fromstream(1|truncate_stream(inputs)) | select(.seq == 11300) | del(.payload_b64)",
+            "<BENCH_DATA>/single_line_events.json"
+          ],
+          "runs": [
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 514.87,
+              "peak_rss_mb": 3.75,
+              "stdout_bytes": 168,
+              "stderr_snippet": ""
+            },
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 514.78,
+              "peak_rss_mb": 3.75,
+              "stdout_bytes": 168,
+              "stderr_snippet": ""
+            },
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 514.86,
+              "peak_rss_mb": 3.75,
+              "stdout_bytes": 168,
+              "stderr_snippet": ""
+            }
+          ],
+          "median_ms": 514.86,
+          "p95_ms": 514.87,
+          "max_rss_mb": 3.75,
+          "output_bytes": 168,
+          "est_tokens": 42,
+          "within_budget": true,
+          "oracle": {
+            "tp": 2,
+            "fn": 0,
+            "recall": 1.0,
+            "matched_needles": [
+              "DeadlockDetectedException",
+              "shard-03"
+            ],
+            "missed_needles": [],
+            "false_positives": 0,
+            "trap_hits": {},
+            "anti_cheat_violations": []
+          }
+        },
+        {
+          "tool": "rtk",
+          "status": "ok",
+          "reason": null,
+          "command": [
+            "rtk",
+            "grep",
+            "DeadlockDetectedException",
+            "<BENCH_DATA>/single_line_events.json"
+          ],
+          "runs": [
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 113.97,
+              "peak_rss_mb": 106.22,
+              "stdout_bytes": 114,
+              "stderr_snippet": ""
+            },
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 113.91,
+              "peak_rss_mb": 106.21,
+              "stdout_bytes": 114,
+              "stderr_snippet": ""
+            },
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 114.03,
+              "peak_rss_mb": 106.21,
+              "stdout_bytes": 114,
+              "stderr_snippet": ""
+            }
+          ],
+          "median_ms": 113.97,
+          "p95_ms": 114.02,
+          "max_rss_mb": 106.22,
+          "output_bytes": 114,
+          "est_tokens": 29,
+          "within_budget": true,
+          "oracle": {
+            "tp": 1,
+            "fn": 1,
+            "recall": 0.5,
+            "matched_needles": [
+              "DeadlockDetectedException"
+            ],
+            "missed_needles": [
+              "shard-03"
+            ],
+            "false_positives": 0,
+            "trap_hits": {},
+            "anti_cheat_violations": []
+          }
+        },
+        {
+          "tool": "python3",
+          "status": "ok",
+          "reason": null,
+          "command": [
+            "python3",
+            "-c",
+            "import json,sys; rows=json.load(open(sys.argv[1])); r=rows[int(sys.argv[2])-1]; print(json.dumps({k:(f'<b64 len={len(v)}>' if k=='payload_b64' else v) for k,v in r.items()}))",
+            "<BENCH_DATA>/single_line_events.json",
+            "11300"
+          ],
+          "runs": [
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 114.05,
+              "peak_rss_mb": 52.21,
+              "stdout_bytes": 214,
+              "stderr_snippet": ""
+            },
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 63.9,
+              "peak_rss_mb": 52.21,
+              "stdout_bytes": 214,
+              "stderr_snippet": ""
+            },
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 63.84,
+              "peak_rss_mb": 52.4,
+              "stdout_bytes": 214,
+              "stderr_snippet": ""
+            }
+          ],
+          "median_ms": 63.9,
+          "p95_ms": 109.03,
+          "max_rss_mb": 52.4,
+          "output_bytes": 214,
+          "est_tokens": 54,
+          "within_budget": true,
+          "oracle": {
+            "tp": 2,
+            "fn": 0,
+            "recall": 1.0,
+            "matched_needles": [
+              "DeadlockDetectedException",
+              "shard-03"
+            ],
+            "missed_needles": [],
+            "false_positives": 0,
+            "trap_hits": {},
+            "anti_cheat_violations": []
+          }
+        },
+        {
+          "tool": "head",
+          "status": "ok",
+          "reason": null,
+          "command": [
+            "head",
+            "-c",
+            "4096",
+            "<BENCH_DATA>/single_line_events.json"
+          ],
+          "runs": [
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 3.41,
+              "peak_rss_mb": 7.69,
+              "stdout_bytes": 4096,
+              "stderr_snippet": ""
+            },
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 3.34,
+              "peak_rss_mb": 7.5,
+              "stdout_bytes": 4096,
+              "stderr_snippet": ""
+            },
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 3.3,
+              "peak_rss_mb": 7.69,
+              "stdout_bytes": 4096,
+              "stderr_snippet": ""
+            }
+          ],
+          "median_ms": 3.34,
+          "p95_ms": 3.4,
+          "max_rss_mb": 7.69,
+          "output_bytes": 4096,
+          "est_tokens": 1024,
+          "within_budget": true,
+          "oracle": {
+            "tp": 0,
+            "fn": 2,
+            "recall": 0.0,
+            "matched_needles": [],
+            "missed_needles": [
+              "DeadlockDetectedException",
+              "shard-03"
+            ],
+            "false_positives": 0,
+            "trap_hits": {},
+            "anti_cheat_violations": []
+          }
+        },
+        {
+          "tool": "tail",
+          "status": "ok",
+          "reason": null,
+          "command": [
+            "tail",
+            "-c",
+            "4096",
+            "<BENCH_DATA>/single_line_events.json"
+          ],
+          "runs": [
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 3.48,
+              "peak_rss_mb": 7.69,
+              "stdout_bytes": 4096,
+              "stderr_snippet": ""
+            },
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 3.41,
+              "peak_rss_mb": 7.88,
+              "stdout_bytes": 4096,
+              "stderr_snippet": ""
+            },
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 3.31,
+              "peak_rss_mb": 7.69,
+              "stdout_bytes": 4096,
+              "stderr_snippet": ""
+            }
+          ],
+          "median_ms": 3.41,
+          "p95_ms": 3.47,
+          "max_rss_mb": 7.88,
+          "output_bytes": 4096,
+          "est_tokens": 1024,
+          "within_budget": true,
+          "oracle": {
+            "tp": 0,
+            "fn": 2,
+            "recall": 0.0,
+            "matched_needles": [],
+            "missed_needles": [
+              "DeadlockDetectedException",
+              "shard-03"
+            ],
+            "false_positives": 0,
+            "trap_hits": {},
+            "anti_cheat_violations": []
+          }
+        }
+      ]
+    },
+    {
+      "id": "REAL-01",
+      "suite": "real",
+      "category": "discovery",
+      "title": "Real 26.7 MB 0-newline rows.json singleton discovery",
+      "target_display": "<REAL_CORPUS>/l1227/rows.json",
+      "results": [
+        {
+          "tool": "lognav",
+          "status": "ok",
+          "reason": null,
+          "command": [
+            "lognav",
+            "map",
+            "<REAL_CORPUS>/l1227/rows.json",
+            "--budget-bytes",
+            "4096"
+          ],
+          "runs": [
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 214.14,
+              "peak_rss_mb": 6.9,
+              "stdout_bytes": 4024,
+              "stderr_snippet": ""
+            },
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 214.21,
+              "peak_rss_mb": 6.89,
+              "stdout_bytes": 4024,
+              "stderr_snippet": ""
+            },
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 214.22,
+              "peak_rss_mb": 6.89,
+              "stdout_bytes": 4024,
+              "stderr_snippet": ""
+            }
+          ],
+          "median_ms": 214.21,
+          "p95_ms": 214.22,
+          "max_rss_mb": 6.9,
+          "output_bytes": 4024,
+          "est_tokens": 1006,
+          "within_budget": true,
+          "oracle": {
+            "tp": 2,
+            "fn": 0,
+            "recall": 1.0,
+            "matched_needles": [
+              "SocketTimeoutException",
+              "SocketException"
+            ],
+            "missed_needles": [],
+            "false_positives": 0,
+            "trap_hits": {},
+            "anti_cheat_violations": []
+          }
+        },
+        {
+          "tool": "rg",
+          "status": "crash",
+          "reason": "",
+          "command": [
+            "rg",
+            "-n",
+            "\"ok\":false",
+            "<REAL_CORPUS>/l1227/rows.json"
+          ],
+          "runs": [
+            {
+              "status": "crash",
+              "returncode": 1,
+              "wall_ms": 7.49,
+              "peak_rss_mb": 29.81,
+              "stdout_bytes": 0,
+              "stderr_snippet": ""
+            },
+            {
+              "status": "crash",
+              "returncode": 1,
+              "wall_ms": 7.47,
+              "peak_rss_mb": 29.81,
+              "stdout_bytes": 0,
+              "stderr_snippet": ""
+            },
+            {
+              "status": "crash",
+              "returncode": 1,
+              "wall_ms": 7.49,
+              "peak_rss_mb": 29.81,
+              "stdout_bytes": 0,
+              "stderr_snippet": ""
+            }
+          ],
+          "median_ms": 7.49,
+          "p95_ms": 7.49,
+          "max_rss_mb": 29.81,
+          "output_bytes": 0,
+          "est_tokens": 0,
+          "within_budget": true,
+          "oracle": {
+            "tp": 0,
+            "fn": 2,
+            "recall": 0.0,
+            "matched_needles": [],
+            "missed_needles": [
+              "SocketTimeoutException",
+              "SocketException"
+            ],
+            "false_positives": 0,
+            "trap_hits": {},
+            "anti_cheat_violations": []
+          }
+        },
+        {
+          "tool": "jq",
+          "status": "ok",
+          "reason": null,
+          "command": [
+            "jq",
+            "-c",
+            "map(select(.ok == false and .err != null)) | group_by(.err) | map({err: .[0].err, count: length}) | sort_by(.count)",
+            "<REAL_CORPUS>/l1227/rows.json"
+          ],
+          "runs": [
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 314.77,
+              "peak_rss_mb": 197.94,
+              "stdout_bytes": 124,
+              "stderr_snippet": ""
+            },
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 365.13,
+              "peak_rss_mb": 197.97,
+              "stdout_bytes": 124,
+              "stderr_snippet": ""
+            },
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 314.64,
+              "peak_rss_mb": 197.97,
+              "stdout_bytes": 124,
+              "stderr_snippet": ""
+            }
+          ],
+          "median_ms": 314.77,
+          "p95_ms": 360.09,
+          "max_rss_mb": 197.97,
+          "output_bytes": 124,
+          "est_tokens": 31,
+          "within_budget": true,
+          "oracle": {
+            "tp": 2,
+            "fn": 0,
+            "recall": 1.0,
+            "matched_needles": [
+              "SocketTimeoutException",
+              "SocketException"
+            ],
+            "missed_needles": [],
+            "false_positives": 0,
+            "trap_hits": {},
+            "anti_cheat_violations": []
+          }
+        },
+        {
+          "tool": "jq_stream",
+          "status": "ok",
+          "reason": null,
+          "command": [
+            "jq_stream",
+            "-c",
+            "--stream",
+            "fromstream(1|truncate_stream(inputs)) | select(.ok == false and .err != null) | .err",
+            "<REAL_CORPUS>/l1227/rows.json"
+          ],
+          "runs": [
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 2419.41,
+              "peak_rss_mb": 3.56,
+              "stdout_bytes": 3148,
+              "stderr_snippet": ""
+            },
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 2319.59,
+              "peak_rss_mb": 3.75,
+              "stdout_bytes": 3148,
+              "stderr_snippet": ""
+            },
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 2319.38,
+              "peak_rss_mb": 3.75,
+              "stdout_bytes": 3148,
+              "stderr_snippet": ""
+            }
+          ],
+          "median_ms": 2319.59,
+          "p95_ms": 2409.43,
+          "max_rss_mb": 3.75,
+          "output_bytes": 3148,
+          "est_tokens": 787,
+          "within_budget": true,
+          "oracle": {
+            "tp": 2,
+            "fn": 0,
+            "recall": 1.0,
+            "matched_needles": [
+              "SocketTimeoutException",
+              "SocketException"
+            ],
+            "missed_needles": [],
+            "false_positives": 0,
+            "trap_hits": {},
+            "anti_cheat_violations": []
+          }
+        },
+        {
+          "tool": "rtk",
+          "status": "crash",
+          "reason": "",
+          "command": [
+            "rtk",
+            "grep",
+            "\"ok\":false",
+            "<REAL_CORPUS>/l1227/rows.json"
+          ],
+          "runs": [
+            {
+              "status": "crash",
+              "returncode": 1,
+              "wall_ms": 15.61,
+              "peak_rss_mb": 29.25,
+              "stdout_bytes": 27,
+              "stderr_snippet": ""
+            },
+            {
+              "status": "crash",
+              "returncode": 1,
+              "wall_ms": 15.67,
+              "peak_rss_mb": 29.25,
+              "stdout_bytes": 27,
+              "stderr_snippet": ""
+            },
+            {
+              "status": "crash",
+              "returncode": 1,
+              "wall_ms": 15.6,
+              "peak_rss_mb": 29.25,
+              "stdout_bytes": 27,
+              "stderr_snippet": ""
+            }
+          ],
+          "median_ms": 15.61,
+          "p95_ms": 15.66,
+          "max_rss_mb": 29.25,
+          "output_bytes": 27,
+          "est_tokens": 7,
+          "within_budget": true,
+          "oracle": {
+            "tp": 0,
+            "fn": 2,
+            "recall": 0.0,
+            "matched_needles": [],
+            "missed_needles": [
+              "SocketTimeoutException",
+              "SocketException"
+            ],
+            "false_positives": 0,
+            "trap_hits": {},
+            "anti_cheat_violations": []
+          }
+        },
+        {
+          "tool": "python3",
+          "status": "ok",
+          "reason": null,
+          "command": [
+            "python3",
+            "-c",
+            "import json,collections,sys; rows=json.load(open(sys.argv[1])); c=collections.Counter(r.get('err') for r in rows if isinstance(r,dict) and r.get('ok') is False and r.get('err')); print(json.dumps(sorted(c.items(), key=lambda x:x[1])))",
+            "<REAL_CORPUS>/l1227/rows.json"
+          ],
+          "runs": [
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 464.86,
+              "peak_rss_mb": 230.77,
+              "stdout_bytes": 87,
+              "stderr_snippet": ""
+            },
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 515.23,
+              "peak_rss_mb": 230.76,
+              "stdout_bytes": 87,
+              "stderr_snippet": ""
+            },
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 464.8,
+              "peak_rss_mb": 230.68,
+              "stdout_bytes": 87,
+              "stderr_snippet": ""
+            }
+          ],
+          "median_ms": 464.86,
+          "p95_ms": 510.19,
+          "max_rss_mb": 230.77,
+          "output_bytes": 87,
+          "est_tokens": 22,
+          "within_budget": true,
+          "oracle": {
+            "tp": 2,
+            "fn": 0,
+            "recall": 1.0,
+            "matched_needles": [
+              "SocketTimeoutException",
+              "SocketException"
+            ],
+            "missed_needles": [],
+            "false_positives": 0,
+            "trap_hits": {},
+            "anti_cheat_violations": []
+          }
+        },
+        {
+          "tool": "head",
+          "status": "ok",
+          "reason": null,
+          "command": [
+            "head",
+            "-c",
+            "4096",
+            "<REAL_CORPUS>/l1227/rows.json"
+          ],
+          "runs": [
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 3.42,
+              "peak_rss_mb": 7.88,
+              "stdout_bytes": 4096,
+              "stderr_snippet": ""
+            },
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 3.45,
+              "peak_rss_mb": 7.69,
+              "stdout_bytes": 4096,
+              "stderr_snippet": ""
+            },
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 3.43,
+              "peak_rss_mb": 7.69,
+              "stdout_bytes": 4096,
+              "stderr_snippet": ""
+            }
+          ],
+          "median_ms": 3.43,
+          "p95_ms": 3.45,
+          "max_rss_mb": 7.88,
+          "output_bytes": 4096,
+          "est_tokens": 1024,
+          "within_budget": true,
+          "oracle": {
+            "tp": 0,
+            "fn": 2,
+            "recall": 0.0,
+            "matched_needles": [],
+            "missed_needles": [
+              "SocketTimeoutException",
+              "SocketException"
+            ],
+            "false_positives": 3,
+            "trap_hits": {
+              "err_null": 3
+            },
+            "anti_cheat_violations": []
+          }
+        },
+        {
+          "tool": "tail",
+          "status": "ok",
+          "reason": null,
+          "command": [
+            "tail",
+            "-c",
+            "4096",
+            "<REAL_CORPUS>/l1227/rows.json"
+          ],
+          "runs": [
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 3.38,
+              "peak_rss_mb": 7.69,
+              "stdout_bytes": 4096,
+              "stderr_snippet": ""
+            },
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 3.49,
+              "peak_rss_mb": 7.88,
+              "stdout_bytes": 4096,
+              "stderr_snippet": ""
+            },
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 3.33,
+              "peak_rss_mb": 7.88,
+              "stdout_bytes": 4096,
+              "stderr_snippet": ""
+            }
+          ],
+          "median_ms": 3.38,
+          "p95_ms": 3.48,
+          "max_rss_mb": 7.88,
+          "output_bytes": 4096,
+          "est_tokens": 1024,
+          "within_budget": true,
+          "oracle": {
+            "tp": 0,
+            "fn": 2,
+            "recall": 0.0,
+            "matched_needles": [],
+            "missed_needles": [
+              "SocketTimeoutException",
+              "SocketException"
+            ],
+            "false_positives": 0,
+            "trap_hits": {},
+            "anti_cheat_violations": []
+          }
+        }
+      ]
+    },
+    {
+      "id": "REAL-02",
+      "suite": "real",
+      "category": "targeted",
+      "title": "Real 13.4 MB all.jsonl 1/4,700 ok=false needle (#4048)",
+      "target_display": "<REAL_CORPUS>/l1204/all.jsonl",
+      "results": [
+        {
+          "tool": "lognav",
+          "status": "ok",
+          "reason": null,
+          "command": [
+            "lognav",
+            "q",
+            "<REAL_CORPUS>/l1204/all.jsonl",
+            "-w",
+            "ok=false",
+            "--budget-bytes",
+            "4096"
+          ],
+          "runs": [
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 31.71,
+              "peak_rss_mb": 7.09,
+              "stdout_bytes": 142,
+              "stderr_snippet": ""
+            },
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 31.71,
+              "peak_rss_mb": 6.91,
+              "stdout_bytes": 142,
+              "stderr_snippet": ""
+            },
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 31.78,
+              "peak_rss_mb": 7.09,
+              "stdout_bytes": 142,
+              "stderr_snippet": ""
+            }
+          ],
+          "median_ms": 31.71,
+          "p95_ms": 31.77,
+          "max_rss_mb": 7.09,
+          "output_bytes": 142,
+          "est_tokens": 36,
+          "within_budget": true,
+          "oracle": {
+            "tp": 1,
+            "fn": 0,
+            "recall": 1.0,
+            "matched_needles": [
+              "UnknownHostException"
+            ],
+            "missed_needles": [],
+            "false_positives": 0,
+            "trap_hits": {},
+            "anti_cheat_violations": []
+          }
+        },
+        {
+          "tool": "rg",
+          "status": "ok",
+          "reason": null,
+          "command": [
+            "rg",
+            "-n",
+            "\"ok\":false",
+            "<REAL_CORPUS>/l1204/all.jsonl"
+          ],
+          "runs": [
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 7.59,
+              "peak_rss_mb": 17.06,
+              "stdout_bytes": 97,
+              "stderr_snippet": ""
+            },
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 7.52,
+              "peak_rss_mb": 17.06,
+              "stdout_bytes": 97,
+              "stderr_snippet": ""
+            },
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 7.48,
+              "peak_rss_mb": 17.06,
+              "stdout_bytes": 97,
+              "stderr_snippet": ""
+            }
+          ],
+          "median_ms": 7.52,
+          "p95_ms": 7.58,
+          "max_rss_mb": 17.06,
+          "output_bytes": 97,
+          "est_tokens": 25,
+          "within_budget": true,
+          "oracle": {
+            "tp": 1,
+            "fn": 0,
+            "recall": 1.0,
+            "matched_needles": [
+              "UnknownHostException"
+            ],
+            "missed_needles": [],
+            "false_positives": 0,
+            "trap_hits": {},
+            "anti_cheat_violations": []
+          }
+        },
+        {
+          "tool": "jq",
+          "status": "ok",
+          "reason": null,
+          "command": [
+            "jq",
+            "-c",
+            "select(.ok == false) | del(.b64, .dump, .img, .body)",
+            "<REAL_CORPUS>/l1204/all.jsonl"
+          ],
+          "runs": [
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 63.76,
+              "peak_rss_mb": 3.75,
+              "stdout_bytes": 92,
+              "stderr_snippet": ""
+            },
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 63.8,
+              "peak_rss_mb": 3.75,
+              "stdout_bytes": 92,
+              "stderr_snippet": ""
+            },
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 63.82,
+              "peak_rss_mb": 3.75,
+              "stdout_bytes": 92,
+              "stderr_snippet": ""
+            }
+          ],
+          "median_ms": 63.8,
+          "p95_ms": 63.82,
+          "max_rss_mb": 3.75,
+          "output_bytes": 92,
+          "est_tokens": 23,
+          "within_budget": true,
+          "oracle": {
+            "tp": 1,
+            "fn": 0,
+            "recall": 1.0,
+            "matched_needles": [
+              "UnknownHostException"
+            ],
+            "missed_needles": [],
+            "false_positives": 0,
+            "trap_hits": {},
+            "anti_cheat_violations": []
+          }
+        },
+        {
+          "tool": "jq_stream",
+          "status": "unsupported",
+          "reason": "use standard jq for JSONL; --stream is for single-line JSON arrays"
+        },
+        {
+          "tool": "rtk",
+          "status": "ok",
+          "reason": null,
+          "command": [
+            "rtk",
+            "grep",
+            "\"ok\":false",
+            "<REAL_CORPUS>/l1204/all.jsonl"
+          ],
+          "runs": [
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 15.7,
+              "peak_rss_mb": 16.5,
+              "stdout_bytes": 114,
+              "stderr_snippet": ""
+            },
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 15.79,
+              "peak_rss_mb": 16.5,
+              "stdout_bytes": 114,
+              "stderr_snippet": ""
+            },
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 31.74,
+              "peak_rss_mb": 16.5,
+              "stdout_bytes": 114,
+              "stderr_snippet": ""
+            }
+          ],
+          "median_ms": 15.79,
+          "p95_ms": 30.14,
+          "max_rss_mb": 16.5,
+          "output_bytes": 114,
+          "est_tokens": 29,
+          "within_budget": true,
+          "oracle": {
+            "tp": 1,
+            "fn": 0,
+            "recall": 1.0,
+            "matched_needles": [
+              "UnknownHostException"
+            ],
+            "missed_needles": [],
+            "false_positives": 0,
+            "trap_hits": {},
+            "anti_cheat_violations": []
+          }
+        },
+        {
+          "tool": "python3",
+          "status": "ok",
+          "reason": null,
+          "command": [
+            "python3",
+            "-c",
+            "import json,sys\nfor i,l in enumerate(open(sys.argv[1]),1):\n  o=json.loads(l)\n  if o.get('ok') is False:\n    print(i, json.dumps({k:v for k,v in o.items() if k not in ('b64','dump','img','body')},separators=(',',':')))",
+            "<REAL_CORPUS>/l1204/all.jsonl"
+          ],
+          "runs": [
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 64.19,
+              "peak_rss_mb": 11.62,
+              "stdout_bytes": 97,
+              "stderr_snippet": ""
+            },
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 63.88,
+              "peak_rss_mb": 11.62,
+              "stdout_bytes": 97,
+              "stderr_snippet": ""
+            },
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 63.85,
+              "peak_rss_mb": 11.44,
+              "stdout_bytes": 97,
+              "stderr_snippet": ""
+            }
+          ],
+          "median_ms": 63.88,
+          "p95_ms": 64.16,
+          "max_rss_mb": 11.62,
+          "output_bytes": 97,
+          "est_tokens": 25,
+          "within_budget": true,
+          "oracle": {
+            "tp": 1,
+            "fn": 0,
+            "recall": 1.0,
+            "matched_needles": [
+              "UnknownHostException"
+            ],
+            "missed_needles": [],
+            "false_positives": 0,
+            "trap_hits": {},
+            "anti_cheat_violations": []
+          }
+        },
+        {
+          "tool": "head",
+          "status": "ok",
+          "reason": null,
+          "command": [
+            "head",
+            "-c",
+            "4096",
+            "<REAL_CORPUS>/l1204/all.jsonl"
+          ],
+          "runs": [
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 3.38,
+              "peak_rss_mb": 7.88,
+              "stdout_bytes": 4096,
+              "stderr_snippet": ""
+            },
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 3.36,
+              "peak_rss_mb": 7.5,
+              "stdout_bytes": 4096,
+              "stderr_snippet": ""
+            },
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 3.41,
+              "peak_rss_mb": 7.69,
+              "stdout_bytes": 4096,
+              "stderr_snippet": ""
+            }
+          ],
+          "median_ms": 3.38,
+          "p95_ms": 3.41,
+          "max_rss_mb": 7.88,
+          "output_bytes": 4096,
+          "est_tokens": 1024,
+          "within_budget": true,
+          "oracle": {
+            "tp": 0,
+            "fn": 1,
+            "recall": 0.0,
+            "matched_needles": [],
+            "missed_needles": [
+              "UnknownHostException"
+            ],
+            "false_positives": 2,
+            "trap_hits": {
+              "err_null": 2
+            },
+            "anti_cheat_violations": []
+          }
+        },
+        {
+          "tool": "tail",
+          "status": "ok",
+          "reason": null,
+          "command": [
+            "tail",
+            "-c",
+            "4096",
+            "<REAL_CORPUS>/l1204/all.jsonl"
+          ],
+          "runs": [
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 3.41,
+              "peak_rss_mb": 7.88,
+              "stdout_bytes": 4096,
+              "stderr_snippet": ""
+            },
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 3.39,
+              "peak_rss_mb": 7.88,
+              "stdout_bytes": 4096,
+              "stderr_snippet": ""
+            },
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 3.4,
+              "peak_rss_mb": 7.69,
+              "stdout_bytes": 4096,
+              "stderr_snippet": ""
+            }
+          ],
+          "median_ms": 3.4,
+          "p95_ms": 3.41,
+          "max_rss_mb": 7.88,
+          "output_bytes": 4096,
+          "est_tokens": 1024,
+          "within_budget": true,
+          "oracle": {
+            "tp": 0,
+            "fn": 1,
+            "recall": 0.0,
+            "matched_needles": [],
+            "missed_needles": [
+              "UnknownHostException"
+            ],
+            "false_positives": 0,
+            "trap_hits": {},
+            "anti_cheat_violations": []
+          }
+        }
+      ]
+    },
+    {
+      "id": "REAL-03",
+      "suite": "real",
+      "category": "corpus_stress",
+      "title": "Real full corpus directory stress test (334 MB, 1,500+ zips, dedupe, NUL corruption)",
+      "target_display": "<REAL_CORPUS>",
+      "results": [
+        {
+          "tool": "lognav",
+          "status": "ok",
+          "reason": null,
+          "command": [
+            "lognav",
+            "map",
+            "<REAL_CORPUS>",
+            "--budget-bytes",
+            "4096"
+          ],
+          "runs": [
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 1868.15,
+              "peak_rss_mb": 10.23,
+              "stdout_bytes": 4018,
+              "stderr_snippet": ""
+            },
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 1918.68,
+              "peak_rss_mb": 10.04,
+              "stdout_bytes": 4018,
+              "stderr_snippet": ""
+            },
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 1918.83,
+              "peak_rss_mb": 10.23,
+              "stdout_bytes": 4018,
+              "stderr_snippet": ""
+            }
+          ],
+          "median_ms": 1918.68,
+          "p95_ms": 1918.82,
+          "max_rss_mb": 10.23,
+          "output_bytes": 4018,
+          "est_tokens": 1005,
+          "within_budget": true,
+          "oracle": {
+            "tp": 2,
+            "fn": 0,
+            "recall": 1.0,
+            "matched_needles": [
+              "SocketTimeoutException",
+              "UnknownHostException"
+            ],
+            "missed_needles": [],
+            "false_positives": 0,
+            "trap_hits": {},
+            "anti_cheat_violations": []
+          }
+        },
+        {
+          "tool": "rg",
+          "status": "ok",
+          "reason": null,
+          "command": [
+            "rg",
+            "-n",
+            "--max-count",
+            "5",
+            "SocketTimeoutException",
+            "<REAL_CORPUS>"
+          ],
+          "runs": [
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 114.29,
+              "peak_rss_mb": 120.07,
+              "stdout_bytes": 26738340,
+              "stderr_snippet": ""
+            },
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 114.15,
+              "peak_rss_mb": 119.52,
+              "stdout_bytes": 26738340,
+              "stderr_snippet": ""
+            },
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 114.04,
+              "peak_rss_mb": 120.05,
+              "stdout_bytes": 26738340,
+              "stderr_snippet": ""
+            }
+          ],
+          "median_ms": 114.15,
+          "p95_ms": 114.28,
+          "max_rss_mb": 120.07,
+          "output_bytes": 26738340,
+          "est_tokens": 6684585,
+          "within_budget": false,
+          "oracle": {
+            "tp": 2,
+            "fn": 0,
+            "recall": 1.0,
+            "matched_needles": [
+              "SocketTimeoutException",
+              "UnknownHostException"
+            ],
+            "missed_needles": [],
+            "false_positives": 0,
+            "trap_hits": {},
+            "anti_cheat_violations": []
+          }
+        },
+        {
+          "tool": "jq",
+          "status": "unsupported",
+          "reason": "jq cannot walk heterogeneous directories containing zips and logs"
+        },
+        {
+          "tool": "jq_stream",
+          "status": "unsupported",
+          "reason": "jq --stream cannot walk heterogeneous directories"
+        },
+        {
+          "tool": "rtk",
+          "status": "ok",
+          "reason": null,
+          "command": [
+            "rtk",
+            "grep",
+            "SocketTimeoutException",
+            "<REAL_CORPUS>"
+          ],
+          "runs": [
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 264.69,
+              "peak_rss_mb": 177.52,
+              "stdout_bytes": 288,
+              "stderr_snippet": ""
+            },
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 264.56,
+              "peak_rss_mb": 177.48,
+              "stdout_bytes": 288,
+              "stderr_snippet": ""
+            },
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 264.58,
+              "peak_rss_mb": 177.32,
+              "stdout_bytes": 288,
+              "stderr_snippet": ""
+            }
+          ],
+          "median_ms": 264.58,
+          "p95_ms": 264.68,
+          "max_rss_mb": 177.52,
+          "output_bytes": 288,
+          "est_tokens": 72,
+          "within_budget": true,
+          "oracle": {
+            "tp": 1,
+            "fn": 1,
+            "recall": 0.5,
+            "matched_needles": [
+              "SocketTimeoutException"
+            ],
+            "missed_needles": [
+              "UnknownHostException"
+            ],
+            "false_positives": 0,
+            "trap_hits": {},
+            "anti_cheat_violations": []
+          }
+        },
+        {
+          "tool": "python3",
+          "status": "unsupported",
+          "reason": "recursive multi-format zip+gzip+jsonl+dedupe index is non-trivial for a one-liner baseline"
+        },
+        {
+          "tool": "head",
+          "status": "unsupported",
+          "reason": "head cannot read a directory"
+        },
+        {
+          "tool": "tail",
+          "status": "unsupported",
+          "reason": "tail cannot read a directory"
+        }
+      ]
+    },
+    {
+      "id": "REAL-04",
+      "suite": "real",
+      "category": "cr_separation",
+      "title": "Real jadx.log CR progress vs ERROR separation",
+      "target_display": "<REAL_JADX>",
+      "results": [
+        {
+          "tool": "lognav",
+          "status": "ok",
+          "reason": null,
+          "command": [
+            "lognav",
+            "map",
+            "<REAL_JADX>",
+            "--min-level",
+            "E",
+            "--budget-bytes",
+            "4096"
+          ],
+          "runs": [
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 7.47,
+              "peak_rss_mb": 7.12,
+              "stdout_bytes": 477,
+              "stderr_snippet": ""
+            },
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 7.51,
+              "peak_rss_mb": 7.12,
+              "stdout_bytes": 477,
+              "stderr_snippet": ""
+            },
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 7.52,
+              "peak_rss_mb": 7.31,
+              "stdout_bytes": 477,
+              "stderr_snippet": ""
+            }
+          ],
+          "median_ms": 7.51,
+          "p95_ms": 7.52,
+          "max_rss_mb": 7.31,
+          "output_bytes": 477,
+          "est_tokens": 120,
+          "within_budget": true,
+          "oracle": {
+            "tp": 1,
+            "fn": 0,
+            "recall": 1.0,
+            "matched_needles": [
+              "jadx_error"
+            ],
+            "missed_needles": [],
+            "false_positives": 0,
+            "trap_hits": {},
+            "anti_cheat_violations": []
+          }
+        },
+        {
+          "tool": "rg",
+          "status": "ok",
+          "reason": null,
+          "command": [
+            "rg",
+            "-n",
+            "ERROR",
+            "<REAL_JADX>"
+          ],
+          "runs": [
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 3.38,
+              "peak_rss_mb": 4.31,
+              "stdout_bytes": 683,
+              "stderr_snippet": ""
+            },
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 3.37,
+              "peak_rss_mb": 4.31,
+              "stdout_bytes": 683,
+              "stderr_snippet": ""
+            },
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 3.39,
+              "peak_rss_mb": 4.31,
+              "stdout_bytes": 683,
+              "stderr_snippet": ""
+            }
+          ],
+          "median_ms": 3.38,
+          "p95_ms": 3.39,
+          "max_rss_mb": 4.31,
+          "output_bytes": 683,
+          "est_tokens": 171,
+          "within_budget": true,
+          "oracle": {
+            "tp": 1,
+            "fn": 0,
+            "recall": 1.0,
+            "matched_needles": [
+              "jadx_error"
+            ],
+            "missed_needles": [],
+            "false_positives": 0,
+            "trap_hits": {},
+            "anti_cheat_violations": []
+          }
+        },
+        {
+          "tool": "jq",
+          "status": "unsupported",
+          "reason": "jq cannot parse plain-text jadx.log"
+        },
+        {
+          "tool": "jq_stream",
+          "status": "unsupported",
+          "reason": "jq --stream cannot parse plain-text jadx.log"
+        },
+        {
+          "tool": "rtk",
+          "status": "ok",
+          "reason": null,
+          "command": [
+            "rtk",
+            "log",
+            "<REAL_JADX>"
+          ],
+          "runs": [
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 15.62,
+              "peak_rss_mb": 7.01,
+              "stdout_bytes": 216,
+              "stderr_snippet": ""
+            },
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 15.61,
+              "peak_rss_mb": 7.0,
+              "stdout_bytes": 216,
+              "stderr_snippet": ""
+            },
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 15.69,
+              "peak_rss_mb": 7.0,
+              "stdout_bytes": 216,
+              "stderr_snippet": ""
+            }
+          ],
+          "median_ms": 15.62,
+          "p95_ms": 15.68,
+          "max_rss_mb": 7.01,
+          "output_bytes": 216,
+          "est_tokens": 54,
+          "within_budget": true,
+          "oracle": {
+            "tp": 0,
+            "fn": 1,
+            "recall": 0.0,
+            "matched_needles": [],
+            "missed_needles": [
+              "jadx_error"
+            ],
+            "false_positives": 0,
+            "trap_hits": {},
+            "anti_cheat_violations": []
+          }
+        },
+        {
+          "tool": "python3",
+          "status": "ok",
+          "reason": null,
+          "command": [
+            "python3",
+            "-c",
+            "import re,sys\nfor i,seg in enumerate(re.split(r'[\\r\\n]+',open(sys.argv[1],errors='replace').read()),1):\n  if 'ERROR' in seg: print(f'S{i}: {seg.strip()}')",
+            "<REAL_JADX>"
+          ],
+          "runs": [
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 15.7,
+              "peak_rss_mb": 11.06,
+              "stdout_bytes": 44,
+              "stderr_snippet": ""
+            },
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 15.65,
+              "peak_rss_mb": 11.06,
+              "stdout_bytes": 44,
+              "stderr_snippet": ""
+            },
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 15.62,
+              "peak_rss_mb": 10.88,
+              "stdout_bytes": 44,
+              "stderr_snippet": ""
+            }
+          ],
+          "median_ms": 15.65,
+          "p95_ms": 15.69,
+          "max_rss_mb": 11.06,
+          "output_bytes": 44,
+          "est_tokens": 11,
+          "within_budget": true,
+          "oracle": {
+            "tp": 1,
+            "fn": 0,
+            "recall": 1.0,
+            "matched_needles": [
+              "jadx_error"
+            ],
+            "missed_needles": [],
+            "false_positives": 0,
+            "trap_hits": {},
+            "anti_cheat_violations": []
+          }
+        },
+        {
+          "tool": "head",
+          "status": "ok",
+          "reason": null,
+          "command": [
+            "head",
+            "-c",
+            "4096",
+            "<REAL_JADX>"
+          ],
+          "runs": [
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 3.4,
+              "peak_rss_mb": 7.88,
+              "stdout_bytes": 724,
+              "stderr_snippet": ""
+            },
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 3.36,
+              "peak_rss_mb": 7.5,
+              "stdout_bytes": 724,
+              "stderr_snippet": ""
+            },
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 3.39,
+              "peak_rss_mb": 7.88,
+              "stdout_bytes": 724,
+              "stderr_snippet": ""
+            }
+          ],
+          "median_ms": 3.39,
+          "p95_ms": 3.4,
+          "max_rss_mb": 7.88,
+          "output_bytes": 724,
+          "est_tokens": 181,
+          "within_budget": true,
+          "oracle": {
+            "tp": 1,
+            "fn": 0,
+            "recall": 1.0,
+            "matched_needles": [
+              "jadx_error"
+            ],
+            "missed_needles": [],
+            "false_positives": 0,
+            "trap_hits": {},
+            "anti_cheat_violations": []
+          }
+        },
+        {
+          "tool": "tail",
+          "status": "ok",
+          "reason": null,
+          "command": [
+            "tail",
+            "-c",
+            "4096",
+            "<REAL_JADX>"
+          ],
+          "runs": [
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 3.39,
+              "peak_rss_mb": 7.69,
+              "stdout_bytes": 724,
+              "stderr_snippet": ""
+            },
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 3.42,
+              "peak_rss_mb": 7.69,
+              "stdout_bytes": 724,
+              "stderr_snippet": ""
+            },
+            {
+              "status": "ok",
+              "returncode": 0,
+              "wall_ms": 3.36,
+              "peak_rss_mb": 7.88,
+              "stdout_bytes": 724,
+              "stderr_snippet": ""
+            }
+          ],
+          "median_ms": 3.39,
+          "p95_ms": 3.42,
+          "max_rss_mb": 7.88,
+          "output_bytes": 724,
+          "est_tokens": 181,
+          "within_budget": true,
+          "oracle": {
+            "tp": 1,
+            "fn": 0,
+            "recall": 1.0,
+            "matched_needles": [
+              "jadx_error"
+            ],
+            "missed_needles": [],
+            "false_positives": 0,
+            "trap_hits": {},
+            "anti_cheat_violations": []
+          }
+        }
+      ]
+    }
+  ]
+}

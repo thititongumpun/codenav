@@ -31,7 +31,7 @@ jobs:
         run: |
           tar -C "target/x86_64-unknown-linux-gnu/release" \
             -czf "codenav-x86_64-unknown-linux-gnu.tar.gz" \
-            wire twgrep cw
+            wire twgrep cw lognav
 
       - uses: actions/upload-artifact@v4
         with:
@@ -62,10 +62,10 @@ jobs:
         run: |
           tar -C "target/aarch64-apple-darwin/release" \
             -czf "codenav-aarch64-apple-darwin.tar.gz" \
-            wire twgrep cw
+            wire twgrep cw lognav
           tar -C "target/x86_64-apple-darwin/release" \
             -czf "codenav-x86_64-apple-darwin.tar.gz" \
-            wire twgrep cw
+            wire twgrep cw lognav
 
       - uses: actions/upload-artifact@v4
         with:

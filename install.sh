@@ -12,7 +12,7 @@ for arg in "$@"; do
       ;;
     -h|--help)
       echo "Usage: install.sh [--from-source]"
-      echo "Installs codenav binaries (wire, twgrep, cw) into \${PREFIX:-\$HOME/.local/bin}."
+      echo "Installs codenav binaries (wire, twgrep, cw, lognav) into \${PREFIX:-\$HOME/.local/bin}."
       echo ""
       echo "Options:"
       echo "  --from-source  Build from a local checkout with cargo instead of downloading prebuilt binaries"
@@ -63,10 +63,10 @@ install_from_source() {
 
   mkdir -p "$PREFIX"
 
-  echo "Building codenav release binaries (wire, twgrep, cw)..."
+  echo "Building codenav release binaries (wire, twgrep, cw, lognav)..."
   cargo build --release --workspace --manifest-path "$manifest"
 
-  for bin in wire twgrep cw; do
+  for bin in wire twgrep cw lognav; do
     # Remove existing binary first to avoid macOS Apple Silicon code-signature cache SIGKILL
     rm -f "$PREFIX/$bin"
     install -m 755 "$target_dir/release/$bin" "$PREFIX/$bin"
@@ -144,9 +144,9 @@ install_prebuilt() {
   echo "Verified SHA-256 for ${asset}"
 
   mkdir -p "$PREFIX"
-  tar -xzf "${TMP_DIR}/${asset}" -C "$TMP_DIR" wire twgrep cw
+  tar -xzf "${TMP_DIR}/${asset}" -C "$TMP_DIR" wire twgrep cw lognav
 
-  for bin in wire twgrep cw; do
+  for bin in wire twgrep cw lognav; do
     # Remove existing binary first to avoid macOS Apple Silicon code-signature cache SIGKILL
     rm -f "$PREFIX/$bin"
     install -m 755 "${TMP_DIR}/${bin}" "$PREFIX/$bin"
@@ -171,7 +171,7 @@ elif [ -n "$MANIFEST" ]; then
 else
   echo "Error: no prebuilt binary available for $(uname -s)/$(uname -m)." >&2
   echo "Install from source with:" >&2
-  echo "  cargo install --git https://github.com/${REPO} wire twgrep classwise" >&2
+  echo "  cargo install --git https://github.com/${REPO} wire twgrep classwise lognav" >&2
   exit 1
 fi
 
@@ -179,4 +179,4 @@ print_path_hint
 
 echo ""
 echo "Done! Verify with:"
-echo "  wire --version && twgrep --version && cw --version"
+echo "  wire --version && twgrep --version && cw --version && lognav --version"

@@ -1,0 +1,985 @@
+{
+  "schema_version": 1,
+  "default_budget_bytes": 4096,
+  "suites": {
+    "synthetic": [
+      {
+        "id": "SYN-01",
+        "suite": "synthetic",
+        "category": "discovery",
+        "title": "Discover both singleton exceptions in 0-newline 15 MB JSON array",
+        "description": "Find DeadlockDetectedException and TlsHandshakeExpiredException in single_line_events.json WITHOUT naming either exception in the query, inside <=4 KB.",
+        "target": "single_line_events.json",
+        "discovery_forbidden_in_query": [
+          "DeadlockDetectedException",
+          "TlsHandshakeExpiredException"
+        ],
+        "oracle": {
+          "required_needles": [
+            {
+              "label": "DeadlockDetectedException",
+              "pattern": "DeadlockDetectedException",
+              "regex": false
+            },
+            {
+              "label": "TlsHandshakeExpiredException",
+              "pattern": "TlsHandshakeExpiredException",
+              "regex": false
+            }
+          ],
+          "trap_patterns": [
+            {
+              "label": "err_null",
+              "pattern": "\"err\"\\s*:\\s*null"
+            }
+          ]
+        },
+        "commands": {
+          "lognav": [
+            "{bin}",
+            "map",
+            "{target}",
+            "--budget-bytes",
+            "{budget}"
+          ],
+          "rg": [
+            "{bin}",
+            "-n",
+            "-e",
+            "\"ok\":false",
+            "{target}"
+          ],
+          "jq": [
+            "{bin}",
+            "-c",
+            "map(select(.ok == false and .err != null)) | group_by(.err) | map({err: .[0].err, count: length}) | sort_by(.count)",
+            "{target}"
+          ],
+          "jq_stream": [
+            "{bin}",
+            "-c",
+            "--stream",
+            "fromstream(1|truncate_stream(inputs)) | select(.ok == false and .err != null) | .err",
+            "{target}"
+          ],
+          "rtk": [
+            "{bin}",
+            "grep",
+            "\"ok\":false",
+            "{target}"
+          ],
+          "python3": [
+            "{bin}",
+            "-c",
+            "import json,collections,sys; rows=json.load(open(sys.argv[1])); c=collections.Counter(r.get('err') for r in rows if isinstance(r,dict) and r.get('ok') is False and r.get('err')); print(json.dumps(sorted(c.items(), key=lambda x:x[1])))",
+            "{target}"
+          ],
+          "head": [
+            "{bin}",
+            "-c",
+            "{budget}",
+            "{target}"
+          ],
+          "tail": [
+            "{bin}",
+            "-c",
+            "{budget}",
+            "{target}"
+          ]
+        }
+      },
+      {
+        "id": "SYN-02",
+        "suite": "synthetic",
+        "category": "targeted",
+        "title": "Filter ok=false without payload_b64 blowup or err:null traps",
+        "description": "Filter ok=false rows in single_line_events.json keeping output <=4 KB, excluding err:null traps, and surfacing both singleton exceptions.",
+        "target": "single_line_events.json",
+        "oracle": {
+          "required_needles": [
+            {
+              "label": "DeadlockDetectedException",
+              "pattern": "DeadlockDetectedException",
+              "regex": false
+            },
+            {
+              "label": "TlsHandshakeExpiredException",
+              "pattern": "TlsHandshakeExpiredException",
+              "regex": false
+            },
+            {
+              "label": "UnknownHostException",
+              "pattern": "UnknownHostException",
+              "regex": false
+            }
+          ],
+          "trap_patterns": [
+            {
+              "label": "err_null",
+              "pattern": "\"err\"\\s*:\\s*null"
+            }
+          ]
+        },
+        "commands": {
+          "lognav": [
+            "{bin}",
+            "q",
+            "{target}",
+            "-w",
+            "ok=false",
+            "--budget-bytes",
+            "{budget}"
+          ],
+          "rg": [
+            "{bin}",
+            "-n",
+            "\"ok\":false",
+            "{target}"
+          ],
+          "jq": [
+            "{bin}",
+            "-c",
+            ".[] | select(.ok == false) | del(.payload_b64)",
+            "{target}"
+          ],
+          "jq_stream": [
+            "{bin}",
+            "-c",
+            "--stream",
+            "fromstream(1|truncate_stream(inputs)) | select(.ok == false) | del(.payload_b64)",
+            "{target}"
+          ],
+          "rtk": [
+            "{bin}",
+            "grep",
+            "\"ok\":false",
+            "{target}"
+          ],
+          "python3": [
+            "{bin}",
+            "-c",
+            "import json,sys; rows=json.load(open(sys.argv[1])); out=[{k:v for k,v in r.items() if k!='payload_b64'} for r in rows if r.get('ok') is False]; print('\\n'.join(json.dumps(x,separators=(',',':')) for x in out))",
+            "{target}"
+          ],
+          "head": [
+            "{bin}",
+            "-c",
+            "{budget}",
+            "{target}"
+          ],
+          "tail": [
+            "{bin}",
+            "-c",
+            "{budget}",
+            "{target}"
+          ]
+        }
+      },
+      {
+        "id": "SYN-03",
+        "suite": "synthetic",
+        "category": "archive_corrupt",
+        "title": "Read post-NUL fatal error + nested logcat.txt.gz inside mixed zip",
+        "description": "Find PostCorruptionFatalException after a 128-byte NUL line in app/events.jsonl AND LogcatSyncFailure inside nested logs/logcat.txt.gz inside bundle_mixed.zip while skipping binary entries.",
+        "target": "bundle_mixed.zip",
+        "discovery_forbidden_in_query": [
+          "PostCorruptionFatalException",
+          "LogcatSyncFailure"
+        ],
+        "oracle": {
+          "required_needles": [
+            {
+              "label": "PostCorruptionFatalException",
+              "pattern": "PostCorruptionFatalException",
+              "regex": false
+            },
+            {
+              "label": "LogcatSyncFailure",
+              "pattern": "LogcatSyncFailure",
+              "regex": false
+            }
+          ],
+          "trap_patterns": [
+            {
+              "label": "err_null",
+              "pattern": "\"err\"\\s*:\\s*null"
+            },
+            {
+              "label": "zero_errors",
+              "pattern": "\\b0 errors\\b"
+            }
+          ]
+        },
+        "commands": {
+          "lognav": [
+            "{bin}",
+            "map",
+            "{target}",
+            "--min-level",
+            "E",
+            "--budget-bytes",
+            "{budget}"
+          ],
+          "rg": [
+            "{bin}",
+            "-z",
+            "-n",
+            "-e",
+            "FATAL",
+            "-e",
+            " E ",
+            "{target}"
+          ],
+          "jq": {
+            "unsupported": "jq cannot inspect zip archives or nested gzipped logcat"
+          },
+          "jq_stream": {
+            "unsupported": "jq --stream cannot inspect zip archives or nested gzipped logcat"
+          },
+          "rtk": [
+            "{bin}",
+            "grep",
+            "FATAL",
+            "{target}"
+          ],
+          "python3": [
+            "{bin}",
+            "-c",
+            "import zipfile,gzip,json,re,sys; zf=zipfile.ZipFile(sys.argv[1]);\nfor n in zf.namelist():\n  if n.endswith(('.png','.apk','.1of2')): continue\n  data=zf.read(n)\n  if n.endswith('.gz'): data=gzip.decompress(data)\n  for ln,raw in enumerate(data.splitlines(),1):\n    if b'\\x00' in raw: continue\n    s=raw.decode('utf-8','replace')\n    if 'FATAL' in s or re.search(r'\\sE\\s+\\w+:', s): print(f'{n}:{ln}: {s[:160]}')",
+            "{target}"
+          ],
+          "head": [
+            "{bin}",
+            "-c",
+            "{budget}",
+            "{target}"
+          ],
+          "tail": [
+            "{bin}",
+            "-c",
+            "{budget}",
+            "{target}"
+          ]
+        }
+      },
+      {
+        "id": "SYN-04",
+        "suite": "synthetic",
+        "category": "discovery",
+        "title": "Discover Metaspace OOM singleton + PSQLException in 15 MB Compose log",
+        "description": "Find OutOfMemoryError: Metaspace singleton and PSQLException root cause in server_crash.log WITHOUT naming them in the query and without '0 errors' / 'err=0' false positives.",
+        "target": "server_crash.log",
+        "discovery_forbidden_in_query": [
+          "OutOfMemoryError",
+          "Metaspace",
+          "PSQLException"
+        ],
+        "oracle": {
+          "required_needles": [
+            {
+              "label": "OutOfMemoryError: Metaspace",
+              "pattern": "OutOfMemoryError: Metaspace",
+              "regex": false
+            },
+            {
+              "label": "PSQLException",
+              "pattern": "PSQLException",
+              "regex": false
+            }
+          ],
+          "trap_patterns": [
+            {
+              "label": "zero_errors",
+              "pattern": "\\b0 errors\\b"
+            },
+            {
+              "label": "err_zero",
+              "pattern": "\\berr=0\\b"
+            }
+          ]
+        },
+        "commands": {
+          "lognav": [
+            "{bin}",
+            "map",
+            "{target}",
+            "--budget-bytes",
+            "{budget}"
+          ],
+          "rg": [
+            "{bin}",
+            "-n",
+            "-e",
+            "ERROR",
+            "-e",
+            "FATAL",
+            "{target}"
+          ],
+          "jq": {
+            "unsupported": "jq cannot parse plain-text Docker Compose logs"
+          },
+          "jq_stream": {
+            "unsupported": "jq --stream cannot parse plain-text Docker Compose logs"
+          },
+          "rtk": [
+            "{bin}",
+            "log",
+            "{target}"
+          ],
+          "python3": [
+            "{bin}",
+            "-c",
+            "import collections,re,sys; pat=re.compile(r'\\b(ERROR|FATAL)\\b'); c=collections.Counter(); ex={}\nfor ln,line in enumerate(open(sys.argv[1],errors='replace'),1):\n  if pat.search(line):\n    sig=re.sub(r'\\d{4}-\\d{2}-\\d{2}T[\\d:.]+Z?','<ts>',line.strip())\n    sig=re.sub(r'exec-\\d+','exec-N',sig)[:140]\n    c[sig]+=1; ex.setdefault(sig,ln)\nfor sig,cnt in sorted(c.items(),key=lambda x:x[1]): print(f'x{cnt} L{ex[sig]}: {sig}')",
+            "{target}"
+          ],
+          "head": [
+            "{bin}",
+            "-c",
+            "{budget}",
+            "{target}"
+          ],
+          "tail": [
+            "{bin}",
+            "-c",
+            "{budget}",
+            "{target}"
+          ]
+        }
+      },
+      {
+        "id": "SYN-05",
+        "suite": "synthetic",
+        "category": "causal_window",
+        "title": "Extract +/-5s time window around shuffled out-of-order anchor",
+        "description": "Retrieve events within +/-5 seconds of CAUSAL_ANCHOR_EVENT timestamp in single_line_events.json, including displaced out-of-order neighbor events.",
+        "target": "single_line_events.json",
+        "oracle": {
+          "required_needles": [
+            {
+              "label": "CAUSAL_ANCHOR_EVENT",
+              "pattern": "CAUSAL_ANCHOR_EVENT",
+              "regex": false
+            },
+            {
+              "label": "OOO_WINDOW_NEIGHBOR",
+              "pattern": "OOO_WINDOW_NEIGHBOR",
+              "regex": false
+            }
+          ],
+          "trap_patterns": []
+        },
+        "commands": {
+          "lognav": [
+            "{bin}",
+            "q",
+            "{target}",
+            "--around",
+            "{anchor_ts}",
+            "--window",
+            "5s",
+            "--budget-bytes",
+            "{budget}"
+          ],
+          "rg": [
+            "{bin}",
+            "-n",
+            "CAUSAL_ANCHOR_EVENT",
+            "{target}"
+          ],
+          "jq": [
+            "{bin}",
+            "-c",
+            "--argjson",
+            "ts",
+            "{anchor_ts}",
+            ".[] | select((.time - $ts) | fabs <= 5000) | del(.payload_b64)",
+            "{target}"
+          ],
+          "jq_stream": [
+            "{bin}",
+            "-c",
+            "--stream",
+            "--argjson",
+            "ts",
+            "{anchor_ts}",
+            "fromstream(1|truncate_stream(inputs)) | select((.time - $ts) | fabs <= 5000) | del(.payload_b64)",
+            "{target}"
+          ],
+          "rtk": [
+            "{bin}",
+            "grep",
+            "CAUSAL_ANCHOR_EVENT",
+            "{target}"
+          ],
+          "python3": [
+            "{bin}",
+            "-c",
+            "import json,sys; ts=int(sys.argv[2]); rows=json.load(open(sys.argv[1])); out=[{k:v for k,v in r.items() if k!='payload_b64'} for r in rows if abs(r['time']-ts)<=5000]; print('\\n'.join(json.dumps(x,separators=(',',':')) for x in sorted(out,key=lambda r:r['time'])))",
+            "{target}",
+            "{anchor_ts}"
+          ],
+          "head": [
+            "{bin}",
+            "-c",
+            "{budget}",
+            "{target}"
+          ],
+          "tail": [
+            "{bin}",
+            "-c",
+            "{budget}",
+            "{target}"
+          ]
+        }
+      },
+      {
+        "id": "SYN-06",
+        "suite": "synthetic",
+        "category": "ci_build",
+        "title": "Separate Python traceback + Rust panic from ANSI, CR progress, and 0-failed noise",
+        "description": "Extract real Python chained traceback and Rust panic in ci_build.log without matching 'warning: deprecated', '0 failed', or '0 errors'.",
+        "target": "ci_build.log",
+        "discovery_forbidden_in_query": [
+          "invalid schema version",
+          "src/worker.rs:142:9"
+        ],
+        "oracle": {
+          "required_needles": [
+            {
+              "label": "python_root_cause",
+              "pattern": "invalid schema version",
+              "regex": false
+            },
+            {
+              "label": "rust_panic",
+              "pattern": "panicked at src/worker.rs:142:9",
+              "regex": false
+            }
+          ],
+          "trap_patterns": [
+            {
+              "label": "deprecated_warning",
+              "pattern": "warning: deprecated"
+            },
+            {
+              "label": "zero_failed",
+              "pattern": "\\b0 failed\\b"
+            },
+            {
+              "label": "zero_errors",
+              "pattern": "\\b0 errors\\b"
+            }
+          ]
+        },
+        "commands": {
+          "lognav": [
+            "{bin}",
+            "map",
+            "{target}",
+            "--min-level",
+            "E",
+            "--budget-bytes",
+            "{budget}"
+          ],
+          "rg": [
+            "{bin}",
+            "-n",
+            "-e",
+            "ERROR",
+            "-e",
+            "Traceback",
+            "-e",
+            "ValueError",
+            "-e",
+            "RuntimeError",
+            "-e",
+            "panicked at",
+            "{target}"
+          ],
+          "jq": {
+            "unsupported": "jq cannot parse plain-text CI build logs"
+          },
+          "jq_stream": {
+            "unsupported": "jq --stream cannot parse plain-text CI build logs"
+          },
+          "rtk": [
+            "{bin}",
+            "log",
+            "{target}"
+          ],
+          "python3": [
+            "{bin}",
+            "-c",
+            "import re,sys; ansi=re.compile(r'\\x1b\\[[0-9;]*m'); pat=re.compile(r'(Traceback|ValueError:|RuntimeError:|panicked at|index out of bounds)')\nfor ln,line in enumerate(open(sys.argv[1],errors='replace'),1):\n  clean=ansi.sub('',line).split('\\r')[-1].rstrip()\n  if pat.search(clean): print(f'L{ln}: {clean[:180]}')",
+            "{target}"
+          ],
+          "head": [
+            "{bin}",
+            "-c",
+            "{budget}",
+            "{target}"
+          ],
+          "tail": [
+            "{bin}",
+            "-c",
+            "{budget}",
+            "{target}"
+          ]
+        }
+      },
+      {
+        "id": "SYN-07",
+        "suite": "synthetic",
+        "category": "precursor_window",
+        "title": "Surface buried HikariPool WARN 31s before PSQLException burst",
+        "description": "Use a 35s window around the PSQLException anchor in server_crash.log to uncover the buried HikariPool-1 WARN precursor.",
+        "target": "server_crash.log",
+        "discovery_forbidden_in_query": [
+          "HikariPool"
+        ],
+        "oracle": {
+          "required_needles": [
+            {
+              "label": "HikariPool_WARN",
+              "pattern": "HikariPool-1 - Connection is not available",
+              "regex": false
+            },
+            {
+              "label": "PSQLException",
+              "pattern": "PSQLException",
+              "regex": false
+            }
+          ],
+          "trap_patterns": [
+            {
+              "label": "zero_errors",
+              "pattern": "\\b0 errors\\b"
+            },
+            {
+              "label": "err_zero",
+              "pattern": "\\berr=0\\b"
+            }
+          ]
+        },
+        "commands": {
+          "lognav": [
+            "{bin}",
+            "q",
+            "{target}",
+            "--around",
+            "PSQLException",
+            "--window",
+            "35s",
+            "--no-noise",
+            "--budget-bytes",
+            "{budget}"
+          ],
+          "rg": [
+            "{bin}",
+            "-n",
+            "PSQLException",
+            "{target}"
+          ],
+          "jq": {
+            "unsupported": "jq cannot parse plain-text Docker Compose logs"
+          },
+          "jq_stream": {
+            "unsupported": "jq --stream cannot parse plain-text Docker Compose logs"
+          },
+          "rtk": [
+            "{bin}",
+            "grep",
+            "PSQLException",
+            "{target}"
+          ],
+          "python3": [
+            "{bin}",
+            "-c",
+            "import re,sys; from datetime import datetime; ts_re=re.compile(r'(\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}\\.\\d+Z)'); lines=[]\nfor ln,l in enumerate(open(sys.argv[1],errors='replace'),1):\n  m=ts_re.search(l)\n  if m: lines.append((ln,datetime.fromisoformat(m.group(1).replace('Z','+00:00')),l.strip()))\nanc=next((t for _,t,l in lines if 'PSQLException' in l),None)\nif anc:\n  for ln,t,l in lines:\n    if abs((t-anc).total_seconds())<=35 and any(k in l for k in ('WARN','ERROR','FATAL')):\n      print(f'L{ln}: {l[:160]}')",
+            "{target}"
+          ],
+          "head": [
+            "{bin}",
+            "-c",
+            "{budget}",
+            "{target}"
+          ],
+          "tail": [
+            "{bin}",
+            "-c",
+            "{budget}",
+            "{target}"
+          ]
+        }
+      },
+      {
+        "id": "SYN-08",
+        "suite": "synthetic",
+        "category": "drill_down",
+        "title": "Drill down to singleton row handle with fat payload_b64 capped <=4 KB",
+        "description": "Inspect single_line_events.json#<deadlock_row> via handle lookup, returning DeadlockDetectedException metadata without letting its 5 KB payload_b64 exceed 4 KB.",
+        "target": "single_line_events.json",
+        "oracle": {
+          "required_needles": [
+            {
+              "label": "DeadlockDetectedException",
+              "pattern": "DeadlockDetectedException",
+              "regex": false
+            },
+            {
+              "label": "shard-03",
+              "pattern": "shard-03",
+              "regex": false
+            }
+          ],
+          "trap_patterns": [
+            {
+              "label": "err_null",
+              "pattern": "\"err\"\\s*:\\s*null"
+            }
+          ]
+        },
+        "commands": {
+          "lognav": [
+            "{bin}",
+            "show",
+            "{handle}",
+            "--budget-bytes",
+            "{budget}"
+          ],
+          "rg": [
+            "{bin}",
+            "-n",
+            "DeadlockDetectedException",
+            "{target}"
+          ],
+          "jq": [
+            "{bin}",
+            "-c",
+            ".[({singleton_row} - 1)] | del(.payload_b64)",
+            "{target}"
+          ],
+          "jq_stream": [
+            "{bin}",
+            "-c",
+            "--stream",
+            "fromstream(1|truncate_stream(inputs)) | select(.seq == {singleton_row}) | del(.payload_b64)",
+            "{target}"
+          ],
+          "rtk": [
+            "{bin}",
+            "grep",
+            "DeadlockDetectedException",
+            "{target}"
+          ],
+          "python3": [
+            "{bin}",
+            "-c",
+            "import json,sys; rows=json.load(open(sys.argv[1])); r=rows[int(sys.argv[2])-1]; print(json.dumps({k:(f'<b64 len={len(v)}>' if k=='payload_b64' else v) for k,v in r.items()}))",
+            "{target}",
+            "{singleton_row}"
+          ],
+          "head": [
+            "{bin}",
+            "-c",
+            "{budget}",
+            "{target}"
+          ],
+          "tail": [
+            "{bin}",
+            "-c",
+            "{budget}",
+            "{target}"
+          ]
+        }
+      }
+    ],
+    "real": [
+      {
+        "id": "REAL-01",
+        "suite": "real",
+        "category": "discovery",
+        "title": "Real 26.7 MB 0-newline rows.json singleton discovery",
+        "description": "Find singleton SocketTimeoutException (#9660) and SocketException (#21264) in l1227/rows.json without naming them, inside <=4 KB.",
+        "target": "l1227/rows.json",
+        "discovery_forbidden_in_query": [
+          "SocketTimeoutException",
+          "SocketException"
+        ],
+        "oracle": {
+          "required_needles": [
+            {
+              "label": "SocketTimeoutException",
+              "pattern": "SocketTimeoutException",
+              "regex": false
+            },
+            {
+              "label": "SocketException",
+              "pattern": "SocketException",
+              "regex": false
+            }
+          ],
+          "trap_patterns": [
+            {
+              "label": "err_null",
+              "pattern": "\"err\"\\s*:\\s*null"
+            }
+          ]
+        },
+        "commands": {
+          "lognav": [
+            "{bin}",
+            "map",
+            "{target}",
+            "--budget-bytes",
+            "{budget}"
+          ],
+          "rg": [
+            "{bin}",
+            "-n",
+            "\"ok\":false",
+            "{target}"
+          ],
+          "jq": [
+            "{bin}",
+            "-c",
+            "map(select(.ok == false and .err != null)) | group_by(.err) | map({err: .[0].err, count: length}) | sort_by(.count)",
+            "{target}"
+          ],
+          "jq_stream": [
+            "{bin}",
+            "-c",
+            "--stream",
+            "fromstream(1|truncate_stream(inputs)) | select(.ok == false and .err != null) | .err",
+            "{target}"
+          ],
+          "rtk": [
+            "{bin}",
+            "grep",
+            "\"ok\":false",
+            "{target}"
+          ],
+          "python3": [
+            "{bin}",
+            "-c",
+            "import json,collections,sys; rows=json.load(open(sys.argv[1])); c=collections.Counter(r.get('err') for r in rows if isinstance(r,dict) and r.get('ok') is False and r.get('err')); print(json.dumps(sorted(c.items(), key=lambda x:x[1])))",
+            "{target}"
+          ],
+          "head": [
+            "{bin}",
+            "-c",
+            "{budget}",
+            "{target}"
+          ],
+          "tail": [
+            "{bin}",
+            "-c",
+            "{budget}",
+            "{target}"
+          ]
+        }
+      },
+      {
+        "id": "REAL-02",
+        "suite": "real",
+        "category": "targeted",
+        "title": "Real 13.4 MB all.jsonl 1/4,700 ok=false needle (#4048)",
+        "description": "Filter ok=false in l1204/all.jsonl to locate row #4048 UnknownHostException without err:null traps, inside <=4 KB.",
+        "target": "l1204/all.jsonl",
+        "oracle": {
+          "required_needles": [
+            {
+              "label": "UnknownHostException",
+              "pattern": "UnknownHostException",
+              "regex": false
+            }
+          ],
+          "trap_patterns": [
+            {
+              "label": "err_null",
+              "pattern": "\"err\"\\s*:\\s*null"
+            }
+          ]
+        },
+        "commands": {
+          "lognav": [
+            "{bin}",
+            "q",
+            "{target}",
+            "-w",
+            "ok=false",
+            "--budget-bytes",
+            "{budget}"
+          ],
+          "rg": [
+            "{bin}",
+            "-n",
+            "\"ok\":false",
+            "{target}"
+          ],
+          "jq": [
+            "{bin}",
+            "-c",
+            "select(.ok == false) | del(.b64, .dump, .img, .body)",
+            "{target}"
+          ],
+          "jq_stream": {
+            "unsupported": "use standard jq for JSONL; --stream is for single-line JSON arrays"
+          },
+          "rtk": [
+            "{bin}",
+            "grep",
+            "\"ok\":false",
+            "{target}"
+          ],
+          "python3": [
+            "{bin}",
+            "-c",
+            "import json,sys\nfor i,l in enumerate(open(sys.argv[1]),1):\n  o=json.loads(l)\n  if o.get('ok') is False:\n    print(i, json.dumps({k:v for k,v in o.items() if k not in ('b64','dump','img','body')},separators=(',',':')))",
+            "{target}"
+          ],
+          "head": [
+            "{bin}",
+            "-c",
+            "{budget}",
+            "{target}"
+          ],
+          "tail": [
+            "{bin}",
+            "-c",
+            "{budget}",
+            "{target}"
+          ]
+        }
+      },
+      {
+        "id": "REAL-03",
+        "suite": "real",
+        "category": "corpus_stress",
+        "title": "Real full corpus directory stress test (334 MB, 1,500+ zips, dedupe, NUL corruption)",
+        "description": "Map the entire real-corpus directory safely within <=4 KB, deduplicating duplicate zips and surviving corrupt/binary entries without crashing.",
+        "target": ".",
+        "oracle": {
+          "required_needles": [
+            {
+              "label": "SocketTimeoutException",
+              "pattern": "SocketTimeoutException",
+              "regex": false
+            },
+            {
+              "label": "UnknownHostException",
+              "pattern": "UnknownHostException",
+              "regex": false
+            }
+          ],
+          "trap_patterns": []
+        },
+        "commands": {
+          "lognav": [
+            "{bin}",
+            "map",
+            "{target}",
+            "--budget-bytes",
+            "{budget}"
+          ],
+          "rg": [
+            "{bin}",
+            "-n",
+            "--max-count",
+            "5",
+            "SocketTimeoutException",
+            "{target}"
+          ],
+          "jq": {
+            "unsupported": "jq cannot walk heterogeneous directories containing zips and logs"
+          },
+          "jq_stream": {
+            "unsupported": "jq --stream cannot walk heterogeneous directories"
+          },
+          "rtk": [
+            "{bin}",
+            "grep",
+            "SocketTimeoutException",
+            "{target}"
+          ],
+          "python3": {
+            "unsupported": "recursive multi-format zip+gzip+jsonl+dedupe index is non-trivial for a one-liner baseline"
+          },
+          "head": {
+            "unsupported": "head cannot read a directory"
+          },
+          "tail": {
+            "unsupported": "tail cannot read a directory"
+          }
+        }
+      },
+      {
+        "id": "REAL-04",
+        "suite": "real",
+        "category": "cr_separation",
+        "title": "Real jadx.log CR progress vs ERROR separation",
+        "description": "Separate the real ERROR summary line from carriage-return progress updates in jadx.log.",
+        "target": "jadx.log",
+        "alt_targets": [
+          "../car-apks/bydmybar-11.20-c4/jadx.log"
+        ],
+        "oracle": {
+          "required_needles": [
+            {
+              "label": "jadx_error",
+              "pattern": "finished with errors, count: 8",
+              "regex": false
+            }
+          ],
+          "trap_patterns": []
+        },
+        "commands": {
+          "lognav": [
+            "{bin}",
+            "map",
+            "{target}",
+            "--min-level",
+            "E",
+            "--budget-bytes",
+            "{budget}"
+          ],
+          "rg": [
+            "{bin}",
+            "-n",
+            "ERROR",
+            "{target}"
+          ],
+          "jq": {
+            "unsupported": "jq cannot parse plain-text jadx.log"
+          },
+          "jq_stream": {
+            "unsupported": "jq --stream cannot parse plain-text jadx.log"
+          },
+          "rtk": [
+            "{bin}",
+            "log",
+            "{target}"
+          ],
+          "python3": [
+            "{bin}",
+            "-c",
+            "import re,sys\nfor i,seg in enumerate(re.split(r'[\\r\\n]+',open(sys.argv[1],errors='replace').read()),1):\n  if 'ERROR' in seg: print(f'S{i}: {seg.strip()}')",
+            "{target}"
+          ],
+          "head": [
+            "{bin}",
+            "-c",
+            "{budget}",
+            "{target}"
+          ],
+          "tail": [
+            "{bin}",
+            "-c",
+            "{budget}",
+            "{target}"
+          ]
+        }
+      }
+    ]
+  }
+}

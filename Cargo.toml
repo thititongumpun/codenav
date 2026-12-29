@@ -4,9 +4,12 @@ members = [
     "crates/wire",
     "crates/twgrep",
     "crates/classwise",
+    "crates/lognav",
 ]
 
 [workspace.package]
+version = "0.2.0"
+edition = "2021"
 license = "MIT"
 repository = "https://github.com/thititongumpun/codenav"
 rust-version = "1.75"
