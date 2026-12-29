@@ -1,7 +1,9 @@
 use crate::model::Lang;
-use ignore::WalkBuilder;
+use aho_corasick::{AhoCorasick, AhoCorasickBuilder};
+use ignore::{WalkBuilder, WalkState};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 const MAX_FILE_BYTES: u64 = 2 * 1024 * 1024; // 2 MB cap to keep RSS < 64 MB
 
@@ -86,10 +88,38 @@ pub fn is_config_lang(lang: Lang) -> bool {
     )
 }
 
-/// Walk one or more roots using `ignore::WalkBuilder`, respecting `.gitignore` and skipping heavy build dirs.
+/// Validate that every `--root` path exists before scanning.
+pub fn validate_roots(roots: &[PathBuf]) -> Result<(), String> {
+    for root in roots {
+        if !root.exists() {
+            return Err(format!("root path does not exist: {}", root.display()));
+        }
+    }
+    Ok(())
+}
+
+struct LocalFileBatch<'a> {
+    buf: Vec<SourceFile>,
+    out: &'a Mutex<Vec<SourceFile>>,
+}
+
+impl Drop for LocalFileBatch<'_> {
+    fn drop(&mut self) {
+        if !self.buf.is_empty() {
+            if let Ok(mut guard) = self.out.lock() {
+                guard.append(&mut self.buf);
+            }
+        }
+    }
+}
+
+/// Walk one or more roots using parallel `ignore::WalkBuilder`, respecting `.gitignore` and skipping heavy build dirs.
 pub fn walk_roots(roots: &[PathBuf]) -> Vec<SourceFile> {
-    let mut files = Vec::new();
+    let collected: Mutex<Vec<SourceFile>> = Mutex::new(Vec::new());
     let multi_root = roots.len() > 1;
+    let threads = std::thread::available_parallelism()
+        .map(|n| n.get().min(8))
+        .unwrap_or(4);
 
     for root in roots {
         let canonical_root = fs::canonicalize(root).unwrap_or_else(|_| root.clone());
@@ -105,6 +135,7 @@ pub fn walk_roots(roots: &[PathBuf]) -> Vec<SourceFile> {
             .git_ignore(true)
             .git_global(true)
             .git_exclude(true)
+            .threads(threads)
             .filter_entry(|entry| {
                 if entry.depth() == 0 {
                     return true;
@@ -119,37 +150,48 @@ pub fn walk_roots(roots: &[PathBuf]) -> Vec<SourceFile> {
                 true
             });
 
-        for entry in builder.build().flatten() {
-            if !entry.file_type().map(|ft| ft.is_file()).unwrap_or(false) {
-                continue;
-            }
-            let path = entry.path();
-            let Some(lang) = detect_lang(path) else {
-                continue;
+        builder.build_parallel().run(|| {
+            let mut batch = LocalFileBatch {
+                buf: Vec::new(),
+                out: &collected,
             };
-            if let Ok(meta) = entry.metadata() {
-                if meta.len() > MAX_FILE_BYTES {
-                    continue;
+            let canonical_root = canonical_root.clone();
+            let root_label = root_label.clone();
+            Box::new(move |entry_res| {
+                if let Ok(entry) = entry_res {
+                    if entry.file_type().map(|ft| ft.is_file()).unwrap_or(false) {
+                        let path = entry.path();
+                        if let Some(lang) = detect_lang(path) {
+                            let within_cap = entry
+                                .metadata()
+                                .map(|m| m.len() <= MAX_FILE_BYTES)
+                                .unwrap_or(true);
+                            if within_cap {
+                                let rel = path
+                                    .strip_prefix(&canonical_root)
+                                    .unwrap_or(path)
+                                    .to_string_lossy()
+                                    .replace('\\', "/");
+                                let display_path = if multi_root {
+                                    format!("{}/{}", root_label, rel)
+                                } else {
+                                    rel
+                                };
+                                batch.buf.push(SourceFile {
+                                    abs_path: path.to_path_buf(),
+                                    display_path,
+                                    lang,
+                                });
+                            }
+                        }
+                    }
                 }
-            }
-            let rel = path
-                .strip_prefix(&canonical_root)
-                .unwrap_or(path)
-                .to_string_lossy()
-                .replace('\\', "/");
-            let display_path = if multi_root {
-                format!("{}/{}", root_label, rel)
-            } else {
-                rel
-            };
-            files.push(SourceFile {
-                abs_path: path.to_path_buf(),
-                display_path,
-                lang,
-            });
-        }
+                WalkState::Continue
+            })
+        });
     }
 
+    let mut files = collected.into_inner().unwrap_or_default();
     files.sort_by(|a, b| a.display_path.cmp(&b.display_path));
     files.dedup_by(|a, b| a.abs_path == b.abs_path);
     files
@@ -165,22 +207,37 @@ pub fn read_text_file(path: &Path) -> Option<String> {
     String::from_utf8(bytes).ok()
 }
 
-/// Fast case-insensitive substring prefilter for Stage 1.
+/// Precompiled SIMD zero-allocation ASCII case-insensitive multi-needle matcher for Stage 1 prefiltering.
+pub struct NeedleMatcher {
+    ac: Option<AhoCorasick>,
+}
+
+impl NeedleMatcher {
+    pub fn new(needles: &[String]) -> Self {
+        let non_empty: Vec<&str> = needles
+            .iter()
+            .map(|s| s.as_str())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if non_empty.is_empty() {
+            return Self { ac: None };
+        }
+        let ac = AhoCorasickBuilder::new()
+            .ascii_case_insensitive(true)
+            .build(&non_empty)
+            .ok();
+        Self { ac }
+    }
+
+    pub fn is_match(&self, haystack: &str) -> bool {
+        match &self.ac {
+            Some(ac) => ac.is_match(haystack),
+            None => true,
+        }
+    }
+}
+
+/// Fast SIMD case-insensitive substring prefilter for Stage 1 (zero heap allocation on haystack).
 pub fn content_matches_any_needle(content: &str, needles: &[String]) -> bool {
-    if needles.is_empty() {
-        return true;
-    }
-    // Fast exact pass first (avoids allocating lowercase copy on most hits)
-    for needle in needles {
-        if !needle.is_empty() && content.contains(needle.as_str()) {
-            return true;
-        }
-    }
-    let lower = content.to_ascii_lowercase();
-    for needle in needles {
-        if !needle.is_empty() && lower.contains(&needle.to_ascii_lowercase()) {
-            return true;
-        }
-    }
-    false
+    NeedleMatcher::new(needles).is_match(content)
 }

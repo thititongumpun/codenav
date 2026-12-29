@@ -1,3 +1,4 @@
+use crate::format::{is_secret_key, mask_secret_value};
 use crate::indirection::IndirectionIndex;
 use crate::model::{ContractKind, Hit, Lang, Role, UnresolvedHit};
 use crate::normalize::{
@@ -5,8 +6,10 @@ use crate::normalize::{
     route_has_literal_segment, split_http_verb,
 };
 use crate::walker::SourceFile;
+use aho_corasick::AhoCorasick;
 use regex::Regex;
 use serde_json::Value as JsonValue;
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
@@ -14,6 +17,30 @@ use std::sync::OnceLock;
 pub struct FileExtractions {
     pub hits: Vec<Hit>,
     pub unresolved: Vec<UnresolvedHit>,
+}
+
+enum LocalVar {
+    Exact {
+        value: String,
+        via: Option<String>,
+    },
+    DynamicRoute {
+        partial_route: Option<String>,
+        reason: String,
+    },
+}
+
+impl LocalVar {
+    fn exact(value: String, via: Option<String>) -> Self {
+        Self::Exact { value, via }
+    }
+
+    fn as_exact(&self) -> Option<(&str, Option<&str>)> {
+        match self {
+            Self::Exact { value, via } => Some((value.as_str(), via.as_deref())),
+            Self::DynamicRoute { .. } => None,
+        }
+    }
 }
 
 enum ResolvedExpr {
@@ -152,8 +179,9 @@ fn clean_snippet(line: &str) -> String {
 /// Resolve a quoted string, template literal, placeholder, or constant identifier.
 fn resolve_expr(
     raw_expr: &str,
+    sf: &SourceFile,
     indirection: &IndirectionIndex,
-    local_vars: &HashMap<String, (String, Option<String>)>,
+    local_vars: &HashMap<String, LocalVar>,
     is_route: bool,
 ) -> ResolvedExpr {
     let expr = raw_expr.trim();
@@ -212,16 +240,16 @@ fn resolve_expr(
         if is_route {
             if let Some((lead_var_opt, partial_suffix)) = detect_dynamic_prefix_route(inner) {
                 if let Some(ref var_name) = lead_var_opt {
-                    // Try local variable first, then global const/config
-                    if let Some((val, via)) = local_vars.get(var_name) {
+                    // Try local variable first, then scoped global const/config
+                    if let Some((val, via)) = local_vars.get(var_name).and_then(LocalVar::as_exact) {
                         let joined = join_route_paths(val, &partial_suffix);
                         return ResolvedExpr::Exact {
                             value: joined,
                             raw: inner.to_string(),
-                            via: via.clone().or_else(|| Some(format!("local {}", var_name))),
+                            via: via.map(|s| s.to_string()).or_else(|| Some(format!("local {}", var_name))),
                         };
                     }
-                    if let Some(c) = indirection.lookup_const(var_name) {
+                    if let Some(c) = indirection.lookup_const_scoped(var_name, &sf.display_path, sf.lang) {
                         let joined = join_route_paths(&c.value, &partial_suffix);
                         return ResolvedExpr::Exact {
                             value: joined,
@@ -288,7 +316,7 @@ fn resolve_expr(
                     let part = part_raw.trim();
                     if let Some(lit) = unquote_literal(part) {
                         assembled.push_str(lit);
-                    } else if let Some(c) = indirection.lookup_const(part) {
+                    } else if let Some(c) = indirection.lookup_const_scoped(part, &sf.display_path, sf.lang) {
                         assembled.push_str(&c.value);
                     } else if !assembled.contains('?') {
                         if !assembled.ends_with('/') && i > 0 {
@@ -313,7 +341,7 @@ fn resolve_expr(
                         let part = part_raw.trim();
                         if let Some(lit) = unquote_literal(part) {
                             assembled.push_str(lit);
-                        } else if let Some(c) = indirection.lookup_const(part) {
+                        } else if let Some(c) = indirection.lookup_const_scoped(part, &sf.display_path, sf.lang) {
                             assembled.push_str(&c.value);
                         } else if !assembled.contains('?') {
                             if !assembled.ends_with('/') && i > 0 {
@@ -331,16 +359,16 @@ fn resolve_expr(
                     None
                 };
 
-                if let Some((val, via)) = local_vars.get(first) {
+                if let Some((val, via)) = local_vars.get(first).and_then(LocalVar::as_exact) {
                     if let Some(ref suf) = suffix {
                         return ResolvedExpr::Exact {
                             value: join_route_paths(val, suf),
                             raw: expr.to_string(),
-                            via: via.clone().or_else(|| Some(format!("local {}", first))),
+                            via: via.map(|s| s.to_string()).or_else(|| Some(format!("local {}", first))),
                         };
                     }
                 }
-                if let Some(c) = indirection.lookup_const(first) {
+                if let Some(c) = indirection.lookup_const_scoped(first, &sf.display_path, sf.lang) {
                     if let Some(ref suf) = suffix {
                         return ResolvedExpr::Exact {
                             value: join_route_paths(&c.value, suf),
@@ -374,7 +402,7 @@ fn resolve_expr(
         for part in expr.split('+').map(|p| p.trim()) {
             if let Some(c) = re_lit.captures(part) {
                 assembled.push_str(c.get(1).unwrap().as_str());
-            } else if let Some(c) = indirection.lookup_const(part) {
+            } else if let Some(c) = indirection.lookup_const_scoped(part, &sf.display_path, sf.lang) {
                 assembled.push_str(&c.value);
             } else {
                 assembled.push('*');
@@ -401,14 +429,14 @@ fn resolve_expr(
             if is_route {
                 if let Some((_, partial_suffix)) = detect_dynamic_prefix_route(fmt_str) {
                     if let Some(arg) = first_arg {
-                        if let Some((val, via)) = local_vars.get(arg) {
+                        if let Some((val, via)) = local_vars.get(arg).and_then(LocalVar::as_exact) {
                             return ResolvedExpr::Exact {
                                 value: join_route_paths(val, &partial_suffix),
                                 raw: expr.to_string(),
-                                via: via.clone().or_else(|| Some(format!("local {}", arg))),
+                                via: via.map(|s| s.to_string()).or_else(|| Some(format!("local {}", arg))),
                             };
                         }
-                        if let Some(c) = indirection.lookup_const(arg) {
+                        if let Some(c) = indirection.lookup_const_scoped(arg, &sf.display_path, sf.lang) {
                             return ResolvedExpr::Exact {
                                 value: join_route_paths(&c.value, &partial_suffix),
                                 raw: expr.to_string(),
@@ -446,18 +474,32 @@ fn resolve_expr(
         }
     }
 
-    // Try local variable binding (e.g. `@Value("${app.topics.x}") private String topic;` or `const base = ...`)
+    // Try local variable binding (e.g. `@Value("${app.topics.x}") private String topic;` or `const endpoint = ...`)
     let clean_ident = expr.strip_prefix("this.").unwrap_or(expr).trim();
-    if let Some((val, via)) = local_vars.get(clean_ident) {
-        return ResolvedExpr::Exact {
-            value: val.clone(),
-            raw: expr.to_string(),
-            via: via.clone().or_else(|| Some(format!("local {}", clean_ident))),
-        };
+    if let Some(local) = local_vars.get(clean_ident) {
+        match local {
+            LocalVar::Exact { value, via } => {
+                return ResolvedExpr::Exact {
+                    value: value.clone(),
+                    raw: expr.to_string(),
+                    via: via.clone().or_else(|| Some(format!("local {}", clean_ident))),
+                };
+            }
+            LocalVar::DynamicRoute {
+                partial_route,
+                reason,
+            } if is_route => {
+                return ResolvedExpr::Dynamic {
+                    partial_route: partial_route.clone(),
+                    reason: format!("{} (via `{}`)", reason, clean_ident),
+                };
+            }
+            LocalVar::DynamicRoute { .. } => {}
+        }
     }
 
-    // Try 1-hop constant lookup (e.g. `TopicNames.PAYMENT_SETTLED`, `ORDER_TOPIC`)
-    if let Some(c) = indirection.lookup_const(clean_ident) {
+    // Try 1-hop scoped constant lookup (e.g. `TopicNames.PAYMENT_SETTLED`, `ORDER_TOPIC`)
+    if let Some(c) = indirection.lookup_const_scoped(clean_ident, &sf.display_path, sf.lang) {
         return ResolvedExpr::Exact {
             value: c.value.clone(),
             raw: expr.to_string(),
@@ -642,6 +684,11 @@ fn collect_annotation(lines: &[&str], idx: usize) -> (String, usize) {
 
 /// Extract annotation value expressions from `@Mapping("...")`, `@Mapping(value = "...")`, `@Mapping(path = {"/a", "/b"})`, or `@Mapping(Routes.BASE)`.
 fn extract_annotation_args(ann_body: &str, key_names: &[&str]) -> Vec<String> {
+    static RE_ANN_NAMED: OnceLock<Regex> = OnceLock::new();
+    let re_named = RE_ANN_NAMED.get_or_init(|| {
+        Regex::new(r"\b([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(\{[^}]*\}|\[[^\]]*\]|[^,)]+)").unwrap()
+    });
+
     let Some(open) = ann_body.find('(') else {
         return Vec::new();
     };
@@ -656,12 +703,11 @@ fn extract_annotation_args(ann_body: &str, key_names: &[&str]) -> Vec<String> {
         return Vec::new();
     }
 
-    // Try named parameter first (e.g., `topics = ...`, `value = ...`, `path = ...`)
+    // Try named parameter first (preserving key_names priority order: e.g. `topics` -> `queues` -> `value`)
     for key in key_names {
-        let pat = format!(r"\b{}\s*=\s*(\{{[^}}]*\}}|\[[^\]]*\]|[^,)]+)", regex::escape(key));
-        if let Ok(re) = Regex::new(&pat) {
-            if let Some(caps) = re.captures(inner) {
-                let raw = caps.get(1).unwrap().as_str().trim();
+        for caps in re_named.captures_iter(inner) {
+            if caps.get(1).map(|m| m.as_str()) == Some(*key) {
+                let raw = caps.get(2).unwrap().as_str().trim();
                 return split_array_or_single(raw);
             }
         }
@@ -681,6 +727,99 @@ fn extract_annotation_args(ann_body: &str, key_names: &[&str]) -> Vec<String> {
     }
 
     Vec::new()
+}
+
+fn has_unclosed_paren(line: &str) -> bool {
+    let mut depth = 0i32;
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut in_backtick = false;
+    let mut escaped = false;
+    for ch in line.chars() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' && (in_double || in_single) {
+            escaped = true;
+            continue;
+        }
+        match ch {
+            '"' if !in_single && !in_backtick => in_double = !in_double,
+            '\'' if !in_double && !in_backtick => in_single = !in_single,
+            '`' if !in_double && !in_single => in_backtick = !in_backtick,
+            '(' if !in_double && !in_single && !in_backtick => depth += 1,
+            ')' if !in_double && !in_single && !in_backtick => depth -= 1,
+            _ => {}
+        }
+    }
+    depth > 0
+}
+
+/// Join up to `max_extra` continuation lines when a call spans multiple lines with an unclosed `(`.
+fn join_multiline_call(lines: &[&str], idx: usize, max_extra: usize) -> (String, usize) {
+    let first = lines[idx].trim();
+    let mut buf = first.to_string();
+    let mut depth = 0i32;
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut in_backtick = false;
+    let mut escaped = false;
+
+    let advance = |s: &str,
+                   depth: &mut i32,
+                   in_d: &mut bool,
+                   in_s: &mut bool,
+                   in_b: &mut bool,
+                   esc: &mut bool| {
+        for ch in s.chars() {
+            if *esc {
+                *esc = false;
+                continue;
+            }
+            if ch == '\\' && (*in_d || *in_s) {
+                *esc = true;
+                continue;
+            }
+            match ch {
+                '"' if !*in_s && !*in_b => *in_d = !*in_d,
+                '\'' if !*in_d && !*in_b => *in_s = !*in_s,
+                '`' if !*in_d && !*in_s => *in_b = !*in_b,
+                '(' if !*in_d && !*in_s && !*in_b => *depth += 1,
+                ')' if !*in_d && !*in_s && !*in_b => *depth -= 1,
+                _ => {}
+            }
+        }
+    };
+
+    advance(
+        first,
+        &mut depth,
+        &mut in_double,
+        &mut in_single,
+        &mut in_backtick,
+        &mut escaped,
+    );
+
+    let mut cur = idx;
+    while depth > 0 && cur + 1 < lines.len() && cur - idx < max_extra {
+        cur += 1;
+        let next = lines[cur].trim();
+        if next.is_empty() || next.starts_with("//") || next.starts_with('#') {
+            continue;
+        }
+        buf.push(' ');
+        buf.push_str(next);
+        advance(
+            next,
+            &mut depth,
+            &mut in_double,
+            &mut in_single,
+            &mut in_backtick,
+            &mut escaped,
+        );
+    }
+    (buf, cur)
 }
 
 fn split_array_or_single(raw: &str) -> Vec<String> {
@@ -1001,6 +1140,7 @@ fn extract_java_kotlin(
     static RE_JAVA_IMPLEMENTS: OnceLock<Regex> = OnceLock::new();
     static RE_KT_IMPLEMENTS: OnceLock<Regex> = OnceLock::new();
     static RE_SQL_QUOTED: OnceLock<Regex> = OnceLock::new();
+    static RE_JAXRS_PATH: OnceLock<Regex> = OnceLock::new();
 
     let re_class_decl = RE_CLASS_DECL.get_or_init(|| {
         Regex::new(r"\b(?:class|interface|object)\s+([A-Za-z_][A-Za-z0-9_]*)").unwrap()
@@ -1032,7 +1172,7 @@ fn extract_java_kotlin(
         Regex::new(r#"\bconst\s+val\s+([A-Za-z_][A-Za-z0-9_]*)(?:\s*:\s*String)?\s*=\s*"([^"]+)""#).unwrap()
     });
     let re_rest_template = RE_REST_TEMPLATE.get_or_init(|| {
-        Regex::new(r#"(?:restTemplate|RestTemplate)\.(?:getForObject|getForEntity|postForObject|postForEntity|exchange|put|delete)\s*\(\s*((?:[^(),]*|\([^()]*\))+)"#).unwrap()
+        Regex::new(r#"(?:restTemplate|RestTemplate)\.(?:getForObject|getForEntity|postForObject|postForEntity|exchange|put|delete)\s*\(\s*((?:[^(),]+|\([^()]*\))+)"#).unwrap()
     });
     let re_webclient_base = RE_WEBCLIENT_BASE.get_or_init(|| {
         Regex::new(r#"\.baseUrl\s*\(\s*"([^"]+)""#).unwrap()
@@ -1055,11 +1195,12 @@ fn extract_java_kotlin(
     let re_sql_quoted = RE_SQL_QUOTED.get_or_init(|| {
         Regex::new(r#""([^"]*(?i)(?:SELECT|INSERT|UPDATE|DELETE)\s+[^"]+)""#).unwrap()
     });
+    let re_jaxrs_path = RE_JAXRS_PATH.get_or_init(|| Regex::new(r"^@Path\s*\(").unwrap());
 
     let lines: Vec<&str> = content.lines().collect();
 
     // First pass: capture local `@Value("${key}") private String fieldName;` bindings & WebClient baseUrl
-    let mut local_vars: HashMap<String, (String, Option<String>)> = HashMap::new();
+    let mut local_vars: HashMap<String, LocalVar> = HashMap::new();
     let mut webclient_base: Option<String> = None;
 
     for (i, line) in lines.iter().enumerate() {
@@ -1074,7 +1215,7 @@ fn extract_java_kotlin(
                 for j in i..(i + 3).min(lines.len()) {
                     if let Some(fc) = re_field_name.captures(lines[j]) {
                         let fname = fc.get(1).unwrap().as_str().to_string();
-                        local_vars.insert(fname, (resolved.clone(), Some(via.clone())));
+                        local_vars.insert(fname, LocalVar::exact(resolved.clone(), Some(via.clone())));
                         break;
                     }
                 }
@@ -1187,7 +1328,7 @@ fn extract_java_kotlin(
             let path_args = extract_annotation_args(&ann, &["path"]);
             if let Some(first_arg) = path_args.first() {
                 if let ResolvedExpr::Exact { value, raw, via } =
-                    resolve_expr(first_arg, indirection, &local_vars, true)
+                    resolve_expr(first_arg, sf, indirection, &local_vars, true)
                 {
                     pending_class_prefix = Some((value, raw, via));
                 }
@@ -1196,14 +1337,14 @@ fn extract_java_kotlin(
             continue;
         }
 
-        // Check Spring / JAX-RS route mapping annotations
+        // Check Spring / JAX-RS route mapping annotations (match `^@Path\s*\(` so `@PathVariable` never matches!)
         if trimmed.starts_with("@RequestMapping")
             || trimmed.starts_with("@GetMapping")
             || trimmed.starts_with("@PostMapping")
             || trimmed.starts_with("@PutMapping")
             || trimmed.starts_with("@DeleteMapping")
             || trimmed.starts_with("@PatchMapping")
-            || trimmed.starts_with("@Path")
+            || re_jaxrs_path.is_match(trimmed)
         {
             let (ann, end_i) = collect_annotation(&lines, i);
             let is_class_level = brace_depth == 0
@@ -1214,7 +1355,7 @@ fn extract_java_kotlin(
             if is_class_level {
                 if let Some(first_arg) = path_args.first() {
                     if let ResolvedExpr::Exact { value, raw, via } =
-                        resolve_expr(first_arg, indirection, &local_vars, true)
+                        resolve_expr(first_arg, sf, indirection, &local_vars, true)
                     {
                         pending_class_prefix = Some((value, raw, via));
                     }
@@ -1261,7 +1402,7 @@ fn extract_java_kotlin(
                             }
                         }
                         Some(arg_expr) => {
-                            match resolve_expr(arg_expr, indirection, &local_vars, true) {
+                            match resolve_expr(arg_expr, sf, indirection, &local_vars, true) {
                                 ResolvedExpr::Exact { value, raw, via } => {
                                     let joined = join_route_paths(cls_val, &value);
                                     let norm = normalize_route(&joined);
@@ -1319,7 +1460,7 @@ fn extract_java_kotlin(
             let sym = find_next_method_name(&lines, end_i + 1, sf.lang);
             let args = extract_annotation_args(&ann, &["topics", "queues", "value"]);
             for arg in args {
-                match resolve_expr(&arg, indirection, &local_vars, false) {
+                match resolve_expr(&arg, sf, indirection, &local_vars, false) {
                     ResolvedExpr::Exact { value, raw, via } => {
                         out.hits.push(Hit {
                             role: Role::Consume,
@@ -1462,17 +1603,23 @@ fn extract_java_kotlin(
                     Some(cls) => format!("{}.{}", cls, const_name),
                     None => const_name.to_string(),
                 };
+                let display_val = mask_secret_value(&anchor, const_val);
+                let snippet = if is_secret_key(&anchor) {
+                    format!("{} = <redacted>", anchor)
+                } else {
+                    clean_snippet(trimmed)
+                };
                 out.hits.push(Hit {
                     role: Role::ConfigDef,
                     kind: ContractKind::Env,
                     anchor,
-                    raw_anchor: const_val.to_string(),
+                    raw_anchor: display_val.to_string(),
                     lang: sf.lang,
                     file: sf.display_path.clone(),
                     line: line_no,
                     symbol: current_class_name.clone(),
-                    snippet: clean_snippet(trimmed),
-                    via: Some(format!("defines {}", const_val)),
+                    snippet,
+                    via: Some(format!("defines {}", display_val)),
                 });
             }
         }
@@ -1533,7 +1680,7 @@ fn extract_java_kotlin(
                     })
                     .unwrap_or(false);
 
-            match resolve_expr(topic_arg, indirection, &local_vars, false) {
+            match resolve_expr(topic_arg, sf, indirection, &local_vars, false) {
                 ResolvedExpr::Exact { value, raw, via } => {
                     let is_bare_send = receiver.is_none() && !is_producer_record;
                     if is_bare_send && !is_explicit_kafka && via.is_none() && !looks_like_contract_const_value(&value) {
@@ -1638,11 +1785,15 @@ fn lookahead_is_class_decl(lines: &[&str], start_idx: usize) -> bool {
 }
 
 fn extract_named_quoted(args: &str, name: &str) -> Option<String> {
-    let pat = format!(r#"\b{}\s*=\s*"([^"]+)""#, regex::escape(name));
-    let re = Regex::new(&pat).ok()?;
-    re.captures(args)
-        .and_then(|c| c.get(1))
-        .map(|m| m.as_str().to_string())
+    static RE_NAMED_QUOTED: OnceLock<Regex> = OnceLock::new();
+    let re = RE_NAMED_QUOTED
+        .get_or_init(|| Regex::new(r#"\b([A-Za-z_][A-Za-z0-9_]*)\s*=\s*"([^"]+)""#).unwrap());
+    for caps in re.captures_iter(args) {
+        if caps.get(1).map(|m| m.as_str()) == Some(name) {
+            return caps.get(2).map(|m| m.as_str().to_string());
+        }
+    }
+    None
 }
 
 fn emit_http_call(
@@ -1651,7 +1802,7 @@ fn emit_http_call(
     line_no: usize,
     snippet: &str,
     indirection: &IndirectionIndex,
-    local_vars: &HashMap<String, (String, Option<String>)>,
+    local_vars: &HashMap<String, LocalVar>,
     base_prefix: Option<&str>,
     out: &mut FileExtractions,
 ) {
@@ -1674,7 +1825,7 @@ fn emit_go_http_call(
     line_no: usize,
     snippet: &str,
     indirection: &IndirectionIndex,
-    local_vars: &HashMap<String, (String, Option<String>)>,
+    local_vars: &HashMap<String, LocalVar>,
     out: &mut FileExtractions,
 ) {
     emit_http_call_impl(
@@ -1697,12 +1848,12 @@ fn emit_http_call_impl(
     line_no: usize,
     snippet: &str,
     indirection: &IndirectionIndex,
-    local_vars: &HashMap<String, (String, Option<String>)>,
+    local_vars: &HashMap<String, LocalVar>,
     base_prefix: Option<&str>,
     promote_dynamic_base_concat: bool,
     out: &mut FileExtractions,
 ) {
-    match resolve_expr(url_arg, indirection, local_vars, true) {
+    match resolve_expr(url_arg, sf, indirection, local_vars, true) {
         ResolvedExpr::Exact { value, raw, via } => {
             let full = match base_prefix {
                 Some(bp) if !value.starts_with("http://") && !value.starts_with("https://") => {
@@ -1840,7 +1991,7 @@ fn extract_python(
         Regex::new(r#"\bpath\s*\(\s*['"]([^'"]+)['"]\s*,"#).unwrap()
     });
     let re_http = RE_HTTP_CALL.get_or_init(|| {
-        Regex::new(r#"\b(?:requests|httpx|client|session|http_client|aiohttp)\.(?:get|post|put|delete|patch)\s*\(\s*((?:[^(),]*|\([^()]*\))+)"#).unwrap()
+        Regex::new(r#"\b(?:requests|httpx|client|session|http_client|aiohttp)\.(?:get|post|put|delete|patch)\s*\(\s*((?:[^(),]+|\([^()]*\))+)"#).unwrap()
     });
     let re_produce = RE_KAFKA_PRODUCE.get_or_init(|| {
         Regex::new(r#"\bproducer\.(?:send|produce|send_and_wait)\s*\(\s*([^,)]+)"#).unwrap()
@@ -1869,7 +2020,7 @@ fn extract_python(
 
     let lines: Vec<&str> = content.lines().collect();
     let mut router_prefixes: HashMap<String, String> = HashMap::new();
-    let mut local_vars: HashMap<String, (String, Option<String>)> = HashMap::new();
+    let mut local_vars: HashMap<String, LocalVar> = HashMap::new();
 
     for (idx, raw_line) in lines.iter().enumerate() {
         let trimmed = raw_line.trim();
@@ -1883,43 +2034,100 @@ fn extract_python(
                 caps.get(1).unwrap().as_str().to_string(),
                 caps.get(2).unwrap().as_str().to_string(),
             );
+        } else if trimmed.contains("APIRouter") && has_unclosed_paren(trimmed) {
+            let (joined, _) = join_multiline_call(&lines, idx, 6);
+            if let Some(caps) = re_router.captures(&joined) {
+                router_prefixes.insert(
+                    caps.get(1).unwrap().as_str().to_string(),
+                    caps.get(2).unwrap().as_str().to_string(),
+                );
+            }
         }
         if let Some(caps) = re_bp.captures(trimmed) {
             router_prefixes.insert(
                 caps.get(1).unwrap().as_str().to_string(),
                 caps.get(2).unwrap().as_str().to_string(),
             );
-        }
-
-        // Track simple local string var assignments (for 1-hop resolution within file)
-        if let Some((lhs, rhs)) = trimmed.split_once('=') {
-            let lhs = lhs.trim();
-            let rhs = rhs.trim();
-            if !lhs.contains(' ')
-                && !lhs.contains('.')
-                && ((rhs.starts_with('"') && rhs.ends_with('"') && rhs.len() >= 2)
-                    || (rhs.starts_with('\'') && rhs.ends_with('\'') && rhs.len() >= 2))
-            {
-                let val = &rhs[1..rhs.len() - 1];
-                local_vars.insert(lhs.to_string(), (val.to_string(), None));
+        } else if trimmed.contains("Blueprint") && has_unclosed_paren(trimmed) {
+            let (joined, _) = join_multiline_call(&lines, idx, 6);
+            if let Some(caps) = re_bp.captures(&joined) {
+                router_prefixes.insert(
+                    caps.get(1).unwrap().as_str().to_string(),
+                    caps.get(2).unwrap().as_str().to_string(),
+                );
             }
         }
 
-        // FastAPI / Flask decorators
-        if let Some(caps) = re_dec.captures(trimmed) {
+        // Track simple local string & dynamic f-string var assignments (for 1-hop resolution within file)
+        if let Some((lhs, rhs)) = trimmed.split_once('=') {
+            let lhs = lhs.trim();
+            let rhs = rhs.trim();
+            if !lhs.is_empty()
+                && !lhs.contains(' ')
+                && !lhs.contains('.')
+                && !lhs.contains('(')
+            {
+                if (rhs.starts_with('"') && rhs.ends_with('"') && rhs.len() >= 2)
+                    || (rhs.starts_with('\'') && rhs.ends_with('\'') && rhs.len() >= 2)
+                {
+                    let val = &rhs[1..rhs.len() - 1];
+                    local_vars.insert(lhs.to_string(), LocalVar::exact(val.to_string(), None));
+                } else if (rhs.starts_with("f\"") && rhs.ends_with('"'))
+                    || (rhs.starts_with("f'") && rhs.ends_with('\''))
+                {
+                    match resolve_expr(rhs, sf, indirection, &local_vars, true) {
+                        ResolvedExpr::Exact { value, via, .. }
+                            if value.starts_with('/')
+                                || value.starts_with("http://")
+                                || value.starts_with("https://") =>
+                        {
+                            local_vars.insert(lhs.to_string(), LocalVar::exact(value, via));
+                        }
+                        ResolvedExpr::Dynamic {
+                            partial_route,
+                            reason,
+                        } => {
+                            local_vars.insert(
+                                lhs.to_string(),
+                                LocalVar::DynamicRoute {
+                                    partial_route,
+                                    reason,
+                                },
+                            );
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+
+        // FastAPI / Flask decorators (single-line or multi-line `@router.post(\n "/path",\n)`)
+        let (dec_line, dec_end_idx): (Cow<'_, str>, usize) = if trimmed.starts_with('@') {
+            if re_dec.is_match(trimmed) {
+                (Cow::Borrowed(trimmed), idx)
+            } else if has_unclosed_paren(trimmed) {
+                let (joined, end_i) = join_multiline_call(&lines, idx, 6);
+                (Cow::Owned(joined), end_i)
+            } else {
+                (Cow::Borrowed(trimmed), idx)
+            }
+        } else {
+            (Cow::Borrowed(trimmed), idx)
+        };
+        if let Some(caps) = re_dec.captures(&dec_line) {
             let obj = caps.get(1).unwrap().as_str();
             if !is_non_route_receiver(obj) {
                 let path_expr = caps.get(3).unwrap().as_str().trim();
-                let sym = find_next_method_name(&lines, idx + 1, Lang::Python);
+                let sym = find_next_method_name(&lines, dec_end_idx + 1, Lang::Python);
                 let prefix = router_prefixes.get(obj).map(|s| s.as_str()).unwrap_or("");
-                match resolve_expr(path_expr, indirection, &local_vars, true) {
+                match resolve_expr(path_expr, sf, indirection, &local_vars, true) {
                     ResolvedExpr::Exact { value, raw, via } => {
                         if is_valid_server_route_arg(&value, !prefix.is_empty()) {
                             let full = join_route_paths(prefix, &value);
                             let snippet = if !prefix.is_empty() {
-                                format!("prefix=\"{}\" + {}", prefix, clean_snippet(trimmed))
+                                format!("prefix=\"{}\" + {}", prefix, clean_snippet(&dec_line))
                             } else {
-                                clean_snippet(trimmed)
+                                clean_snippet(&dec_line)
                             };
                             out.hits.push(Hit {
                                 role: Role::Serve,
@@ -1944,7 +2152,7 @@ fn extract_python(
                             file: sf.display_path.clone(),
                             line: line_no,
                             reason,
-                            snippet: clean_snippet(trimmed),
+                            snippet: clean_snippet(&dec_line),
                         });
                     }
                 }
@@ -1968,10 +2176,29 @@ fn extract_python(
             });
         }
 
-        // HTTP client calls
-        for caps in re_http.captures_iter(trimmed) {
-            let url_arg = caps.get(1).unwrap().as_str().trim();
-            emit_http_call(url_arg, sf, line_no, trimmed, indirection, &local_vars, None, out);
+        // HTTP client calls (single-line or multi-line `requests.post(\n "http://...",\n)`)
+        let http_line: Cow<'_, str> = if re_http.is_match(trimmed) {
+            Cow::Borrowed(trimmed)
+        } else if has_unclosed_paren(trimmed)
+            && (trimmed.contains("requests.")
+                || trimmed.contains("httpx.")
+                || trimmed.contains("client.")
+                || trimmed.contains("session.")
+                || trimmed.contains("http_client.")
+                || trimmed.contains("aiohttp."))
+        {
+            Cow::Owned(join_multiline_call(&lines, idx, 6).0)
+        } else {
+            Cow::Borrowed(trimmed)
+        };
+        for caps in re_http.captures_iter(&http_line) {
+            let raw_arg = caps.get(1).unwrap().as_str().trim();
+            let url_arg = raw_arg
+                .strip_prefix("url")
+                .and_then(|rest| rest.trim_start().strip_prefix('='))
+                .map(|s| s.trim())
+                .unwrap_or(raw_arg);
+            emit_http_call(url_arg, sf, line_no, &http_line, indirection, &local_vars, None, out);
         }
 
         // Kafka produce
@@ -2048,7 +2275,7 @@ fn extract_python(
                     continue;
                 }
                 if let ResolvedExpr::Dynamic { reason, .. } =
-                    resolve_expr(it, indirection, &local_vars, false)
+                    resolve_expr(it, sf, indirection, &local_vars, false)
                 {
                     out.unresolved.push(UnresolvedHit {
                         role_hint: Role::Consume,
@@ -2135,10 +2362,10 @@ fn emit_topic_arg(
     line_no: usize,
     snippet: &str,
     indirection: &IndirectionIndex,
-    local_vars: &HashMap<String, (String, Option<String>)>,
+    local_vars: &HashMap<String, LocalVar>,
     out: &mut FileExtractions,
 ) {
-    match resolve_expr(arg, indirection, local_vars, false) {
+    match resolve_expr(arg, sf, indirection, local_vars, false) {
         ResolvedExpr::Exact { value, raw, via } => {
             out.hits.push(Hit {
                 role,
@@ -2208,10 +2435,10 @@ fn extract_ts_js(
         Regex::new(r#"@(Get|Post|Put|Delete|Patch)\s*\(\s*(?:['"]([^'"]*)['"])?\s*\)"#).unwrap()
     });
     let re_fetch = RE_FETCH.get_or_init(|| {
-        Regex::new(r#"\bfetch\s*\(\s*((?:[^(),]*|\([^()]*\))+)"#).unwrap()
+        Regex::new(r#"\bfetch\s*\(\s*((?:[^(),]+|\([^()]*\))+)"#).unwrap()
     });
     let re_axios_call = RE_AXIOS_CALL.get_or_init(|| {
-        Regex::new(r#"\b(axios|api|client|http|httpClient|ky|got)\.(get|post|put|delete|patch)\s*(?:<[^>]*>)?\s*\(\s*((?:[^(),]*|\([^()]*\))+)"#).unwrap()
+        Regex::new(r#"\b(axios|api|client|http|httpClient|ky|got)\.(get|post|put|delete|patch)\s*(?:<[^>]*>)?\s*\(\s*((?:[^(),]+|\([^()]*\))+)"#).unwrap()
     });
     let re_axios_create = RE_AXIOS_CREATE.get_or_init(|| {
         Regex::new(r#"(?:const|let|var)\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*axios\.create\s*\([^)]*baseURL\s*:\s*['"]([^'"]+)['"]"#).unwrap()
@@ -2247,7 +2474,7 @@ fn extract_ts_js(
     let lines: Vec<&str> = content.lines().collect();
     let mut router_prefixes: HashMap<String, String> = HashMap::new();
     let mut client_base_urls: HashMap<String, String> = HashMap::new();
-    let mut local_vars: HashMap<String, (String, Option<String>)> = HashMap::new();
+    let mut local_vars: HashMap<String, LocalVar> = HashMap::new();
 
     // Check Next.js App Router / Pages API file-based routes
     if let Some(next_route) = derive_nextjs_api_route(&sf.display_path) {
@@ -2271,22 +2498,36 @@ fn extract_ts_js(
     }
 
     // Pass 1: collect router prefixes (`app.use("/api/v1/orders", router)`), axios.create baseURLs
-    for line in &lines {
-        if let Some(caps) = re_app_use.captures(line) {
+    for (idx, line) in lines.iter().enumerate() {
+        let trimmed = line.trim();
+        if let Some(caps) = re_app_use.captures(trimmed) {
             router_prefixes.insert(
                 caps.get(2).unwrap().as_str().to_string(),
                 caps.get(1).unwrap().as_str().to_string(),
             );
         }
-        if let Some(caps) = re_axios_create.captures(line) {
+        if let Some(caps) = re_axios_create.captures(trimmed) {
             client_base_urls.insert(
                 caps.get(1).unwrap().as_str().to_string(),
                 caps.get(2).unwrap().as_str().to_string(),
             );
+        } else if trimmed.contains("axios.create(") && has_unclosed_paren(trimmed) {
+            let (joined, _) = join_multiline_call(&lines, idx, 6);
+            if let Some(caps) = re_axios_create.captures(&joined) {
+                client_base_urls.insert(
+                    caps.get(1).unwrap().as_str().to_string(),
+                    caps.get(2).unwrap().as_str().to_string(),
+                );
+            }
         }
     }
 
     let mut nest_ctrl_prefix: Option<String> = None;
+
+    static RE_LOCAL_BINDING: OnceLock<Regex> = OnceLock::new();
+    let re_local_binding = RE_LOCAL_BINDING.get_or_init(|| {
+        Regex::new(r#"^(?:export\s+)?(?:const|let|var)\s+([A-Za-z_][A-Za-z0-9_]*)(?:\s*:\s*[^=]+)?\s*=\s*(.+?)\s*;?\s*$"#).unwrap()
+    });
 
     // Multi-line helper for KafkaJS `producer.send({\n topic: ... \n})`
     let mut i = 0;
@@ -2299,16 +2540,71 @@ fn extract_ts_js(
             continue;
         }
 
-        // Local simple string const
-        static RE_LOCAL_CONST: OnceLock<Regex> = OnceLock::new();
-        let re_lc = RE_LOCAL_CONST.get_or_init(|| {
-            Regex::new(r#"^(?:export\s+)?const\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*['"]([^'"]+)['"]"#).unwrap()
-        });
-        if let Some(caps) = re_lc.captures(trimmed) {
-            local_vars.insert(
-                caps.get(1).unwrap().as_str().to_string(),
-                (caps.get(2).unwrap().as_str().to_string(), None),
-            );
+        // Local string, template literal (`const endpoint = `${getApiBase()}/orders/${action}``), or route concat binding
+        if let Some(caps) = re_local_binding.captures(trimmed) {
+            let var_name = caps.get(1).unwrap().as_str();
+            let rhs = caps.get(2).unwrap().as_str().trim();
+            if (rhs.starts_with('"') && rhs.ends_with('"') && rhs.len() >= 2)
+                || (rhs.starts_with('\'') && rhs.ends_with('\'') && rhs.len() >= 2)
+            {
+                local_vars.insert(
+                    var_name.to_string(),
+                    LocalVar::exact(rhs[1..rhs.len() - 1].to_string(), None),
+                );
+            } else if rhs.starts_with('`') && rhs.ends_with('`') && rhs.len() >= 2 {
+                if !rhs.contains("${") {
+                    local_vars.insert(
+                        var_name.to_string(),
+                        LocalVar::exact(rhs[1..rhs.len() - 1].to_string(), None),
+                    );
+                } else {
+                    match resolve_expr(rhs, sf, indirection, &local_vars, true) {
+                        ResolvedExpr::Exact { value, via, .. }
+                            if value.starts_with('/')
+                                || value.starts_with("http://")
+                                || value.starts_with("https://") =>
+                        {
+                            local_vars.insert(var_name.to_string(), LocalVar::exact(value, via));
+                        }
+                        ResolvedExpr::Dynamic {
+                            partial_route,
+                            reason,
+                        } => {
+                            local_vars.insert(
+                                var_name.to_string(),
+                                LocalVar::DynamicRoute {
+                                    partial_route,
+                                    reason,
+                                },
+                            );
+                        }
+                        _ => {}
+                    }
+                }
+            } else if rhs.contains('+') && rhs.contains('/') {
+                match resolve_expr(rhs, sf, indirection, &local_vars, true) {
+                    ResolvedExpr::Exact { value, via, .. }
+                        if value.starts_with('/')
+                            || value.starts_with("http://")
+                            || value.starts_with("https://") =>
+                    {
+                        local_vars.insert(var_name.to_string(), LocalVar::exact(value, via));
+                    }
+                    ResolvedExpr::Dynamic {
+                        partial_route: Some(pr),
+                        reason,
+                    } => {
+                        local_vars.insert(
+                            var_name.to_string(),
+                            LocalVar::DynamicRoute {
+                                partial_route: Some(pr),
+                                reason,
+                            },
+                        );
+                    }
+                    _ => {}
+                }
+            }
         }
 
         // NestJS @Controller + @Get/@Post...
@@ -2364,18 +2660,42 @@ fn extract_ts_js(
             }
         }
 
-        // fetch(...)
-        for caps in re_fetch.captures_iter(trimmed) {
+        // fetch(...) (single-line or multi-line `fetch(\n "/api/...",\n)`)
+        static RE_FETCH_OPEN: OnceLock<Regex> = OnceLock::new();
+        let re_fetch_open = RE_FETCH_OPEN.get_or_init(|| Regex::new(r"\bfetch\s*\(").unwrap());
+        let fetch_line: Cow<'_, str> = if re_fetch.is_match(trimmed) {
+            Cow::Borrowed(trimmed)
+        } else if has_unclosed_paren(trimmed) && re_fetch_open.is_match(trimmed) {
+            Cow::Owned(join_multiline_call(&lines, i, 6).0)
+        } else {
+            Cow::Borrowed(trimmed)
+        };
+        for caps in re_fetch.captures_iter(&fetch_line) {
             let url_arg = caps.get(1).unwrap().as_str().trim();
-            emit_http_call(url_arg, sf, line_no, trimmed, indirection, &local_vars, None, out);
+            emit_http_call(url_arg, sf, line_no, &fetch_line, indirection, &local_vars, None, out);
         }
 
-        // axios / api / client HTTP calls
-        for caps in re_axios_call.captures_iter(trimmed) {
+        // axios / api / client HTTP calls (single-line or multi-line `axios.post(\n "/api/...",\n)`)
+        let axios_line: Cow<'_, str> = if re_axios_call.is_match(trimmed) {
+            Cow::Borrowed(trimmed)
+        } else if has_unclosed_paren(trimmed)
+            && (trimmed.contains("axios.")
+                || trimmed.contains("api.")
+                || trimmed.contains("client.")
+                || trimmed.contains("http.")
+                || trimmed.contains("httpClient.")
+                || trimmed.contains("ky.")
+                || trimmed.contains("got."))
+        {
+            Cow::Owned(join_multiline_call(&lines, i, 6).0)
+        } else {
+            Cow::Borrowed(trimmed)
+        };
+        for caps in re_axios_call.captures_iter(&axios_line) {
             let client_name = caps.get(1).unwrap().as_str();
             let url_arg = caps.get(3).unwrap().as_str().trim();
             let base = client_base_urls.get(client_name).map(|s| s.as_str());
-            emit_http_call(url_arg, sf, line_no, trimmed, indirection, &local_vars, base, out);
+            emit_http_call(url_arg, sf, line_no, &axios_line, indirection, &local_vars, base, out);
         }
 
         // KafkaJS producer.send / consumer.subscribe (check window of 1..4 lines)
@@ -2406,7 +2726,7 @@ fn extract_ts_js(
                     continue;
                 }
                 if let ResolvedExpr::Dynamic { reason, .. } =
-                    resolve_expr(it, indirection, &local_vars, false)
+                    resolve_expr(it, sf, indirection, &local_vars, false)
                 {
                     out.unresolved.push(UnresolvedHit {
                         role_hint: Role::Consume,
@@ -2598,7 +2918,7 @@ fn extract_go(
 
     let lines: Vec<&str> = content.lines().collect();
     let mut group_prefixes: HashMap<String, String> = HashMap::new();
-    let mut local_vars: HashMap<String, (String, Option<String>)> = HashMap::new();
+    let mut local_vars: HashMap<String, LocalVar> = HashMap::new();
     let mut kafka_role_stack: Vec<(Role, i32)> = Vec::new();
     let mut brace_depth: i32 = 0;
 
@@ -2619,7 +2939,7 @@ fn extract_go(
         if let Some(caps) = re_str_assign.captures(trimmed) {
             local_vars.insert(
                 caps.get(1).unwrap().as_str().to_string(),
-                (caps.get(2).unwrap().as_str().to_string(), None),
+                LocalVar::exact(caps.get(2).unwrap().as_str().to_string(), None),
             );
         } else if trimmed.contains('+') && trimmed.contains('/') {
             // Track local URL concatenation assignments like `u := baseURL + "/ingest"` for 1-hop HTTP calls
@@ -2630,9 +2950,9 @@ fn extract_go(
             if let Some(caps) = re_ca.captures(trimmed) {
                 let var_name = caps.get(1).unwrap().as_str();
                 let rhs = caps.get(2).unwrap().as_str().trim();
-                match resolve_expr(rhs, indirection, &local_vars, true) {
+                match resolve_expr(rhs, sf, indirection, &local_vars, true) {
                     ResolvedExpr::Exact { value, via, .. } if value.contains('/') => {
-                        local_vars.insert(var_name.to_string(), (value, via));
+                        local_vars.insert(var_name.to_string(), LocalVar::exact(value, via));
                     }
                     ResolvedExpr::Dynamic {
                         partial_route: Some(suf),
@@ -2641,7 +2961,7 @@ fn extract_go(
                         && route_has_literal_segment(&suf) =>
                     {
                         let base_via = reason.split('`').nth(1).map(|b| format!("base `{}`", b));
-                        local_vars.insert(var_name.to_string(), (suf, base_via));
+                        local_vars.insert(var_name.to_string(), LocalVar::exact(suf, base_via));
                     }
                     _ => {}
                 }
@@ -2838,7 +3158,7 @@ fn extract_go(
                     } else {
                         caps.get(0).unwrap().as_str().to_string()
                     };
-                    match resolve_expr(&full_call, indirection, &local_vars, true) {
+                    match resolve_expr(&full_call, sf, indirection, &local_vars, true) {
                         ResolvedExpr::Exact { value, raw, via } => {
                             let norm = normalize_route(&value);
                             if norm.contains('*') && !route_has_literal_segment(&norm) {
@@ -2857,7 +3177,7 @@ fn extract_go(
                                 });
                             } else {
                                 if let Some(ref v) = assign_var {
-                                    local_vars.insert(v.clone(), (norm.clone(), via.clone()));
+                                    local_vars.insert(v.clone(), LocalVar::exact(norm.clone(), via.clone()));
                                 }
                                 out.hits.push(Hit {
                                     role: Role::Call,
@@ -3062,7 +3382,7 @@ fn extract_rust(
         Regex::new(r#"#\[\s*(?:get|post|put|delete|patch)\s*\(\s*"([^"]+)"\s*\)\s*\]"#).unwrap()
     });
     let re_reqwest = RE_REQWEST.get_or_init(|| {
-        Regex::new(r#"\b(?:reqwest::get|(?:client|http_client)\.(?:get|post|put|delete|patch))\s*\(\s*((?:[^()]*|\([^()]*\))+)\)"#).unwrap()
+        Regex::new(r#"\b(?:reqwest::get|(?:client|http_client)\.(?:get|post|put|delete|patch))\s*\(\s*((?:[^()]+|\([^()]*\))+)\)"#).unwrap()
     });
     let re_rdkafka_prod = RE_RDKAFKA_PROD.get_or_init(|| {
         Regex::new(r#"\b(?:FutureRecord|BaseRecord)::to\s*\(\s*([^)]+)\)"#).unwrap()
@@ -3087,7 +3407,7 @@ fn extract_rust(
     });
 
     let lines: Vec<&str> = content.lines().collect();
-    let local_vars: HashMap<String, (String, Option<String>)> = HashMap::new();
+    let local_vars: HashMap<String, LocalVar> = HashMap::new();
 
     // Pass 1: find `.nest("/api/v1/orders", orders_router)` so routes built for `orders_router` get prefixed!
     let mut nest_prefixes: HashMap<String, String> = HashMap::new();
@@ -3134,7 +3454,7 @@ fn extract_rust(
                 .and_then(|v| nest_prefixes.get(v))
                 .map(|s| s.as_str())
                 .unwrap_or("");
-            match resolve_expr(arg, indirection, &local_vars, true) {
+            match resolve_expr(arg, sf, indirection, &local_vars, true) {
                 ResolvedExpr::Exact { value, raw, via } => {
                     let full = join_route_paths(prefix, &value);
                     out.hits.push(Hit {
@@ -3322,6 +3642,21 @@ fn extract_sql(sf: &SourceFile, content: &str, out: &mut FileExtractions) {
 // ============================================================================
 
 fn extract_json(sf: &SourceFile, content: &str, out: &mut FileExtractions) {
+    static AC_JSON_KEYS: OnceLock<AhoCorasick> = OnceLock::new();
+    let ac = AC_JSON_KEYS.get_or_init(|| {
+        AhoCorasick::new([
+            "\"connector.class\"",
+            "\"table.include.list\"",
+            "\"table.whitelist\"",
+            "\"topics\"",
+            "\"topics.regex\"",
+        ])
+        .unwrap()
+    });
+    if !ac.is_match(content) {
+        return;
+    }
+
     let Ok(val) = serde_json::from_str::<JsonValue>(content) else {
         return;
     };
@@ -3461,11 +3796,6 @@ fn extract_config_file(
     static RE_PH: OnceLock<Regex> = OnceLock::new();
     let re_ph = RE_PH.get_or_init(|| Regex::new(r"\$\{([^}]+)\}").unwrap());
 
-    // Validate YAML with serde_yaml (also handles edge cases gracefully)
-    if sf.lang == Lang::Yaml {
-        let _parsed: Result<serde_yaml::Value, _> = serde_yaml::from_str(content);
-    }
-
     // Build a file-local IndirectionIndex to reuse exact line-numbered config extraction!
     let mut local_idx = IndirectionIndex::default();
     local_idx.index_file(sf, content);
@@ -3478,6 +3808,7 @@ fn extract_config_file(
     entries.sort_by_key(|e| e.line);
 
     for entry in entries {
+        let display_val = mask_secret_value(&entry.key, &entry.value);
         out.hits.push(Hit {
             role: Role::ConfigDef,
             kind: ContractKind::Env,
@@ -3487,7 +3818,7 @@ fn extract_config_file(
             file: sf.display_path.clone(),
             line: entry.line,
             symbol: None,
-            snippet: clean_snippet(&format!("{} = {}", entry.key, entry.value)),
+            snippet: clean_snippet(&format!("{} = {}", entry.key, display_val)),
             via: None,
         });
 
@@ -3509,7 +3840,7 @@ fn extract_config_file(
                     file: sf.display_path.clone(),
                     line: entry.line,
                     symbol: None,
-                    snippet: clean_snippet(&format!("{} = {}", entry.key, entry.value)),
+                    snippet: clean_snippet(&format!("{} = {}", entry.key, display_val)),
                     via: None,
                 });
             }

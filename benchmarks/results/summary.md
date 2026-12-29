@@ -1,38 +1,39 @@
 # Agent Code-Navigation Benchmark Summary
 
-- **Generated:** `2026-12-29T08:56:19Z` | **Fixture:** `fixtures/polyglot-commerce` (72 source/config files + 26 compiled `.class` files) | **Tasks:** 20 (5 per category)
+- **Generated:** `2026-12-29T09:44:03Z` | **Fixture:** `benchmarks/fixtures/polyglot-commerce` (72 source/config files + 26 compiled `.class` files) | **Tasks:** 20 (5 per category)
 - **Host:** Ubuntu 26.04 LTS (kernel `6.6.87.2-microsoft-standard-WSL2`, `x86_64`), 13th Gen Intel(R) Core(TM) i7-13700 (24 cores), 15.6 GB RAM, Python 3.14.4, openjdk version "17.0.21.1" 2026-11-17
-- **Methodology:** 1 cold run + 5 warm runs per applicable `(tool, task)` pair (3 warm if cold > 1s). Peak RSS measured via `/usr/bin/time -v`. Output tokens estimated via `ceil(len(stdout) / 4)`. `codegraph` indexed a clean `/tmp/bench-codegraph-fixture` copy and cleaned up afterward.
+- **Methodology:** 1 cold run + 5 warm runs per applicable `(tool, task)` pair (3 warm if cold > 1s). Peak RSS measured via `/usr/bin/time -v Maximum resident set size (kbytes) / 1024`. Output tokens estimated via `ceil(len(stdout) / 4) (char/byte heuristic)`. `SKILL.md` prompt hint measured dynamically (`670` B = `168` tok, shared across `wire`, `twgrep`, and `cw`). On `JVM-05`, `classwise` runs 2 `cw sig` invocations (one per entity) with summed latency/tokens. `codegraph` indexed an isolated `TemporaryDirectory` copy and cleaned up afterward.
 
-## Table 1: Overall & Per-Category Recall, Distractor Rate, and Semantic Pass
+## Table 1: Overall & Per-Category File Recall, Distractor Rate, and StructuredPass
 
-> **Notation:** `Recall (App)` / `SemPass (App)` average only over tasks applicable to that tool; `20-Task Cov` counts `not_applicable` tasks as `0` so specialist tools and generalist tools are compared honestly side-by-side.
+> **Metrics:** `File Recall` is raw retrieval of ground-truth files. `StructuredPass` requires task-specific structured verification beyond raw file recall: cross-boundary role tags + `unresolved:` dynamic-site flagging (`CB`), explicit missing-layer parity diffing (`FP`), exact JVM overload/implementation/annotation/descriptor resolution with 0 distractors (`JVM`), and clean intra-service navigation with 0 distractors (`SN`). `(App)` averages only over applicable tasks; `20-Task Cov` counts `not_applicable` tasks as `0` so specialist and generalist tools are compared honestly side-by-side.
 
-| Tool | Kind | App Tasks | Overall Recall (App) | 20-Task Recall Cov | Distractor Rate (App) | SemPass (App) | SemPass (All 20) | CB Recall / Sem | FP Recall / Sem | JVM Recall / Sem | SN Recall / Sem |
+| Tool | Kind | App Tasks | Overall Recall (App) | 20-Task Recall Cov | Distractor Rate (App) | StructuredPass (App) | StructuredPass (All 20) | CB Recall / Pass | FP Recall / Pass | JVM Recall / Pass | SN Recall / Pass |
 |---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| `ripgrep` | competitor | 20/20 | 72.6% | 72.6% | 42.0% | 4/20 (20.0%) | 4/20 (20.0%) | 87.7% / 0/5 | 79.2% / 0/5 | 66.7% / 2/5 | 57.0% / 2/5 |
-| `codegraph` | competitor | 20/20 | 62.4% | 62.4% | 3.5% | 4/20 (20.0%) | 4/20 (20.0%) | 49.5% / 0/5 | 67.5% / 0/5 | 60.0% / 1/5 | 72.4% / 3/5 |
-| `ast-grep` | competitor | 20/20 | 35.2% | 35.2% | 2.5% | 4/20 (20.0%) | 4/20 (20.0%) | 20.5% / 0/5 | 28.3% / 0/5 | 66.7% / 4/5 | 25.2% / 0/5 |
-| `probe` | competitor | 20/20 | 73.1% | 73.1% | 36.8% | 4/20 (20.0%) | 4/20 (20.0%) | 74.3% / 0/5 | 64.2% / 0/5 | 83.3% / 2/5 | 70.6% / 2/5 |
-| `tilth` | competitor | 20/20 | 76.0% | 76.0% | 44.3% | 4/20 (20.0%) | 4/20 (20.0%) | 87.7% / 0/5 | 79.2% / 0/5 | 73.3% / 1/5 | 64.0% / 3/5 |
-| `wire` | prototype | 8/20 | 76.1% | 30.5% | 6.2% | 7/8 (87.5%) | 7/20 (35.0%) | 81.8% / 5/5 | n/a (0/5) | 66.7% / 1/1 | 66.7% / 1/2 |
+| `ripgrep` | competitor | 20/20 | 72.6% | 72.6% | 42.0% | 3/20 (15.0%) | 3/20 (15.0%) | 87.7% / 0/5 | 79.2% / 0/5 | 66.7% / 1/5 | 57.0% / 2/5 |
+| `codegraph` | competitor | 20/20 | 62.4% | 62.4% | 3.5% | 3/20 (15.0%) | 3/20 (15.0%) | 49.5% / 0/5 | 67.5% / 0/5 | 60.0% / 0/5 | 72.4% / 3/5 |
+| `ast-grep` | competitor | 20/20 | 35.2% | 35.2% | 2.5% | 3/20 (15.0%) | 3/20 (15.0%) | 20.5% / 0/5 | 28.3% / 0/5 | 66.7% / 3/5 | 25.2% / 0/5 |
+| `probe` | competitor | 20/20 | 73.1% | 73.1% | 36.8% | 3/20 (15.0%) | 3/20 (15.0%) | 74.3% / 0/5 | 64.2% / 0/5 | 83.3% / 1/5 | 70.6% / 2/5 |
+| `tilth` | competitor | 20/20 | 76.0% | 76.0% | 44.3% | 3/20 (15.0%) | 3/20 (15.0%) | 87.7% / 0/5 | 79.2% / 0/5 | 73.3% / 0/5 | 64.0% / 3/5 |
+| `wire` | prototype | 8/20 | 78.6% | 31.5% | 6.2% | 6/8 (75.0%) | 6/20 (30.0%) | 85.8% / 4/5 | n/a (0/5) | 66.7% / 1/1 | 66.7% / 1/2 |
 | `twgrep` | prototype | 5/20 | 63.3% | 15.8% | 0.0% | 5/5 (100.0%) | 5/20 (25.0%) | n/a (0/5) | 63.3% / 5/5 | n/a (0/5) | n/a (0/5) |
-| `classwise` | prototype | 10/20 | 56.2% | 28.1% | 0.0% | 5/10 (50.0%) | 5/20 (25.0%) | 15.6% / 0/4 | 50.0% / 0/1 | 90.0% / 5/5 | n/a (0/5) |
+| `classwise` | prototype | 10/20 | 52.9% | 26.5% | 0.0% | 5/10 (50.0%) | 5/20 (25.0%) | 15.6% / 0/4 | 50.0% / 0/1 | 83.3% / 5/5 | n/a (0/5) |
 
 ## Table 2: Token Cost, Latency, Memory, and One-Time Setup Costs
 
-> **Token Tax per Turn:** MCP-default tools inject their tool schema on every turn (`codegraph` 3,151 tok live; `tilth --mcp` 2,560 tok live — or ~150 tok if used strictly via CLI). CLI-first tools incur `0` MCP schema tokens and only a `~150`-token compact skill hint (`0` for built-in `ripgrep`). `Total Turn-1 Tokens` adds `Avg Out Tokens` + `MCP Schema Tax` (when > 0) else `CLI Skill Hint` (no double-counting).
+> **CLI vs. MCP Token Accounting:** MCP-mode tools inject tool schemas on every turn (`codegraph` 3,151 tok live; `tilth --mcp` 2,560 tok live). Because this benchmark executes `tilth` in CLI mode, `tilth` is shown in **both** CLI mode (`0` MCP tax + `~150` compact hint; full bundled `SKILL.md` is 2,036 tok) and `--mcp` mode (`2,560` MCP tax). `wire`, `twgrep`, and `classwise` incur `0` MCP tokens and share a single measured `SKILL.md` (`168` tok, `670` B once for all three). `Total Turn-1 Tokens` adds `Avg Out Tokens` + the active mode's prompt tax (no double-counting).
 
 | Tool | Avg Out Tokens | MCP Schema Tax | CLI Skill Hint | Total Turn-1 Tokens | Latency p50 (ms) | Latency p95 Max (ms) | Peak RSS (MB) | Index Time (ms) | Index Disk (KB) | Binary/Runtime (MB) |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| `ripgrep` | 364.3 | 0 | 0 | 364.3 | 6.48 | 9.17 | 7.12 | 0.0 | 0.0 | 4.98 |
-| `codegraph` | 1327.5 | 3151 | 150 | 4478.5 | 142.09 | 182.16 | 85.92 | 849.4 | 768.2 | 188.62 |
-| `ast-grep` | 185.9 | 0 | 150 | 335.9 | 5.04 | 8.59 | 12.38 | 0.0 | 0.0 | 55.49 |
-| `probe` | 1705.1 | 0 | 150 | 1855.1 | 68.82 | 151.09 | 28.15 | 0.0 | 0.0 | 55.78 |
-| `tilth` | 446.1 | 2560 | 150 | 3006.1 | 8.54 | 80.03 | 19.95 | 0.0 | 0.0 | 40.00 |
-| `wire` | 228.1 | 0 | 150 | 378.1 | 13.43 | 16.04 | 10.58 | 0.0 | 0.0 | 3.83 |
-| `twgrep` | 352.0 | 0 | 150 | 502.0 | 2.95 | 3.24 | 3.94 | 0.0 | 0.0 | 2.00 |
-| `classwise` | 103.3 | 0 | 150 | 253.3 | 1.46 | 1.81 | 3.38 | 0.0 | 0.0 | 2.08 |
+| `ripgrep` | 364.3 | 0 | 0 | 364.3 | 4.89 | 6.42 | 7.12 | 0.0 | 0.0 | 4.98 |
+| `codegraph` | 1327.5 | 3151 | 150 | 4478.5 | 131.20 | 144.88 | 86.44 | 883.6 | 768.2 | 188.62 |
+| `ast-grep` | 185.9 | 0 | 150 | 335.9 | 4.31 | 5.56 | 12.38 | 0.0 | 0.0 | 55.49 |
+| `probe` | 1704.2 | 0 | 150 | 1854.2 | 62.66 | 127.76 | 28.30 | 0.0 | 0.0 | 55.78 |
+| `tilth` (CLI mode) | 445.9 | 0 | 150 | 595.9 | 8.16 | 77.61 | 19.77 | 0.0 | 0.0 | 40.00 |
+| `tilth` (`--mcp` mode) | 445.9 | 2560 | 0 | 3005.9 | 8.16 | 77.61 | 19.77 | 0.0 | 0.0 | 40.00 |
+| `wire` | 232.1 | 0 | 168 | 400.1 | 8.88 | 10.02 | 13.23 | 0.0 | 0.0 | 2.59 |
+| `twgrep` | 352.0 | 0 | 168 | 520.0 | 3.97 | 5.35 | 4.31 | 0.0 | 0.0 | 2.18 |
+| `classwise` | 127.2 | 0 | 168 | 295.2 | 1.44 | 3.14 | 3.38 | 0.0 | 0.0 | 2.18 |
 
 ## Table 3: Broader Code-Navigation Landscape (Executed vs. Profiled Metadata)
 
@@ -46,18 +47,18 @@
 | `jgravelle/jcodemunch-mcp` | 2,933 | Profiled (metadata) | Python | `tree-sitter-symbol-index-mcp` | Yes | No | 91 | 30,830 |
 | `probelabs/probe` | 761 | Executed locally | Rust | `hybrid-ripgrep-tree-sitter-bm25` | No | No | 0 | 0 |
 | `ast-grep/ast-grep-mcp` | 514 | Profiled (metadata) | Python | `tree-sitter-structural-ast-mcp` | No | No | 4 | 1,150 |
-| `jahala/tilth` | 365 | Executed locally | Rust | `thin-ripgrep-tree-sitter-cli-and-mcp` | No | No | 6 | 2,560 |
+| `jahala/tilth` | 365 | Executed locally | Rust | `thin-ripgrep-tree-sitter-cli-and-mcp` | No | No | 6 | 0 (CLI) / 2,560 (`--mcp`) |
 | `ThinkyMiner/codeTree` | 31 | Profiled (metadata) | Python | `tree-sitter-mcp-server` | Yes | No | 23 | 3,484 |
-| `wire` (local prototype) | — | Executed locally (prototype) | Rust | `zero-index-cross-boundary-contract-tracer` | No | No | 0 | 0 (+150 CLI hint) |
-| `twgrep` (local prototype) | — | Executed locally (prototype) | Rust | `zero-index-feature-parity-matrix-differ` | No | No | 0 | 0 (+150 CLI hint) |
-| `classwise` (local prototype) | — | Executed locally (prototype) | Rust | `zero-jvm-bytecode-navigator` | No | No | 0 | 0 (+150 CLI hint) |
+| `wire` (local prototype) | — | Executed locally (prototype) | Rust | `zero-index-cross-boundary-contract-tracer` | No | No | 0 | 0 (+168 shared `SKILL.md`) |
+| `twgrep` (local prototype) | — | Executed locally (prototype) | Rust | `zero-index-feature-parity-matrix-differ` | No | No | 0 | 0 (+168 shared `SKILL.md`) |
+| `classwise` (local prototype) | — | Executed locally (prototype) | Rust | `zero-jvm-bytecode-navigator` | No | No | 0 | 0 (+168 shared `SKILL.md`) |
 
-## Per-Task Breakdown (File Recall / Distractors / SemPass)
+## Per-Task Breakdown (File Recall / Distractors / StructuredPass)
 
 | Task | Cat | `ripgrep` | `codegraph` | `ast-grep` | `probe` | `tilth` | `wire` | `twgrep` | `classwise` |
 |---|---|---|---|---|---|---|---|---|---|
-| `CB-01` | `cross_boundary` | 4/5 d=3 FAIL | 3/5 d=0 FAIL | 2/5 d=0 FAIL | 4/5 d=3 FAIL | 4/5 d=3 FAIL | 4/5 d=0 PASS | n/a | n/a |
-| `CB-02` | `cross_boundary` | 6/8 d=4 FAIL | 3/8 d=0 FAIL | 1/8 d=0 FAIL | 6/8 d=3 FAIL | 6/8 d=4 FAIL | 5/8 d=0 PASS | n/a | 1/8 d=0 FAIL |
+| `CB-01` | `cross_boundary` | 4/5 d=3 FAIL | 3/5 d=0 FAIL | 2/5 d=0 FAIL | 4/5 d=3 FAIL | 4/5 d=3 FAIL | 5/5 d=0 PASS | n/a | n/a |
+| `CB-02` | `cross_boundary` | 6/8 d=4 FAIL | 3/8 d=0 FAIL | 1/8 d=0 FAIL | 6/8 d=3 FAIL | 6/8 d=4 FAIL | 5/8 d=0 FAIL | n/a | 1/8 d=0 FAIL |
 | `CB-03` | `cross_boundary` | 5/6 d=4 FAIL | 3/6 d=0 FAIL | 1/6 d=0 FAIL | 6/6 d=2 FAIL | 5/6 d=4 FAIL | 6/6 d=0 PASS | n/a | 1/6 d=0 FAIL |
 | `CB-04` | `cross_boundary` | 6/6 d=5 FAIL | 3/6 d=0 FAIL | 1/6 d=0 FAIL | 1/6 d=1 FAIL | 6/6 d=5 FAIL | 4/6 d=0 PASS | n/a | 1/6 d=0 FAIL |
 | `CB-05` | `cross_boundary` | 6/6 d=5 FAIL | 3/6 d=0 FAIL | 1/6 d=0 FAIL | 6/6 d=3 FAIL | 6/6 d=5 FAIL | 6/6 d=0 PASS | n/a | 1/6 d=0 FAIL |
@@ -68,19 +69,19 @@
 | `FP-05` | `feature_parity` | 7/8 d=2 FAIL | 6/8 d=0 FAIL | 1/8 d=0 FAIL | 5/8 d=2 FAIL | 7/8 d=2 FAIL | n/a | 8/8 d=0 PASS | n/a |
 | `JVM-01` | `jvm_bytecode` | 2/3 d=2 FAIL | 2/3 d=1 FAIL | 2/3 d=0 PASS | 3/3 d=4 FAIL | 2/3 d=1 FAIL | n/a | n/a | 3/3 d=0 PASS |
 | `JVM-02` | `jvm_bytecode` | 1/2 d=2 FAIL | 1/2 d=2 FAIL | 1/2 d=0 PASS | 2/2 d=4 FAIL | 1/2 d=2 FAIL | n/a | n/a | 2/2 d=0 PASS |
-| `JVM-03` | `jvm_bytecode` | 2/3 d=0 PASS | 1/3 d=0 FAIL | 2/3 d=0 PASS | 2/3 d=0 PASS | 3/3 d=2 FAIL | 2/3 d=0 PASS | n/a | 3/3 d=0 PASS |
+| `JVM-03` | `jvm_bytecode` | 2/3 d=0 PASS | 1/3 d=0 FAIL | 2/3 d=0 PASS | 2/3 d=0 PASS | 3/3 d=2 FAIL | 2/3 d=0 PASS | n/a | 2/3 d=0 PASS |
 | `JVM-04` | `jvm_bytecode` | 1/2 d=0 FAIL | 1/2 d=0 FAIL | 1/2 d=0 FAIL | 1/2 d=0 FAIL | 1/2 d=0 FAIL | n/a | n/a | 1/2 d=0 PASS |
-| `JVM-05` | `jvm_bytecode` | 2/2 d=0 PASS | 2/2 d=0 PASS | 2/2 d=0 PASS | 2/2 d=0 PASS | 2/2 d=0 PASS | n/a | n/a | 2/2 d=0 PASS |
+| `JVM-05` | `jvm_bytecode` | 2/2 d=0 FAIL | 2/2 d=0 FAIL | 2/2 d=0 FAIL | 2/2 d=0 FAIL | 2/2 d=0 FAIL | n/a | n/a | 2/2 d=0 PASS |
 | `SN-01` | `standard_nav` | 2/3 d=0 PASS | 3/3 d=0 PASS | 1/3 d=0 FAIL | 3/3 d=1 FAIL | 2/3 d=0 PASS | 1/3 d=1 FAIL | n/a | n/a |
 | `SN-02` | `standard_nav` | 2/5 d=0 FAIL | 4/5 d=0 PASS | 1/5 d=0 FAIL | 3/5 d=0 PASS | 5/5 d=0 PASS | n/a | n/a | n/a |
 | `SN-03` | `standard_nav` | 2/4 d=0 FAIL | 3/4 d=0 PASS | 1/4 d=0 FAIL | 2/4 d=0 FAIL | 1/4 d=0 FAIL | n/a | n/a | n/a |
 | `SN-04` | `standard_nav` | 6/6 d=0 PASS | 3/6 d=0 FAIL | 2/6 d=0 FAIL | 6/6 d=0 PASS | 6/6 d=0 PASS | 6/6 d=0 PASS | n/a | n/a |
 | `SN-05` | `standard_nav` | 2/7 d=0 FAIL | 4/7 d=0 FAIL | 1/7 d=0 FAIL | 3/7 d=0 FAIL | 2/7 d=0 FAIL | n/a | n/a | n/a |
 
-## Key Surprising Findings (From Real Benchmark Runs)
+## Key Findings (Derived Directly From Measured Results)
 
-1. **`classwise` (`cw`) dominated JVM bytecode tasks with 0% distractors and sub-5 ms latency (no JVM needed):** `classwise` passed **5/5** JVM tasks (`avg_p50=1.46 ms`, `peak_rss=3.38 MB`, `0` distractors, `113` avg output tokens). On `JVM-01` (3-arg `PaymentProcessor.charge`), `ripgrep`, `codegraph`, `probe`, and `tilth` all pulled in the wrong 2-arg overload `SubscriptionBillingJob.runRenewal`, and on `JVM-04` ONLY `classwise` resolved `javac`'s constant-folded `@KafkaListener` topics (`orders.created.v1`, `orders.refunded.v1`, `payments.settled.v1`) directly from `.class` bytecode. (`ast-grep` also scored **4/5** on JVM tasks by matching arity syntactically, though it cannot resolve constant-folded annotations or receiver types if two classes share a 3-arg `charge`.)
-2. **`twgrep` swept `feature_parity` (5/5 SemPass, 0% distractors) once comment-masking was added:** In v0.1, raw lexical scanning matched explanatory comments like `// Intentionally missing checkReturnOrder` as `✓` evidence (scoring 1/5). After adding language-aware comment masking (v0.2), `twgrep` passed **5/5** feature-parity tasks in **~2.95 ms** (`peak_rss=3.94 MB`, `0%` distractors), flagging all 3 missing `ReturnOrder` layers on `FP-01` (recall=100.0%) and confirming 0 missing layers on the `FP-05` `RefundOrder` control case (recall=100.0%).
-3. **`wire` swept `cross_boundary` (5/5 SemPass, 81.8% recall, 0% CB distractors):** `wire` passed **5/5** `cross_boundary` tasks (`7/8` applicable overall) with tiny output (`228` avg tokens, `13.43 ms` p50, `10.58 MB` RSS). It reached **100%** file recall on `CB-03` (`payments.settled.v1` via Kotlin `\${...}` + YAML, 6/6), `CB-05` (`STRIPE_WEBHOOK_SECRET`, 6/6), and `SN-04` (`KAFKA_BROKERS`, 6/6), while emitting `unresolved:` for `dynamicClient.ts` on `CB-01` (4/5) and tracing `CB-02` (5/8) across Java/Kotlin/Go/Python/YAML.
-4. **Generalist trade-offs — index & token tax vs. standard navigation:** `codegraph` (81.4k★) needed **849.4 ms** to build a **768.2 KB** `.codegraph/` index (188.6 MB Node+WASM bundle, peak RSS **85.9 MB**, median p50 **142.1 ms**) and emitted heavy outputs (**1328** avg tokens + **3,151** MCP schema tokens = **4478** Turn-1 tokens), yet achieved the strongest `standard_nav` recall (**72.4%**) and lowest generalist distractor rate (**3.5%**) while synthesizing dynamic-dispatch links (`capture -> PromptPayGateway`). Meanwhile zero-index `tilth` (365★) ran in **8.54 ms** at **19.9 MB** RSS with **446** avg output tokens (highest overall file recall at **76.0%**, acing `SN-02` TS barrel resolution via `--deps`), though its regex/symbol queries incurred **44.3%** distractors. `ripgrep` remained the speed/memory floor (**6.48 ms**, **7.1 MB** RSS, **72.6%** raw file recall) with **42.0%** distractor rate (vs `probe`'s **36.8%** distractors and **1705** avg output tokens).
-5. **Zero-index Rust specialists complement rather than replace generalists:** None of the 3 prototypes covers all 20 tasks alone (`wire`: 8/20, `twgrep`: 5/20, `classwise`: 10/20), and `ast-grep` is constrained to 1 language per CLI invocation (resulting in **35.2%** overall recall across polyglot tasks despite **2.5%** distractors). Together, a CLI-first stack (`rg` + `tilth` + `wire` + `twgrep` + `classwise`) pays **~600** total skill-hint tokens once instead of **3,151–30,830** MCP schema tokens per turn.
+1. **JVM bytecode tasks (`classwise` / `cw`):** `classwise` passed **5/5** `jvm_bytecode` tasks (recall **83.3%**, distractors **0.0%**, p50 **1.46 ms**, peak RSS **3.38 MB**, **161** avg output tokens, no JVM required). On `JVM-01` (3-arg `PaymentProcessor.charge`), `ripgrep`, `codegraph`, `probe`, `tilth` pulled in the 2-arg overload distractor `SubscriptionBillingJob.java`. `JVM-04` (`@KafkaListener` constant-folded literals) passed for: `classwise`. `JVM-05` (`@Table` + all 4 exact JVM method descriptors) passed for: `classwise`. `ast-grep` scored **3/5** on `jvm_bytecode`.
+2. **Feature-parity tasks (`twgrep`):** `twgrep` passed **5/5** `feature_parity` tasks (recall **63.3%**, distractors **0.0%**, p50 **3.97 ms**, peak RSS **4.31 MB**). On `FP-01`, `twgrep` scored **PASS** (recall 100.0%, Explicitly flagged all 3 missing target slots); on the `FP-05` control case, it scored **PASS** (recall 100.0%, Control case passed: explicitly reported 0 missing layers across all consensus slots with 0 distractors). Competitor `StructuredPass` on `feature_parity`: 0 across all executed competitors.
+3. **Cross-boundary contract tasks (`wire`):** `wire` passed **4/5** `cross_boundary` tasks (**6/8** applicable overall; CB recall **85.8%**, CB distractors **0.0%**, p50 **8.88 ms**, peak RSS **13.23 MB**, **232** avg output tokens). Reached 100% file recall on `CB-01`, `CB-03`, `CB-05`, `SN-04`. `CB-01`: **PASS** (5/5 files; Distinguished [SERVE] + [CALL] and flagged dynamicClient.ts under unresolved: (file_recall=1.00)). `CB-02`: **FAIL** (5/8 files; CB-02 missing: [PRODUCE]).
+4. **Generalist trade-offs:** Among executed competitors (`ripgrep`, `codegraph`, `ast-grep`, `probe`, `tilth`), `tilth` had the highest overall file recall (**76.0%**), `codegraph` led `standard_nav` recall (**72.4%**), `ast-grep` had the lowest distractor rate (**2.5%**), and `ast-grep` had the lowest median p50 latency (**4.31 ms**). `codegraph` required **883.6 ms** to build a **768.2 KB** index (peak RSS **86.4 MB**, **1328** avg out tok + **3151** MCP tax). `tilth` ran zero-index at **8.16 ms** p50 (**19.8 MB** RSS, **446** avg out tok; Turn-1 = **596** CLI vs **3006** `--mcp`).
+5. **Specialist coverage vs. prompt tax:** None of the 3 prototypes covers all 20 tasks alone (`wire`: 8/20, `twgrep`: 5/20, `classwise`: 10/20). `ast-grep` (1 language per CLI invocation) achieved **35.2%** overall recall with **2.5%** distractors. All three share a single `SKILL.md` costing **168 tokens** (670 B, `0` MCP schema tokens) — compared to **2,560–30,830** per-turn MCP schema tokens across profiled MCP servers.

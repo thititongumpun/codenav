@@ -2,24 +2,45 @@ mod classfile;
 mod loader;
 
 use std::collections::{HashMap, HashSet};
+use std::io::{self, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use clap::{Parser, Subcommand};
+use clap::{Args, Parser, Subcommand};
 use serde::Serialize;
 
-use crate::classfile::{format_access_flags, method_arity, simple_class_name, Annotation};
-use crate::loader::{load_workspace, LoadedClass, WorkspaceIndex};
+use crate::classfile::{format_access_flags, method_arity, simple_class_name, Annotation, ParseMode};
+use crate::loader::{load_workspace, LoadedClass, Staleness, WorkspaceIndex};
 
 #[derive(Parser)]
 #[command(
     name = "cw",
     version,
-    about = "classwise: zero-JVM pure-Rust bytecode navigator for .class and .jar files"
+    about = "classwise: zero-JVM pure-Rust bytecode navigator for .class and .jar files",
+    long_about = "classwise: zero-JVM pure-Rust bytecode navigator for .class and .jar files.\n\nReads compiled .class and .jar files directly (RuntimeVisibleAnnotations and direct invokevirtual/invokespecial/invokestatic/invokeinterface calls; invokedynamic lambdas and method references are not traced). Skips *-sources.jar, *-javadoc.jar, and gradle-wrapper.jar by default."
 )]
 struct Cli {
     #[command(subcommand)]
     command: Command,
+}
+
+#[derive(Args)]
+struct CommonArgs {
+    /// Root directory to scan for .class and .jar files
+    #[arg(long, default_value = ".")]
+    root: PathBuf,
+    /// Emit structured JSON output
+    #[arg(long)]
+    json: bool,
+    /// Maximum text output size in bytes before truncation
+    #[arg(long = "budget-bytes", default_value_t = 4096)]
+    budget_bytes: usize,
+    /// Disable byte-budget truncation
+    #[arg(long)]
+    full: bool,
+    /// Skip scanning .jar archives
+    #[arg(long = "no-jars")]
+    no_jars: bool,
 }
 
 #[derive(Subcommand)]
@@ -31,46 +52,48 @@ enum Command {
         /// Optional JVM descriptor (e.g. `(Ljava/lang/String;J)V`), param prefix, or integer arity
         #[arg(long)]
         desc: Option<String>,
-        /// Root directory to scan for .class and .jar files
-        #[arg(long, default_value = ".")]
-        root: PathBuf,
-        /// Emit structured JSON output
-        #[arg(long)]
-        json: bool,
+        #[command(flatten)]
+        common: CommonArgs,
     },
     /// Find all concrete classes implementing an interface (including transitive hierarchy)
     Impl {
         /// Interface name (simple, dotted FQN, or slashed internal name)
         interface: String,
-        /// Root directory to scan for .class and .jar files
-        #[arg(long, default_value = ".")]
-        root: PathBuf,
-        /// Emit structured JSON output
-        #[arg(long)]
-        json: bool,
+        #[command(flatten)]
+        common: CommonArgs,
     },
-    /// Print exact class and method signatures and annotations
+    /// Print exact class, field, and method signatures and annotations
     Sig {
         /// Class name (simple, dotted FQN, or slashed internal name)
         class: String,
-        /// Root directory to scan for .class and .jar files
-        #[arg(long, default_value = ".")]
-        root: PathBuf,
-        /// Emit structured JSON output
-        #[arg(long)]
-        json: bool,
+        #[command(flatten)]
+        common: CommonArgs,
     },
     /// List all classes, methods, and fields carrying an annotation with constant-folded values
     Annotations {
         /// Annotation name (e.g. Table, @Table, javax.persistence.Table)
         annotation: String,
-        /// Root directory to scan for .class and .jar files
-        #[arg(long, default_value = ".")]
-        root: PathBuf,
-        /// Emit structured JSON output
-        #[arg(long)]
-        json: bool,
+        #[command(flatten)]
+        common: CommonArgs,
     },
+}
+
+enum RunError {
+    BadRoot(String),
+    Other(String),
+    Io(io::Error),
+}
+
+impl From<String> for RunError {
+    fn from(s: String) -> Self {
+        RunError::Other(s)
+    }
+}
+
+impl From<io::Error> for RunError {
+    fn from(e: io::Error) -> Self {
+        RunError::Io(e)
+    }
 }
 
 fn normalize_class_query(q: &str) -> String {
@@ -123,7 +146,7 @@ struct CallerHit {
     line: Option<u16>,
     pc: usize,
     location: String,
-    stale: bool,
+    staleness: Staleness,
 }
 
 #[derive(Serialize)]
@@ -132,7 +155,10 @@ struct CallersOutput {
     desc_filter: Option<String>,
     scan_ms: u64,
     classes_loaded: usize,
+    jar_files_scanned: usize,
+    parse_errors: usize,
     stale_classes: usize,
+    unknown_classes: usize,
     callers: Vec<CallerHit>,
 }
 
@@ -143,10 +169,13 @@ fn find_callers(idx: &WorkspaceIndex, target: &str, desc: Option<&str>) -> Resul
 
     let mut callers = Vec::new();
     let mut stale_classes = 0usize;
+    let mut unknown_classes = 0usize;
 
     for lc in &idx.classes {
-        if lc.stale {
-            stale_classes += 1;
+        match lc.staleness {
+            Staleness::Stale => stale_classes += 1,
+            Staleness::Unknown => unknown_classes += 1,
+            Staleness::Fresh => {}
         }
         let sf = lc.source_path.clone().or_else(|| lc.class.source_file.clone());
         for m in &lc.class.methods {
@@ -167,7 +196,7 @@ fn find_callers(idx: &WorkspaceIndex, target: &str, desc: Option<&str>) -> Resul
                         line: call.line,
                         pc: call.pc,
                         location: lc.location.clone(),
-                        stale: lc.stale,
+                        staleness: lc.staleness,
                     });
                 }
             }
@@ -187,7 +216,10 @@ fn find_callers(idx: &WorkspaceIndex, target: &str, desc: Option<&str>) -> Resul
         desc_filter: desc.map(ToString::to_string),
         scan_ms: idx.scan_ms,
         classes_loaded: idx.classes.len(),
+        jar_files_scanned: idx.jar_files_scanned,
+        parse_errors: idx.parse_errors,
         stale_classes,
+        unknown_classes,
         callers,
     })
 }
@@ -199,7 +231,7 @@ struct ImplHit {
     annotations: Vec<String>,
     location: String,
     source_path: Option<String>,
-    stale: bool,
+    staleness: Staleness,
 }
 
 #[derive(Serialize)]
@@ -207,6 +239,8 @@ struct ImplOutput {
     interface: String,
     scan_ms: u64,
     classes_loaded: usize,
+    jar_files_scanned: usize,
+    parse_errors: usize,
     implementations: Vec<ImplHit>,
 }
 
@@ -272,7 +306,7 @@ fn find_impls(idx: &WorkspaceIndex, iface_query: &str) -> ImplOutput {
                 annotations: lc.class.annotations.iter().map(ToString::to_string).collect(),
                 location: lc.location.clone(),
                 source_path: lc.source_path.clone(),
-                stale: lc.stale,
+                staleness: lc.staleness,
             });
         }
     }
@@ -281,6 +315,8 @@ fn find_impls(idx: &WorkspaceIndex, iface_query: &str) -> ImplOutput {
         interface: iface_query.to_string(),
         scan_ms: idx.scan_ms,
         classes_loaded: idx.classes.len(),
+        jar_files_scanned: idx.jar_files_scanned,
+        parse_errors: idx.parse_errors,
         implementations,
     }
 }
@@ -310,7 +346,7 @@ struct ClassSig {
     source_file: Option<String>,
     source_path: Option<String>,
     location: String,
-    stale: bool,
+    staleness: Staleness,
     annotations: Vec<String>,
     fields: Vec<FieldSig>,
     methods: Vec<MethodSig>,
@@ -320,6 +356,8 @@ struct ClassSig {
 struct SigOutput {
     query: String,
     scan_ms: u64,
+    jar_files_scanned: usize,
+    parse_errors: usize,
     classes: Vec<ClassSig>,
 }
 
@@ -341,7 +379,7 @@ fn find_sigs(idx: &WorkspaceIndex, query: &str) -> SigOutput {
             source_file: lc.class.source_file.clone(),
             source_path: lc.source_path.clone(),
             location: lc.location.clone(),
-            stale: lc.stale,
+            staleness: lc.staleness,
             annotations: lc.class.annotations.iter().map(ToString::to_string).collect(),
             fields: lc
                 .class
@@ -371,6 +409,8 @@ fn find_sigs(idx: &WorkspaceIndex, query: &str) -> SigOutput {
     SigOutput {
         query: query.to_string(),
         scan_ms: idx.scan_ms,
+        jar_files_scanned: idx.jar_files_scanned,
+        parse_errors: idx.parse_errors,
         classes,
     }
 }
@@ -383,7 +423,7 @@ struct AnnotationHit {
     annotation: String,
     values: Vec<(String, String)>,
     location: String,
-    stale: bool,
+    staleness: Staleness,
 }
 
 #[derive(Serialize)]
@@ -391,6 +431,8 @@ struct AnnotationsOutput {
     query: String,
     scan_ms: u64,
     classes_loaded: usize,
+    jar_files_scanned: usize,
+    parse_errors: usize,
     hits: Vec<AnnotationHit>,
 }
 
@@ -412,7 +454,7 @@ fn find_annotations(idx: &WorkspaceIndex, query: &str) -> AnnotationsOutput {
                         .map(|(k, v)| (k.clone(), v.to_string()))
                         .collect(),
                     location: lc.location.clone(),
-                    stale: lc.stale,
+                    staleness: lc.staleness,
                 });
             }
         }
@@ -430,7 +472,7 @@ fn find_annotations(idx: &WorkspaceIndex, query: &str) -> AnnotationsOutput {
                             .map(|(k, v)| (k.clone(), v.to_string()))
                             .collect(),
                         location: lc.location.clone(),
-                        stale: lc.stale,
+                        staleness: lc.staleness,
                     });
                 }
             }
@@ -449,7 +491,7 @@ fn find_annotations(idx: &WorkspaceIndex, query: &str) -> AnnotationsOutput {
                             .map(|(k, v)| (k.clone(), v.to_string()))
                             .collect(),
                         location: lc.location.clone(),
-                        stale: lc.stale,
+                        staleness: lc.staleness,
                     });
                 }
             }
@@ -460,13 +502,86 @@ fn find_annotations(idx: &WorkspaceIndex, query: &str) -> AnnotationsOutput {
         query: query.to_string(),
         scan_ms: idx.scan_ms,
         classes_loaded: idx.classes.len(),
+        jar_files_scanned: idx.jar_files_scanned,
+        parse_errors: idx.parse_errors,
         hits,
     }
 }
 
-fn print_callers(out: &CallersOutput) {
-    println!(
-        "# Callers of `{}`{} ({} hit(s), {} classes, {}ms)",
+fn format_scan_suffix(jar_files_scanned: usize, parse_errors: usize) -> String {
+    let mut extra = String::new();
+    if jar_files_scanned > 0 {
+        extra.push_str(&format!(", {jar_files_scanned} jars"));
+    }
+    if parse_errors > 0 {
+        extra.push_str(&format!(", {parse_errors} parse error(s)"));
+    }
+    extra
+}
+
+fn truncate_utf8_at_char_boundary(s: &mut String, max_bytes: usize) {
+    if s.len() <= max_bytes {
+        return;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    s.truncate(end);
+}
+
+fn assemble_budgeted(
+    header: &str,
+    lines: &[String],
+    empty_msg: &str,
+    budget_bytes: usize,
+    full: bool,
+) -> String {
+    if lines.is_empty() {
+        let mut out = format!("{header}\n{empty_msg}\n");
+        if !full && out.len() > budget_bytes {
+            truncate_utf8_at_char_boundary(&mut out, budget_bytes);
+        }
+        return out;
+    }
+
+    let mut full_out = format!("{header}\n");
+    for line in lines {
+        full_out.push_str(line);
+        full_out.push('\n');
+    }
+    if full || full_out.len() <= budget_bytes {
+        return full_out;
+    }
+
+    // Reserve room for truncation footer and keep as many complete lines as fit.
+    let footer_estimate = 96usize;
+    let body_limit = budget_bytes.saturating_sub(footer_estimate);
+    let mut out = format!("{header}\n");
+    let mut shown = 0usize;
+    for line in lines {
+        if out.len() + line.len() + 1 > body_limit && shown > 0 {
+            break;
+        }
+        out.push_str(line);
+        out.push('\n');
+        shown += 1;
+    }
+    let footer = format!(
+        "... truncated ({shown}/{} items; {budget_bytes}B budget, pass --full)\n",
+        lines.len()
+    );
+    if out.len() + footer.len() <= budget_bytes {
+        out.push_str(&footer);
+    } else {
+        truncate_utf8_at_char_boundary(&mut out, budget_bytes);
+    }
+    out
+}
+
+fn format_callers(out: &CallersOutput, budget_bytes: usize, full: bool) -> String {
+    let header = format!(
+        "# Callers of `{}`{} ({} hit(s), {} classes, {}ms{})",
         out.target,
         out.desc_filter
             .as_deref()
@@ -474,64 +589,90 @@ fn print_callers(out: &CallersOutput) {
             .unwrap_or_default(),
         out.callers.len(),
         out.classes_loaded,
-        out.scan_ms
+        out.scan_ms,
+        format_scan_suffix(out.jar_files_scanned, out.parse_errors),
     );
-    for c in &out.callers {
-        let loc = match (&c.source_file, c.line) {
-            (Some(sf), Some(ln)) => format!("{sf}:{ln}"),
-            (Some(sf), None) => format!("{sf}:?"),
-            (None, Some(ln)) => format!("{}:{ln}", c.location),
-            (None, None) => c.location.clone(),
-        };
-        let stale_tag = if c.stale { " [STALE]" } else { "" };
-        println!(
-            "- `{loc}`{stale_tag} `{}.{}{}` -> `{}` `{}.{}{}` (pc={})",
-            c.caller_class,
-            c.caller_method,
-            c.caller_desc,
-            c.invoke_kind,
-            c.target_owner,
-            c.target_method,
-            c.target_desc,
-            c.pc
-        );
-    }
-    if out.callers.is_empty() {
-        println!("No bytecode callers found.");
-    }
+    let lines: Vec<String> = out
+        .callers
+        .iter()
+        .map(|c| {
+            let loc = match (&c.source_file, c.line) {
+                (Some(sf), Some(ln)) => format!("{sf}:{ln}"),
+                (Some(sf), None) => format!("{sf}:?"),
+                (None, Some(ln)) => format!("{}:{ln}", c.location),
+                (None, None) => c.location.clone(),
+            };
+            let stale_tag = if c.staleness == Staleness::Stale {
+                " [STALE]"
+            } else {
+                ""
+            };
+            format!(
+                "- `{loc}`{stale_tag} `{}.{}{}` -> `{}` `{}.{}{}` (pc={})",
+                c.caller_class,
+                c.caller_method,
+                c.caller_desc,
+                c.invoke_kind,
+                c.target_owner,
+                c.target_method,
+                c.target_desc,
+                c.pc
+            )
+        })
+        .collect();
+    assemble_budgeted(&header, &lines, "No bytecode callers found.", budget_bytes, full)
 }
 
-fn print_impls(out: &ImplOutput) {
-    println!(
-        "# Implementations of `{}` ({} class(es), {} loaded, {}ms)",
+fn format_impls(out: &ImplOutput, budget_bytes: usize, full: bool) -> String {
+    let header = format!(
+        "# Implementations of `{}` ({} class(es), {} loaded, {}ms{})",
         out.interface,
         out.implementations.len(),
         out.classes_loaded,
-        out.scan_ms
+        out.scan_ms,
+        format_scan_suffix(out.jar_files_scanned, out.parse_errors),
     );
-    for h in &out.implementations {
-        let stale_tag = if h.stale { " [STALE]" } else { "" };
-        let anns = if h.annotations.is_empty() {
-            String::new()
-        } else {
-            format!(" {}", h.annotations.join(" "))
-        };
-        println!("- `{}`{anns}{stale_tag} ({})", h.class_name, h.location);
-    }
-    if out.implementations.is_empty() {
-        println!("No concrete implementations found.");
-    }
+    let lines: Vec<String> = out
+        .implementations
+        .iter()
+        .map(|h| {
+            let stale_tag = if h.staleness == Staleness::Stale {
+                " [STALE]"
+            } else {
+                ""
+            };
+            let anns = if h.annotations.is_empty() {
+                String::new()
+            } else {
+                format!(" {}", h.annotations.join(" "))
+            };
+            format!("- `{}`{anns}{stale_tag} ({})", h.class_name, h.location)
+        })
+        .collect();
+    assemble_budgeted(
+        &header,
+        &lines,
+        "No concrete implementations found.",
+        budget_bytes,
+        full,
+    )
 }
 
-fn print_sigs(out: &SigOutput) {
+fn format_sigs(out: &SigOutput, budget_bytes: usize, full: bool) -> String {
+    let extra = format_scan_suffix(out.jar_files_scanned, out.parse_errors);
     if out.classes.is_empty() {
-        println!("Class `{}` not found ({}ms).", out.query, out.scan_ms);
-        return;
+        return format!("Class `{}` not found ({}ms{extra}).\n", out.query, out.scan_ms);
     }
+
+    let mut lines = Vec::new();
     for c in &out.classes {
-        let stale_tag = if c.stale { " [STALE]" } else { "" };
+        let stale_tag = if c.staleness == Staleness::Stale {
+            " [STALE]"
+        } else {
+            ""
+        };
         for ann in &c.annotations {
-            println!("{ann}");
+            lines.push(ann.clone());
         }
         let mut header = format!(
             "{} `{}`",
@@ -546,7 +687,20 @@ fn print_sigs(out: &SigOutput) {
         if !c.interfaces.is_empty() {
             header.push_str(&format!(" implements {}", c.interfaces.join(", ")));
         }
-        println!("{header}{stale_tag} ({})", c.location);
+        lines.push(format!("{header}{stale_tag} ({})", c.location));
+        for f in &c.fields {
+            let ann_prefix = if f.annotations.is_empty() {
+                String::new()
+            } else {
+                format!("{} ", f.annotations.join(" "))
+            };
+            let flags = if f.flags.is_empty() {
+                String::new()
+            } else {
+                format!("{} ", f.flags)
+            };
+            lines.push(format!("  {ann_prefix}{flags}{} : {}", f.name, f.descriptor));
+        }
         for m in &c.methods {
             let ann_prefix = if m.annotations.is_empty() {
                 String::new()
@@ -558,103 +712,155 @@ fn print_sigs(out: &SigOutput) {
             } else {
                 format!("{} ", m.flags)
             };
-            println!("  {ann_prefix}{flags}{}{}", m.name, m.descriptor);
+            lines.push(format!("  {ann_prefix}{flags}{}{}", m.name, m.descriptor));
         }
     }
+
+    let mut full_out = String::new();
+    if !extra.is_empty() {
+        full_out.push_str(&format!("# sig `{}` ({}ms{extra})\n", out.query, out.scan_ms));
+    }
+    for line in &lines {
+        full_out.push_str(line);
+        full_out.push('\n');
+    }
+    if full || full_out.len() <= budget_bytes {
+        return full_out;
+    }
+
+    let header = format!("# sig `{}` ({}ms{extra})", out.query, out.scan_ms);
+    assemble_budgeted(&header, &lines, "", budget_bytes, false)
 }
 
-fn print_annotations(out: &AnnotationsOutput) {
-    println!(
-        "# Annotations matching `{}` ({} hit(s), {} classes, {}ms)",
+fn format_annotations(out: &AnnotationsOutput, budget_bytes: usize, full: bool) -> String {
+    let header = format!(
+        "# Annotations matching `{}` ({} hit(s), {} classes, {}ms{})",
         out.query,
         out.hits.len(),
         out.classes_loaded,
-        out.scan_ms
+        out.scan_ms,
+        format_scan_suffix(out.jar_files_scanned, out.parse_errors),
     );
-    for h in &out.hits {
-        let stale_tag = if h.stale { " [STALE]" } else { "" };
-        match &h.member {
-            Some(m) => println!(
-                "- [{}] `{}.{}` -> `{}`{stale_tag} ({})",
-                h.target_kind, h.class_name, m, h.annotation, h.location
-            ),
-            None => println!(
-                "- [{}] `{}` -> `{}`{stale_tag} ({})",
-                h.target_kind, h.class_name, h.annotation, h.location
-            ),
-        }
-    }
-    if out.hits.is_empty() {
-        println!("No matching annotations found.");
-    }
+    let lines: Vec<String> = out
+        .hits
+        .iter()
+        .map(|h| {
+            let stale_tag = if h.staleness == Staleness::Stale {
+                " [STALE]"
+            } else {
+                ""
+            };
+            match &h.member {
+                Some(m) => format!(
+                    "- [{}] `{}.{}` -> `{}`{stale_tag} ({})",
+                    h.target_kind, h.class_name, m, h.annotation, h.location
+                ),
+                None => format!(
+                    "- [{}] `{}` -> `{}`{stale_tag} ({})",
+                    h.target_kind, h.class_name, h.annotation, h.location
+                ),
+            }
+        })
+        .collect();
+    assemble_budgeted(
+        &header,
+        &lines,
+        "No matching annotations found.",
+        budget_bytes,
+        full,
+    )
 }
 
-fn run() -> Result<(), String> {
+fn write_stdout(content: &str) -> io::Result<()> {
+    let mut out = io::stdout().lock();
+    out.write_all(content.as_bytes())?;
+    out.flush()
+}
+
+fn validate_root(root: &PathBuf) -> Result<(), RunError> {
+    if !root.exists() {
+        return Err(RunError::BadRoot(format!(
+            "root path does not exist: {}",
+            root.display()
+        )));
+    }
+    Ok(())
+}
+
+fn run() -> Result<(), RunError> {
     let cli = Cli::parse();
     match cli.command {
         Command::Callers {
             target,
             desc,
-            root,
-            json,
+            common,
         } => {
-            let idx = load_workspace(&root)?;
+            validate_root(&common.root)?;
+            let (_, method_q) = target
+                .rsplit_once('.')
+                .ok_or_else(|| format!("expected `ClassName.methodName`, got `{target}`"))?;
+            let idx = load_workspace(
+                &common.root,
+                !common.no_jars,
+                ParseMode::Callers {
+                    method_name: method_q,
+                },
+            )?;
             let out = find_callers(&idx, &target, desc.as_deref())?;
-            if json {
-                println!(
-                    "{}",
+            let rendered = if common.json {
+                format!(
+                    "{}\n",
                     serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?
-                );
+                )
             } else {
-                print_callers(&out);
-            }
+                format_callers(&out, common.budget_bytes, common.full)
+            };
+            write_stdout(&rendered)?;
             Ok(())
         }
-        Command::Impl {
-            interface,
-            root,
-            json,
-        } => {
-            let idx = load_workspace(&root)?;
+        Command::Impl { interface, common } => {
+            validate_root(&common.root)?;
+            let idx = load_workspace(&common.root, !common.no_jars, ParseMode::MetadataOnly)?;
             let out = find_impls(&idx, &interface);
-            if json {
-                println!(
-                    "{}",
+            let rendered = if common.json {
+                format!(
+                    "{}\n",
                     serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?
-                );
+                )
             } else {
-                print_impls(&out);
-            }
+                format_impls(&out, common.budget_bytes, common.full)
+            };
+            write_stdout(&rendered)?;
             Ok(())
         }
-        Command::Sig { class, root, json } => {
-            let idx = load_workspace(&root)?;
+        Command::Sig { class, common } => {
+            validate_root(&common.root)?;
+            let idx = load_workspace(&common.root, !common.no_jars, ParseMode::MetadataOnly)?;
             let out = find_sigs(&idx, &class);
-            if json {
-                println!(
-                    "{}",
+            let rendered = if common.json {
+                format!(
+                    "{}\n",
                     serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?
-                );
+                )
             } else {
-                print_sigs(&out);
-            }
+                format_sigs(&out, common.budget_bytes, common.full)
+            };
+            write_stdout(&rendered)?;
             Ok(())
         }
-        Command::Annotations {
-            annotation,
-            root,
-            json,
-        } => {
-            let idx = load_workspace(&root)?;
+        Command::Annotations { annotation, common } => {
+            validate_root(&common.root)?;
+            let idx = load_workspace(&common.root, !common.no_jars, ParseMode::MetadataOnly)?;
             let out = find_annotations(&idx, &annotation);
-            if json {
-                println!(
-                    "{}",
+            let rendered = if common.json {
+                format!(
+                    "{}\n",
                     serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?
-                );
+                )
             } else {
-                print_annotations(&out);
-            }
+                format_annotations(&out, common.budget_bytes, common.full)
+            };
+            write_stdout(&rendered)?;
             Ok(())
         }
     }
@@ -663,8 +869,17 @@ fn run() -> Result<(), String> {
 fn main() -> ExitCode {
     match run() {
         Ok(()) => ExitCode::SUCCESS,
-        Err(msg) => {
-            eprintln!("cw: error: {msg}");
+        Err(RunError::Io(e)) if e.kind() == io::ErrorKind::BrokenPipe => ExitCode::SUCCESS,
+        Err(RunError::BadRoot(msg)) => {
+            let _ = writeln!(io::stderr(), "cw: error: {msg}");
+            ExitCode::from(2)
+        }
+        Err(RunError::Other(msg)) => {
+            let _ = writeln!(io::stderr(), "cw: error: {msg}");
+            ExitCode::FAILURE
+        }
+        Err(RunError::Io(e)) => {
+            let _ = writeln!(io::stderr(), "cw: error: {e}");
             ExitCode::FAILURE
         }
     }
@@ -673,7 +888,9 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::loader::should_skip_jar;
     use std::fs;
+    use std::path::Path;
     use std::process::Command as SysCommand;
     use std::thread;
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -688,7 +905,7 @@ mod tests {
         dir
     }
 
-    fn write_and_compile(root: &PathBuf, files: &[(&str, &str)]) {
+    fn write_and_compile(root: &Path, files: &[(&str, &str)]) {
         let mut java_paths = Vec::new();
         for (rel, content) in files {
             let p = root.join(rel);
@@ -706,6 +923,20 @@ mod tests {
             .status()
             .expect("javac must be available to compile test fixture");
         assert!(status.success(), "javac failed on test fixture");
+    }
+
+    #[test]
+    fn missing_root_returns_bad_root_error() {
+        let missing = std::env::temp_dir().join("cw-definitely-does-not-exist-xyz-999999");
+        assert!(matches!(validate_root(&missing), Err(RunError::BadRoot(_))));
+    }
+
+    #[test]
+    fn skips_sources_javadoc_and_gradle_wrapper_jars() {
+        assert!(should_skip_jar(Path::new("libs/foo-sources.jar")));
+        assert!(should_skip_jar(Path::new("libs/foo-javadoc.jar")));
+        assert!(should_skip_jar(Path::new("gradle/wrapper/gradle-wrapper.jar")));
+        assert!(!should_skip_jar(Path::new("libs/app.jar")));
     }
 
     #[test]
@@ -761,6 +992,7 @@ public abstract class AbstractOrderRepository implements OrderRepository {}
 @Service("pg-orders")
 @Table(name = "orders")
 public class PostgresOrderRepository extends AbstractOrderRepository {
+    private String tableName = "orders";
     @Override
     public void save(String id, long amount, String currency) {}
     public void save(String id) {}
@@ -796,7 +1028,7 @@ public class OrderController {
             ],
         );
 
-        let idx = load_workspace(&root).unwrap();
+        let idx = load_workspace(&root, true, ParseMode::Callers { method_name: "save" }).unwrap();
         assert_eq!(idx.parse_errors, 0);
         assert!(idx.classes.len() >= 8);
 
@@ -834,9 +1066,13 @@ public class OrderController {
             .iter()
             .any(|a| a.contains("pg-orders")));
 
-        // 5. Signatures include exact JVM descriptors
+        // 5. Signatures include both fields and methods with exact JVM descriptors
         let sig = find_sigs(&idx, "PostgresOrderRepository");
         assert_eq!(sig.classes.len(), 1);
+        assert!(sig.classes[0]
+            .fields
+            .iter()
+            .any(|f| f.name == "tableName" && f.descriptor == "Ljava/lang/String;"));
         assert!(sig.classes[0]
             .methods
             .iter()
@@ -845,6 +1081,15 @@ public class OrderController {
             .methods
             .iter()
             .any(|m| m.name == "save" && m.descriptor == "(Ljava/lang/String;)V"));
+        let sig_text = format_sigs(&sig, 4096, false);
+        assert!(
+            sig_text.contains("tableName : Ljava/lang/String;"),
+            "cw sig output missing field:\n{sig_text}"
+        );
+        assert!(
+            sig_text.contains("save(Ljava/lang/String;JLjava/lang/String;)V"),
+            "cw sig output missing method:\n{sig_text}"
+        );
 
         // 6. Annotations with constant-folded values (class + method arrays)
         let table_anns = find_annotations(&idx, "Table");
@@ -857,14 +1102,31 @@ public class OrderController {
         assert!(kafka_anns.hits[0].annotation.contains("orders.returned.v1"));
         assert_eq!(kafka_anns.hits[0].target_kind, "method");
 
-        // 7. Not stale right after compile
-        assert!(!sig.classes[0].stale);
+        // 7. Fresh right after compile
+        assert_eq!(sig.classes[0].staleness, Staleness::Fresh);
+
+        // 8. ParseMode::MetadataOnly skips bytecode calls while keeping impls, annotations, sigs
+        let meta_idx = load_workspace(&root, true, ParseMode::MetadataOnly).unwrap();
+        assert_eq!(meta_idx.parse_errors, 0);
+        for lc in &meta_idx.classes {
+            for m in &lc.class.methods {
+                assert!(
+                    m.calls.is_empty(),
+                    "MetadataOnly should skip Code parsing in {}.{}",
+                    lc.class.this_class,
+                    m.name
+                );
+            }
+        }
+        assert_eq!(find_impls(&meta_idx, "OrderRepository").implementations.len(), 1);
+        assert_eq!(find_annotations(&meta_idx, "Table").hits.len(), 1);
+        assert_eq!(find_sigs(&meta_idx, "PostgresOrderRepository").classes.len(), 1);
 
         let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
-    fn detects_stale_class_when_source_is_newer() {
+    fn detects_stale_and_unknown_class_staleness() {
         let root = make_temp_dir("stale");
         write_and_compile(
             &root,
@@ -883,16 +1145,27 @@ public class OrderController {
         )
         .unwrap();
 
-        let idx = load_workspace(&root).unwrap();
+        let idx = load_workspace(&root, true, ParseMode::MetadataOnly).unwrap();
         let sig = find_sigs(&idx, "Widget");
         assert_eq!(sig.classes.len(), 1);
-        assert!(sig.classes[0].stale, "expected Widget.class to be flagged stale");
+        assert_eq!(
+            sig.classes[0].staleness,
+            Staleness::Stale,
+            "expected Widget.class to be flagged stale"
+        );
+
+        // Delete source file -> staleness must be Unknown (not falsely Fresh)
+        fs::remove_file(&src_path).unwrap();
+        let idx_unknown = load_workspace(&root, true, ParseMode::MetadataOnly).unwrap();
+        let sig_unknown = find_sigs(&idx_unknown, "Widget");
+        assert_eq!(sig_unknown.classes.len(), 1);
+        assert_eq!(sig_unknown.classes[0].staleness, Staleness::Unknown);
 
         let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
-    fn loads_classes_from_jar_archive() {
+    fn loads_classes_from_jar_archive_and_respects_no_jars() {
         let root = make_temp_dir("jar");
         write_and_compile(
             &root,
@@ -917,16 +1190,35 @@ public class OrderController {
         // Remove loose .class files so only the JAR remains
         fs::remove_dir_all(root.join("classes")).unwrap();
 
-        let idx = load_workspace(&root).unwrap();
+        let idx = load_workspace(&root, true, ParseMode::MetadataOnly).unwrap();
         assert_eq!(idx.jar_files_scanned, 1);
         let sig = find_sigs(&idx, "com.example.JarHello");
         assert_eq!(sig.classes.len(), 1);
         assert!(sig.classes[0].location.contains("hello.jar!/"));
+        assert_eq!(sig.classes[0].staleness, Staleness::Unknown);
         assert!(sig.classes[0]
             .methods
             .iter()
             .any(|m| m.name == "ping" && m.descriptor == "(I)V"));
 
+        let no_jar_idx = load_workspace(&root, false, ParseMode::MetadataOnly).unwrap();
+        assert_eq!(no_jar_idx.jar_files_scanned, 0);
+        assert!(no_jar_idx.classes.is_empty());
+
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn budget_truncates_output_and_full_bypasses_cap() {
+        let lines: Vec<String> = (0..100)
+            .map(|i| format!("- item_{i:03} com.example.Service.handle(Ljava/lang/String;)V"))
+            .collect();
+        let truncated = assemble_budgeted("# header", &lines, "none", 300, false);
+        assert!(truncated.len() <= 300, "len was {}", truncated.len());
+        assert!(truncated.contains("truncated"));
+
+        let full = assemble_budgeted("# header", &lines, "none", 300, true);
+        assert!(full.contains("item_099"));
+        assert!(!full.contains("truncated"));
     }
 }

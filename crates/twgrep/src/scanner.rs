@@ -1,28 +1,57 @@
-use std::collections::HashSet;
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use aho_corasick::{AhoCorasickBuilder, MatchKind};
-use ignore::WalkBuilder;
+use ignore::{WalkBuilder, WalkState};
 
 use crate::slots::Hit;
 use crate::variants::{valid_boundaries, VariantPattern};
 
+pub const MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
+
 const ALLOWED_EXTS: &[&str] = &[
-    "java", "kt", "py", "ts", "tsx", "go", "rs", "sql", "yml", "yaml", "json",
+    "java", "kt", "kts", "py", "ts", "tsx", "js", "jsx", "go", "rs", "sql", "yml", "yaml", "json",
+    "jsonc", "toml", "sh",
 ];
 
-const SKIP_DIRS: &[&str] = &["target", "build", "node_modules", ".git", ".codegraph"];
+const SKIP_DIRS: &[&str] = &[
+    "target",
+    "build",
+    "node_modules",
+    ".git",
+    ".codegraph",
+    "dist",
+    ".next",
+    "vendor",
+    ".venv",
+    "coverage",
+    "__pycache__",
+];
 
+const SKIP_FILES: &[&str] = &[
+    "Cargo.lock",
+    "package-lock.json",
+    "pnpm-lock.yaml",
+    "yarn.lock",
+];
+
+#[derive(Debug)]
 pub struct ScanResult {
     pub hits: Vec<Hit>,
     pub files_scanned: usize,
+    pub skipped_files: usize,
     pub scan_ms: u64,
 }
 
 fn should_skip_dir(name: &str) -> bool {
     SKIP_DIRS.contains(&name)
+}
+
+fn should_skip_file(name: &str) -> bool {
+    SKIP_FILES.contains(&name)
 }
 
 fn is_allowed_file(path: &Path) -> bool {
@@ -32,29 +61,80 @@ fn is_allowed_file(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
-/// Scan `root` in a single pass across all configured extensions using `ignore` + `aho-corasick`.
+struct SharedTotals {
+    hits: Vec<Hit>,
+    files_scanned: usize,
+    skipped_files: usize,
+}
+
+struct WorkerState {
+    totals: Arc<Mutex<SharedTotals>>,
+    hits: Vec<Hit>,
+    files_scanned: usize,
+    skipped_files: usize,
+    masked: Vec<u8>,
+}
+
+impl Drop for WorkerState {
+    fn drop(&mut self) {
+        if let Ok(mut totals) = self.totals.lock() {
+            totals.hits.append(&mut self.hits);
+            totals.files_scanned += self.files_scanned;
+            totals.skipped_files += self.skipped_files;
+        }
+    }
+}
+
+/// Scan `root` in parallel across all configured extensions using `ignore` + `aho-corasick`.
 /// Comments are masked to spaces (preserving byte offsets and line numbers) before matching,
 /// while hit snippets are pulled from the original unmasked lines.
 pub fn scan_repo(root: &Path, patterns: &[VariantPattern]) -> Result<ScanResult, String> {
     let start = Instant::now();
 
+    if !root.exists() {
+        return Err(format!("root path does not exist: {}", root.display()));
+    }
+    if !root.is_dir() {
+        return Err(format!("root path is not a directory: {}", root.display()));
+    }
+
     if patterns.is_empty() {
         return Ok(ScanResult {
             hits: Vec::new(),
             files_scanned: 0,
+            skipped_files: 0,
             scan_ms: 0,
         });
     }
 
-    let raw_patterns: Vec<&str> = patterns.iter().map(|p| p.pattern.as_str()).collect();
-    let ac = AhoCorasickBuilder::new()
-        .match_kind(MatchKind::LeftmostLongest)
-        .build(&raw_patterns)
-        .map_err(|e| format!("failed to build aho-corasick automaton: {e}"))?;
+    // Deduplicate raw pattern strings so shared variants across features keep every owner.
+    let mut pattern_to_id: BTreeMap<&str, usize> = BTreeMap::new();
+    let mut raw_patterns: Vec<&str> = Vec::new();
+    let mut pattern_groups: Vec<Vec<VariantPattern>> = Vec::new();
+    for vp in patterns {
+        let id = *pattern_to_id.entry(vp.pattern.as_str()).or_insert_with(|| {
+            let next_id = raw_patterns.len();
+            raw_patterns.push(vp.pattern.as_str());
+            pattern_groups.push(Vec::new());
+            next_id
+        });
+        pattern_groups[id].push(vp.clone());
+    }
 
-    let mut hits = Vec::new();
-    let mut files_scanned = 0usize;
-    let mut masked = Vec::new();
+    // MatchKind::Standard is required for find_overlapping_iter.
+    let ac = Arc::new(
+        AhoCorasickBuilder::new()
+            .match_kind(MatchKind::Standard)
+            .build(&raw_patterns)
+            .map_err(|e| format!("failed to build aho-corasick automaton: {e}"))?,
+    );
+    let pattern_groups = Arc::new(pattern_groups);
+    let root_arc = Arc::new(root.to_path_buf());
+    let totals = Arc::new(Mutex::new(SharedTotals {
+        hits: Vec::new(),
+        files_scanned: 0,
+        skipped_files: 0,
+    }));
 
     let walker = WalkBuilder::new(root)
         .standard_filters(true)
@@ -69,89 +149,161 @@ pub fn scan_repo(root: &Path, patterns: &[VariantPattern]) -> Result<ScanResult,
             }
             true
         })
-        .build();
+        .build_parallel();
 
-    for entry in walker.flatten() {
-        if !entry.file_type().map(|ft| ft.is_file()).unwrap_or(false) {
-            continue;
-        }
-        let path = entry.path();
-        if !is_allowed_file(path) {
-            continue;
-        }
-
-        let content = match fs::read(path) {
-            Ok(bytes) => bytes,
-            Err(_) => continue,
+    walker.run(|| {
+        let ac = Arc::clone(&ac);
+        let pattern_groups = Arc::clone(&pattern_groups);
+        let root_arc = Arc::clone(&root_arc);
+        let mut state = WorkerState {
+            totals: Arc::clone(&totals),
+            hits: Vec::new(),
+            files_scanned: 0,
+            skipped_files: 0,
+            masked: Vec::new(),
         };
-        files_scanned += 1;
 
-        // Fast pre-check before copying/masking or splitting lines (masking only removes hits).
-        if ac.find(&content).is_none() {
-            continue;
-        }
-
-        let ext = path
-            .extension()
-            .and_then(|e| e.to_str())
-            .unwrap_or("");
-        let style = comment_style_for_ext(ext);
-        let search_buf: &[u8] = if style == CommentStyle::None {
-            &content
-        } else {
-            masked.clear();
-            masked.extend_from_slice(&content);
-            mask_comments(&mut masked, style);
-            if ac.find(&masked).is_none() {
-                continue;
+        Box::new(move |entry_res| {
+            let entry = match entry_res {
+                Ok(e) => e,
+                Err(_) => return WalkState::Continue,
+            };
+            if !entry.file_type().map(|ft| ft.is_file()).unwrap_or(false) {
+                return WalkState::Continue;
             }
-            &masked
-        };
+            let file_name = entry.file_name().to_str().unwrap_or("");
+            if should_skip_file(file_name) {
+                return WalkState::Continue;
+            }
+            let path = entry.path();
+            if !is_allowed_file(path) {
+                return WalkState::Continue;
+            }
 
-        let rel_path = path
-            .strip_prefix(root)
-            .unwrap_or(path)
-            .to_string_lossy()
-            .replace('\\', "/");
+            let meta = match entry.metadata() {
+                Ok(m) => m,
+                Err(_) => {
+                    state.skipped_files += 1;
+                    return WalkState::Continue;
+                }
+            };
+            if meta.len() > MAX_FILE_BYTES {
+                state.skipped_files += 1;
+                return WalkState::Continue;
+            }
 
-        for (idx, (raw_line, masked_line)) in content
-            .split(|&b| b == b'\n')
-            .zip(search_buf.split(|&b| b == b'\n'))
-            .enumerate()
-        {
-            let line_no = idx + 1;
-            let raw_trimmed = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
-            let masked_trimmed = masked_line.strip_suffix(b"\r").unwrap_or(masked_line);
-            let mut seen_feature_on_line: HashSet<&str> = HashSet::new();
+            let content = match fs::read(path) {
+                Ok(bytes) => bytes,
+                Err(_) => {
+                    state.skipped_files += 1;
+                    return WalkState::Continue;
+                }
+            };
+            state.files_scanned += 1;
 
-            for m in ac.find_iter(masked_trimmed) {
-                let vp = &patterns[m.pattern().as_usize()];
-                if !valid_boundaries(masked_trimmed, m.start(), m.end(), vp.kind) {
+            // Fast pre-check before copying/masking or splitting lines (masking only removes hits).
+            if ac.find(&content).is_none() {
+                return WalkState::Continue;
+            }
+
+            let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+            let style = comment_style_for_ext(ext);
+            let search_buf: &[u8] = if style == CommentStyle::None {
+                &content
+            } else {
+                state.masked.clear();
+                state.masked.extend_from_slice(&content);
+                mask_comments(&mut state.masked, style);
+                if ac.find(&state.masked).is_none() {
+                    return WalkState::Continue;
+                }
+                &state.masked
+            };
+
+            let rel_path = path
+                .strip_prefix(root_arc.as_path())
+                .unwrap_or(path)
+                .to_string_lossy()
+                .replace('\\', "/");
+
+            for (idx, (raw_line, masked_line)) in content
+                .split(|&b| b == b'\n')
+                .zip(search_buf.split(|&b| b == b'\n'))
+                .enumerate()
+            {
+                let line_no = idx + 1;
+                let raw_trimmed = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
+                let masked_trimmed = masked_line.strip_suffix(b"\r").unwrap_or(masked_line);
+                // Keep the longest valid boundary match per feature on each line.
+                let mut best_by_feature: BTreeMap<&str, (usize, usize, &VariantPattern)> =
+                    BTreeMap::new();
+
+                for m in ac.find_overlapping_iter(masked_trimmed) {
+                    let m_start = m.start();
+                    let m_end = m.end();
+                    let m_len = m_end - m_start;
+                    for vp in &pattern_groups[m.pattern().as_usize()] {
+                        if !valid_boundaries(masked_trimmed, m_start, m_end, vp.kind) {
+                            continue;
+                        }
+                        let replace = match best_by_feature.get(vp.feature.as_str()) {
+                            None => true,
+                            Some(&(prev_start, prev_end, _)) => {
+                                let prev_len = prev_end - prev_start;
+                                m_len > prev_len || (m_len == prev_len && m_start < prev_start)
+                            }
+                        };
+                        if replace {
+                            best_by_feature.insert(vp.feature.as_str(), (m_start, m_end, vp));
+                        }
+                    }
+                }
+
+                if best_by_feature.is_empty() {
                     continue;
                 }
-                if !seen_feature_on_line.insert(vp.feature.as_str()) {
-                    continue;
-                }
 
-                let matched_text =
-                    String::from_utf8_lossy(&raw_trimmed[m.start()..m.end()]).to_string();
                 let snippet = truncate_snippet(&String::from_utf8_lossy(raw_trimmed), 120);
+                let mut line_hits: Vec<(usize, &VariantPattern, usize)> = best_by_feature
+                    .into_values()
+                    .map(|(s, e, vp)| (s, vp, e))
+                    .collect();
+                line_hits.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.feature.cmp(&b.1.feature)));
 
-                hits.push(Hit {
-                    file: rel_path.clone(),
-                    line: line_no,
-                    feature: vp.feature.clone(),
-                    matched_text,
-                    pattern: vp.pattern.clone(),
-                    snippet,
-                });
+                for (m_start, vp, m_end) in line_hits {
+                    let matched_text =
+                        String::from_utf8_lossy(&raw_trimmed[m_start..m_end]).to_string();
+
+                    state.hits.push(Hit {
+                        file: rel_path.clone(),
+                        line: line_no,
+                        feature: vp.feature.clone(),
+                        matched_text,
+                        pattern: vp.pattern.clone(),
+                        snippet: snippet.clone(),
+                    });
+                }
             }
-        }
-    }
+
+            WalkState::Continue
+        })
+    });
+
+    let mut totals = totals
+        .lock()
+        .map_err(|_| "scanner mutex poisoned".to_string())?;
+    let mut hits = std::mem::take(&mut totals.hits);
+    hits.sort_by(|a, b| {
+        a.file
+            .cmp(&b.file)
+            .then_with(|| a.line.cmp(&b.line))
+            .then_with(|| a.feature.cmp(&b.feature))
+    });
 
     Ok(ScanResult {
         hits,
-        files_scanned,
+        files_scanned: totals.files_scanned,
+        skipped_files: totals.skipped_files,
         scan_ms: start.elapsed().as_millis() as u64,
     })
 }
@@ -194,7 +346,7 @@ fn comment_style_for_ext(ext: &str) -> CommentStyle {
             triple_double_escapes: true,
             rust_raw_and_lifetimes: false,
         }),
-        "kt" => CommentStyle::CStyle(CStyleOpts {
+        "kt" | "kts" => CommentStyle::CStyle(CStyleOpts {
             nested_block: true,
             single_quote: true,
             backtick: false,
@@ -203,7 +355,7 @@ fn comment_style_for_ext(ext: &str) -> CommentStyle {
             triple_double_escapes: false,
             rust_raw_and_lifetimes: false,
         }),
-        "ts" | "tsx" | "js" => CommentStyle::CStyle(CStyleOpts {
+        "ts" | "tsx" | "js" | "jsx" => CommentStyle::CStyle(CStyleOpts {
             nested_block: false,
             single_quote: true,
             backtick: true,
@@ -742,5 +894,146 @@ mod tests {
         assert!(out.contains("keep_return_order"));
         assert!(!out.contains("drop_return_order"));
         assert!(out.contains("FROM orders;"));
+    }
+
+    #[test]
+    fn allowed_exts_match_comment_masker() {
+        for &ext in ALLOWED_EXTS {
+            if ext == "json" {
+                assert_eq!(comment_style_for_ext(ext), CommentStyle::None);
+            } else {
+                assert_ne!(
+                    comment_style_for_ext(ext),
+                    CommentStyle::None,
+                    "extension `{ext}` should have a comment masker"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn overlapping_matches_keep_valid_boundary_and_shared_features() {
+        use crate::variants::PatternKind;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("twgrep-overlap-test-{nanos}"));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("orders.ts"),
+            "export const fooBarOrders = 1;\nexport const shared_token = 2;\n",
+        )
+        .unwrap();
+
+        // Longer pattern `fooBarOrders` fails boundary check on `fooBarOrdersX` only if extended;
+        // here `fooBarOrder` vs `fooBar` tests non-shadowing, and two features share `shared_token`.
+        fs::write(
+            dir.join("shadow.ts"),
+            "export const alphaBetaExtra = 1;\nexport const shared_token = 2;\n",
+        )
+        .unwrap();
+
+        let patterns = vec![
+            VariantPattern {
+                feature: "AlphaBeta".to_string(),
+                pattern: "alphaBeta".to_string(),
+                kind: PatternKind::PascalOrCamel,
+            },
+            VariantPattern {
+                feature: "AlphaBetaExtraLong".to_string(),
+                pattern: "alphaBetaExtra".to_string(),
+                kind: PatternKind::PascalOrCamel,
+            },
+            VariantPattern {
+                feature: "FeatOne".to_string(),
+                pattern: "shared_token".to_string(),
+                kind: PatternKind::Delimited,
+            },
+            VariantPattern {
+                feature: "FeatTwo".to_string(),
+                pattern: "shared_token".to_string(),
+                kind: PatternKind::Delimited,
+            },
+        ];
+
+        // Use a case where longer pattern fails boundary (`alphaBetaExtra` followed by `x`)
+        fs::write(
+            dir.join("shadow2.ts"),
+            "export const alphaBetaExtra_x = 1;\n",
+        )
+        .unwrap();
+        // Better: `alphaBeta` followed by `X` (valid) inside `alphaBetaXy` (invalid for `alphaBetaX`).
+        fs::write(
+            dir.join("shadow3.ts"),
+            "export const alphaBetaXy = 1;\n",
+        )
+        .unwrap();
+        let mut patterns2 = patterns;
+        patterns2.push(VariantPattern {
+            feature: "ShadowLong".to_string(),
+            pattern: "alphaBetaX".to_string(),
+            kind: PatternKind::PascalOrCamel,
+        });
+
+        let res = scan_repo(&dir, &patterns2).unwrap();
+        let shadow3_feats: Vec<&str> = res
+            .hits
+            .iter()
+            .filter(|h| h.file == "shadow3.ts")
+            .map(|h| h.feature.as_str())
+            .collect();
+        assert_eq!(shadow3_feats, vec!["AlphaBeta"]);
+
+        let shared_feats: Vec<&str> = res
+            .hits
+            .iter()
+            .filter(|h| h.file == "orders.ts" && h.line == 2)
+            .map(|h| h.feature.as_str())
+            .collect();
+        assert_eq!(shared_feats, vec!["FeatOne", "FeatTwo"]);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn skips_oversized_files_and_lockfiles_and_noise_dirs() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("twgrep-skip-test-{nanos}"));
+        fs::create_dir_all(dir.join("dist")).unwrap();
+        fs::create_dir_all(dir.join(".next")).unwrap();
+        fs::create_dir_all(dir.join("vendor")).unwrap();
+        fs::create_dir_all(dir.join(".venv")).unwrap();
+        fs::create_dir_all(dir.join("coverage")).unwrap();
+        fs::create_dir_all(dir.join("__pycache__")).unwrap();
+
+        fs::write(dir.join("good.js"), "function createOrder() {}\n").unwrap();
+        fs::write(dir.join("package-lock.json"), "{\"createOrder\": 1}\n").unwrap();
+        fs::write(dir.join("dist/bundle.js"), "function createOrder() {}\n").unwrap();
+        fs::write(dir.join(".next/app.js"), "function createOrder() {}\n").unwrap();
+        fs::write(dir.join("vendor/lib.go"), "func createOrder() {}\n").unwrap();
+        fs::write(dir.join(".venv/mod.py"), "def createOrder(): pass\n").unwrap();
+        fs::write(dir.join("coverage/lcov.js"), "function createOrder() {}\n").unwrap();
+        fs::write(dir.join("__pycache__/a.py"), "def createOrder(): pass\n").unwrap();
+
+        // Create an oversized file (> MAX_FILE_BYTES)
+        let big = "x".repeat((MAX_FILE_BYTES as usize) + 16);
+        fs::write(dir.join("huge.js"), big).unwrap();
+
+        let patterns = crate::variants::expand_feature("CreateOrder");
+        let res = scan_repo(&dir, &patterns).unwrap();
+        assert_eq!(res.files_scanned, 1);
+        assert_eq!(res.skipped_files, 1);
+        assert_eq!(res.hits.len(), 1);
+        assert_eq!(res.hits[0].file, "good.js");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

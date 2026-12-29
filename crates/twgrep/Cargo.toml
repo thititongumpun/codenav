@@ -2,6 +2,7 @@
 name = "twgrep"
 version = "0.1.0"
 edition = "2021"
+license = "MIT"
 description = "TwinGrep: polyglot feature-parity diff across code and configs"
 
 [dependencies]

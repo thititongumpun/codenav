@@ -2,7 +2,9 @@ mod scanner;
 mod slots;
 mod variants;
 
-use std::path::PathBuf;
+use std::collections::BTreeSet;
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
@@ -11,6 +13,30 @@ use serde::Serialize;
 use crate::scanner::scan_repo;
 use crate::slots::{build_slots, Slot};
 use crate::variants::{expand_feature, VariantPattern};
+
+const DEFAULT_BUDGET_BYTES: usize = 4096;
+
+#[derive(Debug, PartialEq, Eq)]
+struct AppError {
+    code: u8,
+    message: String,
+}
+
+impl AppError {
+    fn usage(message: impl Into<String>) -> Self {
+        Self {
+            code: 2,
+            message: message.into(),
+        }
+    }
+
+    fn runtime(message: impl Into<String>) -> Self {
+        Self {
+            code: 1,
+            message: message.into(),
+        }
+    }
+}
 
 #[derive(Parser)]
 #[command(
@@ -39,6 +65,12 @@ enum Command {
         /// Emit structured JSON instead of markdown
         #[arg(long)]
         json: bool,
+        /// Max output bytes for markdown output (ignored with --json or --full)
+        #[arg(long = "budget-bytes", default_value_t = DEFAULT_BUDGET_BYTES)]
+        budget_bytes: usize,
+        /// Disable byte-budget truncation
+        #[arg(long)]
+        full: bool,
     },
     /// Show detailed file:line evidence and snippets for a specific slot
     Show {
@@ -56,6 +88,12 @@ enum Command {
         /// Emit structured JSON instead of markdown
         #[arg(long)]
         json: bool,
+        /// Max output bytes for markdown output (ignored with --json or --full)
+        #[arg(long = "budget-bytes", default_value_t = DEFAULT_BUDGET_BYTES)]
+        budget_bytes: usize,
+        /// Disable byte-budget truncation
+        #[arg(long)]
+        full: bool,
     },
 }
 
@@ -66,19 +104,97 @@ struct CompareOutput {
     target: String,
     scan_ms: u64,
     files_scanned: usize,
+    skipped_files: usize,
     total_hits: usize,
     consensus_slots: Vec<Slot>,
-    missing_slots: Vec<Slot>,
+    missing_slot_ids: Vec<String>,
     other_slots: Vec<Slot>,
 }
 
+fn validate_root(root: &Path) -> Result<(), AppError> {
+    if !root.exists() {
+        return Err(AppError::usage(format!(
+            "root path does not exist: {}",
+            root.display()
+        )));
+    }
+    if !root.is_dir() {
+        return Err(AppError::usage(format!(
+            "root path is not a directory: {}",
+            root.display()
+        )));
+    }
+    Ok(())
+}
+
+fn validate_and_collect_patterns(
+    refs: &[String],
+    target: &str,
+    min_refs: usize,
+) -> Result<Vec<VariantPattern>, AppError> {
+    let mut seen: BTreeSet<&str> = BTreeSet::new();
+    let mut all = Vec::new();
+
+    for r in refs {
+        if r.trim().is_empty() {
+            return Err(AppError::usage("reference feature name cannot be empty"));
+        }
+        if !seen.insert(r.as_str()) {
+            return Err(AppError::usage(format!(
+                "duplicate reference feature `{r}` (references must be distinct)"
+            )));
+        }
+        let vars = expand_feature(r);
+        if vars.is_empty() {
+            return Err(AppError::usage(format!(
+                "reference feature `{r}` produced 0 searchable variants (needs >=4 ASCII alphanumeric characters)"
+            )));
+        }
+        all.extend(vars);
+    }
+
+    if seen.len() < min_refs {
+        return Err(AppError::usage(format!(
+            "at least {min_refs} distinct reference features are required"
+        )));
+    }
+
+    if target.trim().is_empty() {
+        return Err(AppError::usage("target feature name cannot be empty"));
+    }
+    if seen.contains(target) {
+        return Err(AppError::usage(format!(
+            "target feature `{target}` cannot match a reference feature"
+        )));
+    }
+
+    let target_vars = expand_feature(target);
+    if target_vars.is_empty() {
+        return Err(AppError::usage(format!(
+            "target feature `{target}` produced 0 searchable variants (needs >=4 ASCII alphanumeric characters)"
+        )));
+    }
+    all.extend(target_vars);
+
+    // Dedup exact (pattern, feature) pairs, longest first
+    all.sort_by(|a, b| {
+        b.pattern
+            .len()
+            .cmp(&a.pattern.len())
+            .then_with(|| a.pattern.cmp(&b.pattern))
+            .then_with(|| a.feature.cmp(&b.feature))
+    });
+    all.dedup_by(|a, b| a.pattern == b.pattern && a.feature == b.feature);
+    Ok(all)
+}
+
+#[cfg(test)]
 fn collect_patterns(refs: &[String], target: &str) -> Vec<VariantPattern> {
     let mut all = Vec::new();
     for r in refs {
         all.extend(expand_feature(r));
     }
     all.extend(expand_feature(target));
-    // Dedup exact (pattern, feature) pairs, longest first
     all.sort_by(|a, b| {
         b.pattern
             .len()
@@ -112,84 +228,181 @@ fn format_cell(slot: &Slot, feature: &str, is_target: bool) -> String {
     }
 }
 
-fn print_compare_markdown(out: &CompareOutput) {
-    println!(
-        "# TwinGrep Parity: {} vs `{}`",
-        out.refs.join(", "),
-        out.target
+fn truncate_to_budget(out: &mut String, budget_bytes: usize) {
+    if out.len() <= budget_bytes {
+        return;
+    }
+    let suffix = "\n... (truncated)\n";
+    let target = budget_bytes.saturating_sub(suffix.len());
+    let mut end = target.min(out.len());
+    while end > 0 && !out.is_char_boundary(end) {
+        end -= 1;
+    }
+    out.truncate(end);
+    if out.len() + suffix.len() <= budget_bytes {
+        out.push_str(suffix);
+    }
+}
+
+fn assemble_budgeted(
+    header: &str,
+    lines: &[String],
+    tail: Option<&str>,
+    budget_bytes: usize,
+    full: bool,
+    item_label: &str,
+) -> String {
+    let mut rendered = String::from(header);
+    for line in lines {
+        rendered.push_str(line);
+        rendered.push('\n');
+    }
+    if let Some(t) = tail {
+        rendered.push_str(t);
+    }
+    if full || rendered.len() <= budget_bytes {
+        return rendered;
+    }
+
+    let footer_reserve = 96usize;
+    let limit = budget_bytes.saturating_sub(footer_reserve);
+    let mut out = String::from(header);
+    let mut shown = 0usize;
+    for line in lines {
+        if out.len() + line.len() + 1 > limit {
+            break;
+        }
+        out.push_str(line);
+        out.push('\n');
+        shown += 1;
+    }
+
+    let footer = format!(
+        "\n... truncated ({}/{} {}; {}B budget, pass --full)\n",
+        shown,
+        lines.len(),
+        item_label,
+        budget_bytes
     );
-    println!(
-        "Scanned {} files in {}ms | {} hits | {} consensus slots | {} missing evidence",
+    if out.len() + footer.len() <= budget_bytes {
+        out.push_str(&footer);
+    } else {
+        truncate_to_budget(&mut out, budget_bytes);
+    }
+    out
+}
+
+fn format_compare_markdown(out: &CompareOutput, budget_bytes: usize, full: bool) -> String {
+    let skipped_note = if out.skipped_files > 0 {
+        format!(" ({} skipped)", out.skipped_files)
+    } else {
+        String::new()
+    };
+    let header = format!(
+        "# TwinGrep Parity: {} vs `{}`\nScanned {} files in {}ms{} | {} hits | {} consensus slots | {} missing evidence\n\n",
+        out.refs.join(", "),
+        out.target,
         out.files_scanned,
         out.scan_ms,
+        skipped_note,
         out.total_hits,
         out.consensus_slots.len(),
-        out.missing_slots.len()
+        out.missing_slot_ids.len()
     );
-    println!();
 
     if out.consensus_slots.is_empty() {
-        println!("No consensus slots found (appearing in >=2 reference features).");
+        let mut msg = header;
+        msg.push_str("No consensus slots found (appearing in >=2 reference features).\n");
         if !out.other_slots.is_empty() {
-            println!("Non-consensus slots observed: {}", out.other_slots.len());
+            msg.push_str(&format!(
+                "Non-consensus slots observed: {}\n",
+                out.other_slots.len()
+            ));
         }
-        return;
+        if !full && msg.len() > budget_bytes {
+            truncate_to_budget(&mut msg, budget_bytes);
+        }
+        return msg;
     }
 
     // Markdown parity table
-    let mut header = vec!["Slot".to_string(), "Layer".to_string()];
-    header.extend(out.refs.iter().cloned());
-    header.push(format!("{} (target)", out.target));
-    println!("| {} |", header.join(" | "));
-    println!(
-        "|{}|",
-        header.iter().map(|_| "---").collect::<Vec<_>>().join("|")
+    let mut table_header = vec!["Slot".to_string(), "Layer".to_string()];
+    table_header.extend(out.refs.iter().cloned());
+    table_header.push(format!("{} (target)", out.target));
+    let header_block = format!(
+        "{header}| {} |\n|{}|\n",
+        table_header.join(" | "),
+        table_header
+            .iter()
+            .map(|_| "---")
+            .collect::<Vec<_>>()
+            .join("|")
     );
 
+    let mut body_lines: Vec<String> = Vec::new();
     for slot in &out.consensus_slots {
         let mut row = vec![format!("`{}`", slot.id), slot.layer.clone()];
         for r in &out.refs {
             row.push(format_cell(slot, r, false));
         }
         row.push(format_cell(slot, &out.target, true));
-        println!("| {} |", row.join(" | "));
+        body_lines.push(format!("| {} |", row.join(" | ")));
     }
 
-    println!();
-    if out.missing_slots.is_empty() {
-        println!("No missing-evidence slots for `{}` across consensus pattern.", out.target);
+    let missing_id_set: BTreeSet<&str> =
+        out.missing_slot_ids.iter().map(String::as_str).collect();
+    let missing_slots: Vec<&Slot> = out
+        .consensus_slots
+        .iter()
+        .filter(|s| missing_id_set.contains(s.id.as_str()))
+        .collect();
+
+    body_lines.push(String::new());
+    if missing_slots.is_empty() {
+        body_lines.push(format!(
+            "No missing-evidence slots for `{}` across consensus pattern.",
+            out.target
+        ));
     } else {
-        println!(
-            "## Missing Evidence Summary (NOT confirmed bugs — verify each slot)"
-        );
-        for slot in &out.missing_slots {
+        body_lines.push("## Missing Evidence Summary (NOT confirmed bugs — verify each slot)".to_string());
+        for slot in missing_slots {
             let refs_str = slot
                 .reference_examples
                 .iter()
                 .map(|ex| format!("{} (`{}:{}`)", ex.feature, ex.file, ex.line))
                 .collect::<Vec<_>>()
                 .join(", ");
-            println!(
+            body_lines.push(format!(
                 "- `?` **`{}`** [{}]: seen in {}/{} refs — inspect {}",
                 slot.id,
                 slot.layer,
                 slot.ref_count,
                 out.refs.len(),
                 refs_str
-            );
+            ));
         }
     }
 
-    if !out.other_slots.is_empty() {
-        println!();
-        println!(
-            "_+{} non-consensus slot(s) omitted (pass `--json` to inspect)._",
+    let tail = if !out.other_slots.is_empty() {
+        Some(format!(
+            "\n_+{} non-consensus slot(s) omitted (pass `--json` to inspect)._\n",
             out.other_slots.len()
-        );
-    }
+        ))
+    } else {
+        None
+    };
+
+    assemble_budgeted(
+        &header_block,
+        &body_lines,
+        tail.as_deref(),
+        budget_bytes,
+        full,
+        "lines",
+    )
 }
 
-fn find_slot<'a>(slots: &'a [Slot], query: &str) -> Result<&'a Slot, String> {
+fn find_slot<'a>(slots: &'a [Slot], query: &str) -> Result<&'a Slot, AppError> {
     if let Some(s) = slots.iter().find(|s| s.id == query || s.normalized_path == query) {
         return Ok(s);
     }
@@ -199,18 +412,26 @@ fn find_slot<'a>(slots: &'a [Slot], query: &str) -> Result<&'a Slot, String> {
         .collect();
     match matches.len() {
         1 => Ok(matches[0]),
-        0 => Err(format!("slot `{query}` not found")),
-        _ => Err(format!(
+        0 => Err(AppError::runtime(format!("slot `{query}` not found"))),
+        _ => Err(AppError::runtime(format!(
             "slot `{query}` is ambiguous; matches: {}",
             matches.iter().map(|s| s.id.as_str()).collect::<Vec<_>>().join(", ")
-        )),
+        ))),
     }
 }
 
-fn print_slot_markdown(slot: &Slot, refs: &[String], target: &str, scan_ms: u64) {
-    println!("# Slot `{}` [{}]", slot.id, slot.layer);
-    println!(
-        "Path: `{}` | Status: `{}` | Consensus: {} ({}/{}) | {}ms",
+fn format_slot_markdown(
+    slot: &Slot,
+    refs: &[String],
+    target: &str,
+    scan_ms: u64,
+    budget_bytes: usize,
+    full: bool,
+) -> String {
+    let header = format!(
+        "# Slot `{}` [{}]\nPath: `{}` | Status: `{}` | Consensus: {} ({}/{}) | {}ms\n\n",
+        slot.id,
+        slot.layer,
         slot.normalized_path,
         slot.status,
         slot.is_consensus,
@@ -218,8 +439,8 @@ fn print_slot_markdown(slot: &Slot, refs: &[String], target: &str, scan_ms: u64)
         refs.len(),
         scan_ms
     );
-    println!();
 
+    let mut lines: Vec<String> = Vec::new();
     for feat in refs.iter().chain(std::iter::once(&target.to_string())) {
         let label = if feat == target {
             format!("{feat} (target)")
@@ -228,36 +449,49 @@ fn print_slot_markdown(slot: &Slot, refs: &[String], target: &str, scan_ms: u64)
         };
         match slot.evidence.get(feat) {
             Some(hits) if !hits.is_empty() => {
-                println!("## {label} — ✓ ({} hit(s))", hits.len());
+                lines.push(format!("## {label} — ✓ ({} hit(s))", hits.len()));
                 for hit in hits.iter().take(10) {
-                    println!(
+                    lines.push(format!(
                         "- `{}:{}` (`{}`): `{}`",
                         hit.file, hit.line, hit.matched_text, hit.snippet
-                    );
+                    ));
                 }
                 if hits.len() > 10 {
-                    println!("- _... and {} more hit(s)_", hits.len() - 10);
+                    lines.push(format!("- _... and {} more hit(s)_", hits.len() - 10));
                 }
             }
             _ => {
-                println!("## {label} — ? (no matching evidence)");
+                lines.push(format!("## {label} — ? (no matching evidence)"));
             }
         }
-        println!();
+        lines.push(String::new());
+    }
+
+    assemble_budgeted(&header, &lines, None, budget_bytes, full, "lines")
+}
+
+fn write_stdout(text: &str) -> Result<(), AppError> {
+    let mut out = io::stdout().lock();
+    match out.write_all(text.as_bytes()).and_then(|()| out.flush()) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::BrokenPipe => Ok(()),
+        Err(e) => Err(AppError::runtime(format!("failed to write stdout: {e}"))),
     }
 }
 
-fn run() -> Result<(), String> {
-    let cli = Cli::parse();
+fn run_cli(cli: Cli) -> Result<String, AppError> {
     match cli.command {
         Command::Compare {
             refs,
             target,
             root,
             json,
+            budget_bytes,
+            full,
         } => {
-            let patterns = collect_patterns(&refs, &target);
-            let scan = scan_repo(&root, &patterns)?;
+            validate_root(&root)?;
+            let patterns = validate_and_collect_patterns(&refs, &target, 2)?;
+            let scan = scan_repo(&root, &patterns).map_err(AppError::runtime)?;
             let total_hits = scan.hits.len();
             let all_slots = build_slots(scan.hits, &refs, &target, &patterns);
 
@@ -266,10 +500,10 @@ fn run() -> Result<(), String> {
                 .filter(|s| s.is_consensus)
                 .cloned()
                 .collect();
-            let missing_slots: Vec<Slot> = consensus_slots
+            let missing_slot_ids: Vec<String> = consensus_slots
                 .iter()
                 .filter(|s| !s.target_present)
-                .cloned()
+                .map(|s| s.id.clone())
                 .collect();
             let other_slots: Vec<Slot> = all_slots
                 .into_iter()
@@ -282,21 +516,21 @@ fn run() -> Result<(), String> {
                 target,
                 scan_ms: scan.scan_ms,
                 files_scanned: scan.files_scanned,
+                skipped_files: scan.skipped_files,
                 total_hits,
                 consensus_slots,
-                missing_slots,
+                missing_slot_ids,
                 other_slots,
             };
 
             if json {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?
-                );
+                let mut rendered =
+                    serde_json::to_string_pretty(&out).map_err(|e| AppError::runtime(e.to_string()))?;
+                rendered.push('\n');
+                Ok(rendered)
             } else {
-                print_compare_markdown(&out);
+                Ok(format_compare_markdown(&out, budget_bytes, full))
             }
-            Ok(())
         }
         Command::Show {
             slot_id,
@@ -304,9 +538,12 @@ fn run() -> Result<(), String> {
             target,
             root,
             json,
+            budget_bytes,
+            full,
         } => {
-            let patterns = collect_patterns(&refs, &target);
-            let scan = scan_repo(&root, &patterns)?;
+            validate_root(&root)?;
+            let patterns = validate_and_collect_patterns(&refs, &target, 1)?;
+            let scan = scan_repo(&root, &patterns).map_err(AppError::runtime)?;
             let all_slots = build_slots(scan.hits, &refs, &target, &patterns);
             let slot = find_slot(&all_slots, &slot_id)?;
 
@@ -314,30 +551,43 @@ fn run() -> Result<(), String> {
                 #[derive(Serialize)]
                 struct ShowOut<'a> {
                     scan_ms: u64,
+                    skipped_files: usize,
                     slot: &'a Slot,
                 }
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&ShowOut {
-                        scan_ms: scan.scan_ms,
-                        slot
-                    })
-                    .map_err(|e| e.to_string())?
-                );
+                let mut rendered = serde_json::to_string_pretty(&ShowOut {
+                    scan_ms: scan.scan_ms,
+                    skipped_files: scan.skipped_files,
+                    slot,
+                })
+                .map_err(|e| AppError::runtime(e.to_string()))?;
+                rendered.push('\n');
+                Ok(rendered)
             } else {
-                print_slot_markdown(slot, &refs, &target, scan.scan_ms);
+                Ok(format_slot_markdown(
+                    slot,
+                    &refs,
+                    &target,
+                    scan.scan_ms,
+                    budget_bytes,
+                    full,
+                ))
             }
-            Ok(())
         }
     }
+}
+
+fn run() -> Result<(), AppError> {
+    let cli = Cli::parse();
+    let rendered = run_cli(cli)?;
+    write_stdout(&rendered)
 }
 
 fn main() -> ExitCode {
     match run() {
         Ok(()) => ExitCode::SUCCESS,
-        Err(msg) => {
-            eprintln!("twgrep: error: {msg}");
-            ExitCode::FAILURE
+        Err(err) => {
+            let _ = writeln!(io::stderr().lock(), "twgrep: error: {}", err.message);
+            ExitCode::from(err.code)
         }
     }
 }
@@ -544,5 +794,157 @@ mod tests {
         assert!(format_cell(kt, &target, true).starts_with('✓'));
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn missing_root_returns_exit_code_2() {
+        let missing = std::env::temp_dir().join("twgrep-does-not-exist-999999999");
+        let err = validate_root(&missing).unwrap_err();
+        assert_eq!(err.code, 2);
+        assert!(err.message.contains("does not exist"));
+
+        let scan_err = scan_repo(&missing, &[]).unwrap_err();
+        assert!(scan_err.contains("does not exist"));
+    }
+
+    #[test]
+    fn rejects_duplicate_refs_matching_target_and_zero_variant_features() {
+        let dup = vec!["ReturnOrder".to_string(), "ReturnOrder".to_string()];
+        let err = validate_and_collect_patterns(&dup, "CreateOrder", 2).unwrap_err();
+        assert_eq!(err.code, 2);
+        assert!(err.message.contains("duplicate"));
+
+        let refs = vec!["CreateOrder".to_string(), "CancelOrder".to_string()];
+        let err_target = validate_and_collect_patterns(&refs, "CancelOrder", 2).unwrap_err();
+        assert_eq!(err_target.code, 2);
+        assert!(err_target.message.contains("target feature"));
+
+        let unicode_refs = vec!["ทดสอบ".to_string(), "CancelOrder".to_string()];
+        let err_unicode =
+            validate_and_collect_patterns(&unicode_refs, "ReturnOrder", 2).unwrap_err();
+        assert_eq!(err_unicode.code, 2);
+        assert!(err_unicode.message.contains("0 searchable variants"));
+
+        let err_empty_target = validate_and_collect_patterns(&refs, "   ", 2).unwrap_err();
+        assert_eq!(err_empty_target.code, 2);
+    }
+
+    #[test]
+    fn scans_and_masks_js_toml_and_sh_end_to_end() {
+        let root = make_temp_repo("extra-exts");
+        write_fixture_file(
+            &root,
+            "apps/web/orders.js",
+            "export function createOrder() {}\nexport function cancelOrder() {}\n// returnOrder\n",
+        );
+        write_fixture_file(
+            &root,
+            "config/orders.toml",
+            "a = \"create_order\"\nb = \"cancel_order\"\n# return_order\n",
+        );
+        write_fixture_file(
+            &root,
+            "scripts/orders.sh",
+            "echo create_order cancel_order # return_order\n",
+        );
+
+        let refs = vec!["CreateOrder".to_string(), "CancelOrder".to_string()];
+        let target = "ReturnOrder".to_string();
+        let patterns = validate_and_collect_patterns(&refs, &target, 2).unwrap();
+        let scan = scan_repo(&root, &patterns).unwrap();
+        assert_eq!(scan.files_scanned, 3);
+        let slots = build_slots(scan.hits, &refs, &target, &patterns);
+
+        let by_id = |id: &str| slots.iter().find(|s| s.id == id).unwrap();
+        let js = by_id("web/orders.js");
+        assert!(js.is_consensus && !js.target_present);
+        assert_eq!(js.layer, "web");
+
+        let toml = by_id("config/orders.toml");
+        assert!(toml.is_consensus && !toml.target_present);
+        assert_eq!(toml.layer, "config");
+
+        let sh = by_id("scripts/orders.sh");
+        assert!(sh.is_consensus && !sh.target_present);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn budget_bytes_truncates_cleanly_and_full_disables_cap() {
+        let mut consensus_slots = Vec::new();
+        let mut missing_slot_ids = Vec::new();
+        for i in 0..40 {
+            let id = format!("svc-{i}/VeryLongOrderHandlerName_{i}.java");
+            missing_slot_ids.push(id.clone());
+            consensus_slots.push(Slot {
+                id: id.clone(),
+                normalized_path: format!("services/{id}"),
+                layer: "api".to_string(),
+                ref_count: 2,
+                is_consensus: true,
+                target_present: false,
+                status: "missing_evidence".to_string(),
+                evidence: std::collections::BTreeMap::new(),
+                reference_examples: Vec::new(),
+            });
+        }
+        let out = CompareOutput {
+            root: ".".to_string(),
+            refs: vec!["CreateOrder".to_string(), "CancelOrder".to_string()],
+            target: "ReturnOrder".to_string(),
+            scan_ms: 12,
+            files_scanned: 40,
+            skipped_files: 2,
+            total_hits: 80,
+            consensus_slots,
+            missing_slot_ids,
+            other_slots: Vec::new(),
+        };
+
+        let full_md = format_compare_markdown(&out, 400, true);
+        assert!(full_md.len() > 400);
+        assert!(full_md.contains("(2 skipped)"));
+        assert!(!full_md.contains("pass --full"));
+
+        let capped_md = format_compare_markdown(&out, 400, false);
+        assert!(capped_md.len() <= 400, "len={} > 400", capped_md.len());
+        assert!(capped_md.contains("truncated"));
+        assert!(capped_md.contains("pass --full"));
+
+        // Verify tiny budgets also never exceed limit or split UTF-8
+        let tiny_md = format_compare_markdown(&out, 50, false);
+        assert!(tiny_md.len() <= 50, "len={} > 50", tiny_md.len());
+    }
+
+    #[test]
+    fn json_output_omits_duplicate_missing_slot_objects() {
+        let out = CompareOutput {
+            root: ".".to_string(),
+            refs: vec!["CreateOrder".to_string(), "CancelOrder".to_string()],
+            target: "ReturnOrder".to_string(),
+            scan_ms: 5,
+            files_scanned: 1,
+            skipped_files: 0,
+            total_hits: 2,
+            consensus_slots: vec![Slot {
+                id: "svc/Order.java".to_string(),
+                normalized_path: "svc/Order.java".to_string(),
+                layer: "code".to_string(),
+                ref_count: 2,
+                is_consensus: true,
+                target_present: false,
+                status: "missing_evidence".to_string(),
+                evidence: std::collections::BTreeMap::new(),
+                reference_examples: Vec::new(),
+            }],
+            missing_slot_ids: vec!["svc/Order.java".to_string()],
+            other_slots: Vec::new(),
+        };
+
+        let val: serde_json::Value = serde_json::to_value(&out).unwrap();
+        assert!(val.get("missing_slots").is_none());
+        assert_eq!(val["missing_slot_ids"], serde_json::json!(["svc/Order.java"]));
+        assert_eq!(val["skipped_files"], serde_json::json!(0));
     }
 }

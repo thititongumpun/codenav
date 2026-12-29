@@ -74,7 +74,7 @@
       "schema_measurement_method": "no MCP server (library/terminal-agent repo map)",
       "runnable_locally": false,
       "command_path_or_cmd": null,
-      "notes": "Repo Map pioneer (tree-sitter tag extraction + PageRank graph ranking). Not installed in bench/.tools/ because it is a full AI pair-programming CLI rather than a standalone code-nav binary; could be imported as a Python module if needed."
+      "notes": "Repo Map pioneer (tree-sitter tag extraction + PageRank graph ranking). Not installed in benchmarks/.tools/ because it is a full AI pair-programming CLI rather than a standalone code-nav binary; could be imported as a Python module if needed."
     },
     {
       "name": "serena",
@@ -121,7 +121,7 @@
       "cli_skill_tokens": 150,
       "schema_measurement_method": "cli-only (zero MCP tax; optional ~150-token skill hint)",
       "runnable_locally": true,
-      "command_path_or_cmd": "<repo>/bench/.tools/ast-grep/ast-grep",
+      "command_path_or_cmd": "<repo>/benchmarks/.tools/ast-grep/ast-grep",
       "notes": "Installed glibc x86_64 release binary (musl zip failed to execute on Ubuntu 26.04). Also includes companion sg binary in the same directory."
     },
     {
@@ -168,7 +168,7 @@
       "schema_measurement_method": "source-estimated from compactified Tool() blocks in src/jcodemunch_mcp/server.py (list_tools spans 234,895 B raw Python; compactified: all 91 ≈ 123,319 B, STANDARD 78 ≈ 105,883 B, CORE 17 ≈ 26,558 B)",
       "runnable_locally": false,
       "command_path_or_cmd": null,
-      "notes": "GitHub API reports license NOASSERTION (dual-use: free non-commercial, paid commercial license). 81 languages via tree-sitter; requires indexing (index_repo/index_folder). Ships profile tiers (_TOOL_TIER_CORE=17, _TOOL_TIER_STANDARD=78, full=91) to manage massive MCP schema tax. Also contains a CLI entry point in package. Not installed locally to keep bench lightweight and avoid dual-use commercial constraints."
+      "notes": "GitHub API reports license NOASSERTION (dual-use: free non-commercial, paid commercial license). 81 languages via tree-sitter; requires indexing (index_repo/index_folder). Ships profile tiers (_TOOL_TIER_CORE=17, _TOOL_TIER_STANDARD=78, full=91) to manage massive MCP schema tax. Also contains a CLI entry point in package. Not installed locally to keep benchmarks lightweight and avoid dual-use commercial constraints."
     },
     {
       "name": "probe",
@@ -186,7 +186,7 @@
       "cli_skill_tokens": 150,
       "schema_measurement_method": "cli-only for Rust binary (probe --mcp is unsupported; MCP wrapper lives in npm @probelabs/probe v0.6.0-rc332)",
       "runnable_locally": true,
-      "command_path_or_cmd": "<repo>/bench/.tools/probe/probe-v0.6.0-rc356-x86_64-unknown-linux-musl/probe",
+      "command_path_or_cmd": "<repo>/benchmarks/.tools/probe/probe-v0.6.0-rc356-x86_64-unknown-linux-musl/probe",
       "notes": "Static musl binary verified via --version (probe-code 0.6.0). Supports search, extract, symbols, query (AST), grep, lsp (optional daemon), benchmark. Default search requires no index and no JVM."
     },
     {
@@ -208,7 +208,7 @@
       "cli_skill_compact_hint_tokens": 150,
       "schema_measurement_method": "live JSON-RPC tools/list via tilth --mcp (6 tools: tilth_search, tilth_read, tilth_list, tilth_deps, tilth_grok, tilth_diff = 10,241 B; 0 B instructions). CLI mode has 0 MCP schema tokens; bundled skills/SKILL.md = 8,164 B (~2,036 tok) if loaded in full.",
       "runnable_locally": true,
-      "command_path_or_cmd": "<repo>/bench/.tools/tilth/tilth",
+      "command_path_or_cmd": "<repo>/benchmarks/.tools/tilth/tilth",
       "notes": "Static musl binary verified via --version (tilth 0.18.0) and live --mcp handshake. 17 languages; supports grok (def+doc+callees+callers+siblings+tests), diff (function-level), overview, and smart outline reads. Zero index and zero JVM required."
     },
     {

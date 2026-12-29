@@ -24,6 +24,17 @@ pub struct ConstEntry {
     pub lang: Lang,
 }
 
+#[derive(Debug, Clone)]
+struct PendingConcat {
+    name: String,
+    qualified: Option<String>,
+    base_ref: String,
+    suffix: String,
+    file: String,
+    line: usize,
+    lang: Lang,
+}
+
 /// 1-hop configuration & constant resolution tables built on the fly with zero persistent index.
 #[derive(Debug, Default)]
 pub struct IndirectionIndex {
@@ -33,18 +44,89 @@ pub struct IndirectionIndex {
     pub config_by_relaxed: HashMap<String, Vec<ConfigEntry>>,
     /// Constant identifier (both short `FOO` and `ClassName.FOO`) -> entries
     pub const_by_name: HashMap<String, Vec<ConstEntry>>,
+    pending_concats: Vec<PendingConcat>,
 }
 
 impl IndirectionIndex {
     pub fn build(files: &[SourceFile]) -> Self {
-        let mut idx = Self::default();
-        for sf in files {
-            let Some(content) = read_text_file(&sf.abs_path) else {
-                continue;
-            };
-            idx.index_file(sf, &content);
-        }
+        let eligible: Vec<&SourceFile> = files
+            .iter()
+            .filter(|sf| !matches!(sf.lang, Lang::Sql | Lang::Json))
+            .collect();
+
+        let mut idx = if eligible.len() <= 32 {
+            let mut local = Self::default();
+            for sf in eligible {
+                if let Some(content) = read_text_file(&sf.abs_path) {
+                    local.index_file(sf, &content);
+                }
+            }
+            local
+        } else {
+            let threads = std::thread::available_parallelism()
+                .map(|n| n.get().min(8))
+                .unwrap_or(4);
+            let chunk_size = eligible.len().div_ceil(threads);
+            let partials: Vec<IndirectionIndex> = std::thread::scope(|s| {
+                let handles: Vec<_> = eligible
+                    .chunks(chunk_size)
+                    .map(|chunk| {
+                        s.spawn(move || {
+                            let mut part = IndirectionIndex::default();
+                            for sf in chunk {
+                                if let Some(content) = read_text_file(&sf.abs_path) {
+                                    part.index_file(sf, &content);
+                                }
+                            }
+                            part
+                        })
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|h| h.join().unwrap_or_default())
+                    .collect()
+            });
+
+            let mut merged = Self::default();
+            for part in partials {
+                merged.merge(part);
+            }
+            merged
+        };
+
+        idx.resolve_pending_concats();
         idx
+    }
+
+    fn merge(&mut self, other: Self) {
+        for (k, v) in other.config_by_key {
+            self.config_by_key.entry(k).or_default().extend(v);
+        }
+        for (k, v) in other.config_by_relaxed {
+            self.config_by_relaxed.entry(k).or_default().extend(v);
+        }
+        for (k, v) in other.const_by_name {
+            self.const_by_name.entry(k).or_default().extend(v);
+        }
+        self.pending_concats.extend(other.pending_concats);
+    }
+
+    fn resolve_pending_concats(&mut self) {
+        let pending = std::mem::take(&mut self.pending_concats);
+        for item in pending {
+            if let Some(base) = self.lookup_const_scoped(&item.base_ref, &item.file, item.lang) {
+                let val = format!("{}{}", base.value, item.suffix);
+                self.insert_const(ConstEntry {
+                    name: item.name,
+                    qualified: item.qualified,
+                    value: val,
+                    file: item.file,
+                    line: item.line,
+                    lang: item.lang,
+                });
+            }
+        }
     }
 
     pub fn index_file(&mut self, sf: &SourceFile, content: &str) {
@@ -146,11 +228,10 @@ impl IndirectionIndex {
     pub fn lookup_const(&self, expr: &str) -> Option<&ConstEntry> {
         let trimmed = expr.trim();
         if let Some(entries) = self.const_by_name.get(trimmed) {
-            return entries.first();
+            if trimmed.contains('.') || trimmed.contains("::") || is_upper_snake_const(trimmed) {
+                return entries.first();
+            }
         }
-        // Try qualified lookup after `.` or `::` (e.g., `facebook.GRAPH_BASE` -> `GRAPH_BASE` in `facebook.py`),
-        // but ONLY when the prefix matches the entry's file stem or qualified container so struct fields
-        // like Go's `srv.URL` do not accidentally resolve to an unrelated `URL` constant in another file/language.
         if let Some((prefix, last)) = trimmed
             .rsplit_once('.')
             .or_else(|| trimmed.rsplit_once("::"))
@@ -170,6 +251,105 @@ impl IndirectionIndex {
                                 .unwrap_or(false)
                     }) {
                         return Some(matched);
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// Scoped constant lookup:
+    /// 1. Same-file constant first (allows local bare identifiers).
+    /// 2. Same-language family & same directory next.
+    /// 3. Same-language family across directories ONLY for qualified (`Foo.BAR`) or `UPPER_SNAKE_CASE` constants.
+    /// Never resolves bare lowercase/camelCase variable names (like `url` or `message`) across unrelated files/languages.
+    pub fn lookup_const_scoped(
+        &self,
+        expr: &str,
+        caller_file: &str,
+        caller_lang: Lang,
+    ) -> Option<&ConstEntry> {
+        let trimmed = expr.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let caller_dir = parent_dir(caller_file);
+        let is_qualified = trimmed.contains('.') || trimmed.contains("::");
+
+        if let Some(entries) = self.const_by_name.get(trimmed) {
+            // 1. Same file always wins
+            if let Some(same_file) = entries.iter().find(|e| e.file == caller_file) {
+                return Some(same_file);
+            }
+
+            if is_qualified {
+                // 2. Qualified constant in same language family + same dir
+                if let Some(m) = entries.iter().find(|e| {
+                    same_lang_family(e.lang, caller_lang) && parent_dir(&e.file) == caller_dir
+                }) {
+                    return Some(m);
+                }
+                // 3. Qualified constant in same language family
+                if let Some(m) = entries.iter().find(|e| same_lang_family(e.lang, caller_lang)) {
+                    return Some(m);
+                }
+            } else {
+                // Bare identifier across files:
+                // Never resolve generic lowercase/camelCase variable names like `url` or `message` across files!
+                let allow_same_dir =
+                    is_upper_snake_const(trimmed) || is_pascal_exported_const(trimmed, caller_lang);
+                if allow_same_dir {
+                    if let Some(m) = entries.iter().find(|e| {
+                        same_lang_family(e.lang, caller_lang) && parent_dir(&e.file) == caller_dir
+                    }) {
+                        return Some(m);
+                    }
+                }
+                if is_upper_snake_const(trimmed) {
+                    if let Some(m) = entries.iter().find(|e| same_lang_family(e.lang, caller_lang)) {
+                        return Some(m);
+                    }
+                }
+                return None;
+            }
+        }
+
+        // Qualified fallback after `.` or `::` (e.g., `facebook.GRAPH_BASE` -> `GRAPH_BASE` in `facebook.py`),
+        // restricted to same language family and matching file stem or qualified container.
+        if let Some((prefix, last)) = trimmed
+            .rsplit_once('.')
+            .or_else(|| trimmed.rsplit_once("::"))
+        {
+            let prefix_leaf = prefix.rsplit(['.', ':']).next().unwrap_or(prefix).trim();
+            if !last.is_empty() && !prefix_leaf.is_empty() {
+                if let Some(entries) = self.const_by_name.get(last) {
+                    let matches_container = |e: &&ConstEntry| {
+                        same_lang_family(e.lang, caller_lang)
+                            && (e
+                                .qualified
+                                .as_deref()
+                                .map(|q| q.eq_ignore_ascii_case(trimmed))
+                                .unwrap_or(false)
+                                || std::path::Path::new(&e.file)
+                                    .file_stem()
+                                    .and_then(|s| s.to_str())
+                                    .map(|stem| stem.eq_ignore_ascii_case(prefix_leaf))
+                                    .unwrap_or(false))
+                    };
+                    if let Some(m) = entries
+                        .iter()
+                        .find(|e| e.file == caller_file && matches_container(e))
+                    {
+                        return Some(m);
+                    }
+                    if let Some(m) = entries
+                        .iter()
+                        .find(|e| parent_dir(&e.file) == caller_dir && matches_container(e))
+                    {
+                        return Some(m);
+                    }
+                    if let Some(m) = entries.iter().find(matches_container) {
+                        return Some(m);
                     }
                 }
             }
@@ -240,7 +420,7 @@ impl IndirectionIndex {
             || lower_path == "compose.yml"
             || lower_path == "compose.yaml";
 
-        // Validate YAML structure lightly with serde_yaml if possible, while extracting exact line numbers
+        // Extract exact line numbers while tracking indentation stack
         let mut stack: Vec<(usize, String)> = Vec::new();
         let mut in_compose_env_indent: Option<usize> = None;
 
@@ -516,18 +696,28 @@ impl IndirectionIndex {
                 let name = caps.get(1).unwrap().as_str().to_string();
                 let base_ref = caps.get(2).unwrap().as_str();
                 let suffix = caps.get(3).unwrap().as_str();
-                let base_val = local_consts
-                    .get(base_ref)
-                    .cloned()
-                    .or_else(|| self.lookup_const(base_ref).map(|c| c.value.clone()));
+                let qualified = current_class.as_ref().map(|c| format!("{}.{}", c, name));
+                let base_val = local_consts.get(base_ref).cloned().or_else(|| {
+                    self.lookup_const_scoped(base_ref, &sf.display_path, sf.lang)
+                        .map(|c| c.value.clone())
+                });
                 if let Some(bv) = base_val {
                     let val = format!("{}{}", bv, suffix);
-                    let qualified = current_class.as_ref().map(|c| format!("{}.{}", c, name));
                     local_consts.insert(name.clone(), val.clone());
                     self.insert_const(ConstEntry {
                         name,
                         qualified,
                         value: val,
+                        file: sf.display_path.clone(),
+                        line: idx + 1,
+                        lang: sf.lang,
+                    });
+                } else {
+                    self.pending_concats.push(PendingConcat {
+                        name,
+                        qualified,
+                        base_ref: base_ref.to_string(),
+                        suffix: suffix.to_string(),
                         file: sf.display_path.clone(),
                         line: idx + 1,
                         lang: sf.lang,
@@ -551,18 +741,28 @@ impl IndirectionIndex {
                     let name = caps.get(1).unwrap().as_str().to_string();
                     let base_ref = caps.get(2).unwrap().as_str();
                     let suffix = caps.get(3).unwrap().as_str();
-                    let base_val = local_consts
-                        .get(base_ref)
-                        .cloned()
-                        .or_else(|| self.lookup_const(base_ref).map(|c| c.value.clone()));
+                    let qualified = current_class.as_ref().map(|c| format!("{}.{}", c, name));
+                    let base_val = local_consts.get(base_ref).cloned().or_else(|| {
+                        self.lookup_const_scoped(base_ref, &sf.display_path, sf.lang)
+                            .map(|c| c.value.clone())
+                    });
                     if let Some(bv) = base_val {
                         let val = format!("{}{}", bv, suffix);
-                        let qualified = current_class.as_ref().map(|c| format!("{}.{}", c, name));
                         local_consts.insert(name.clone(), val.clone());
                         self.insert_const(ConstEntry {
                             name,
                             qualified,
                             value: val,
+                            file: sf.display_path.clone(),
+                            line: idx + 1,
+                            lang: sf.lang,
+                        });
+                    } else {
+                        self.pending_concats.push(PendingConcat {
+                            name,
+                            qualified,
+                            base_ref: base_ref.to_string(),
+                            suffix: suffix.to_string(),
                             file: sf.display_path.clone(),
                             line: idx + 1,
                             lang: sf.lang,
@@ -722,4 +922,40 @@ fn strip_yaml_comment(val: &str) -> &str {
         }
     }
     val
+}
+
+fn same_lang_family(a: Lang, b: Lang) -> bool {
+    a == b
+        || matches!(
+            (a, b),
+            (Lang::Java, Lang::Kotlin)
+                | (Lang::Kotlin, Lang::Java)
+                | (Lang::TypeScript, Lang::JavaScript)
+                | (Lang::JavaScript, Lang::TypeScript)
+        )
+}
+
+fn parent_dir(path: &str) -> &str {
+    match path.rsplit_once('/') {
+        Some((dir, _)) => dir,
+        None => "",
+    }
+}
+
+fn is_upper_snake_const(name: &str) -> bool {
+    name.len() >= 2
+        && name.chars().any(|c| c.is_ascii_uppercase())
+        && name
+            .chars()
+            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
+}
+
+fn is_pascal_exported_const(name: &str, lang: Lang) -> bool {
+    matches!(lang, Lang::Go)
+        && name.len() >= 2
+        && name
+            .chars()
+            .next()
+            .map(|c| c.is_ascii_uppercase())
+            .unwrap_or(false)
 }

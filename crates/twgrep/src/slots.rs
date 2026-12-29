@@ -1,9 +1,9 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 
 use serde::Serialize;
 
-use crate::variants::VariantPattern;
+use crate::variants::{valid_boundaries, VariantPattern};
 
 #[derive(Debug, Clone, Serialize)]
 pub struct Hit {
@@ -36,25 +36,85 @@ pub struct Slot {
     pub reference_examples: Vec<ReferenceExample>,
 }
 
-/// Normalize a relative path by replacing any matched feature token variant with `<FEATURE>`,
-/// and normalizing SQL migration prefixes like `V101__` to `V*__`.
+/// Normalize a relative path by replacing boundary-valid matched feature token variants with
+/// `<FEATURE>`, and normalizing SQL migration prefixes like `V101__` to `V*__`.
+#[cfg(test)]
 pub fn normalize_path(rel_path: &str, patterns: &[VariantPattern]) -> String {
-    let mut normalized = rel_path.replace('\\', "/");
+    let sorted = sort_patterns_longest_first(patterns);
+    normalize_path_sorted(rel_path, &sorted)
+}
 
-    // Sort longest first so e.g. `orders.refunded` replaces before `refund`
-    for vp in patterns {
-        if vp.pattern.len() >= 4 && normalized.contains(&vp.pattern) {
-            normalized = normalized.replace(&vp.pattern, "<FEATURE>");
+fn sort_patterns_longest_first(patterns: &[VariantPattern]) -> Vec<&VariantPattern> {
+    let mut sorted: Vec<&VariantPattern> = patterns
+        .iter()
+        .filter(|vp| vp.pattern.len() >= 4)
+        .collect();
+    sorted.sort_by(|a, b| {
+        b.pattern
+            .len()
+            .cmp(&a.pattern.len())
+            .then_with(|| a.pattern.cmp(&b.pattern))
+    });
+    sorted
+}
+
+fn normalize_path_sorted(rel_path: &str, sorted_patterns: &[&VariantPattern]) -> String {
+    let normalized = rel_path.replace('\\', "/");
+    let bytes = normalized.as_bytes();
+
+    // Find non-overlapping boundary-valid spans on the original string (longest first)
+    // so e.g. `orders.refunded` replaces before `refund` and `amarin` never corrupts `amarintv`.
+    let mut spans: Vec<(usize, usize)> = Vec::new();
+    let mut occupied = vec![false; bytes.len()];
+
+    for vp in sorted_patterns {
+        let pat_len = vp.pattern.len();
+        if pat_len > bytes.len() {
+            continue;
+        }
+        let mut search_from = 0usize;
+        while let Some(rel_pos) = normalized[search_from..].find(vp.pattern.as_str()) {
+            let start = search_from + rel_pos;
+            let end = start + pat_len;
+            search_from = start + 1;
+            while search_from < bytes.len() && !normalized.is_char_boundary(search_from) {
+                search_from += 1;
+            }
+            if occupied[start..end].iter().any(|&used| used) {
+                continue;
+            }
+            if !valid_boundaries(bytes, start, end, vp.kind) {
+                continue;
+            }
+            for flag in &mut occupied[start..end] {
+                *flag = true;
+            }
+            spans.push((start, end));
         }
     }
 
-    // Collapse duplicate placeholders like `<FEATURE>_<FEATURE>` if any
-    while normalized.contains("<FEATURE><FEATURE>") {
-        normalized = normalized.replace("<FEATURE><FEATURE>", "<FEATURE>");
+    let mut out = if spans.is_empty() {
+        normalized
+    } else {
+        spans.sort_by_key(|&(start, _)| start);
+        let mut rebuilt = String::with_capacity(normalized.len());
+        let mut cursor = 0usize;
+        for (start, end) in spans {
+            rebuilt.push_str(&normalized[cursor..start]);
+            rebuilt.push_str("<FEATURE>");
+            cursor = end;
+        }
+        rebuilt.push_str(&normalized[cursor..]);
+        rebuilt
+    };
+
+    // Collapse duplicate placeholders like `<FEATURE><FEATURE>` if any
+    while out.contains("<FEATURE><FEATURE>") {
+        out = out.replace("<FEATURE><FEATURE>", "<FEATURE>");
     }
 
     // Normalize Flyway/Liquibase-style version prefixes in migration filenames
-    let parts: Vec<&str> = normalized.split('/').collect();
+    let parts: Vec<&str> = out.split('/').collect();
     if let Some(last) = parts.last() {
         if last.contains("<FEATURE>") && last.ends_with(".sql") {
             let new_last = normalize_migration_prefix(last);
@@ -66,7 +126,7 @@ pub fn normalize_path(rel_path: &str, patterns: &[VariantPattern]) -> String {
         }
     }
 
-    normalized
+    out
 }
 
 fn normalize_migration_prefix(filename: &str) -> String {
@@ -114,7 +174,13 @@ pub fn infer_layer(rel_path: &str) -> &'static str {
     if lower.ends_with(".sql") || lower.contains("migration") || lower.contains("/db/") {
         return "db";
     }
-    if lower.ends_with(".yml") || lower.ends_with(".yaml") || lower.ends_with(".json") || lower.contains("/config/") {
+    if lower.ends_with(".yml")
+        || lower.ends_with(".yaml")
+        || lower.ends_with(".json")
+        || lower.ends_with(".jsonc")
+        || lower.ends_with(".toml")
+        || lower.contains("/config/")
+    {
         return "config";
     }
     if filename.contains("guard") || filename.contains("permission") || filename.contains("auth") || filename.contains("policy") {
@@ -132,7 +198,14 @@ pub fn infer_layer(rel_path: &str) -> &'static str {
     if filename.contains("service") || filename.contains("usecase") || filename.contains("manager") {
         return "service";
     }
-    if lower.ends_with(".ts") || lower.ends_with(".tsx") || lower.contains("/web") || lower.contains("/ui") || lower.contains("/apps/") {
+    if lower.ends_with(".ts")
+        || lower.ends_with(".tsx")
+        || lower.ends_with(".js")
+        || lower.ends_with(".jsx")
+        || lower.contains("/web")
+        || lower.contains("/ui")
+        || lower.contains("/apps/")
+    {
         return "web";
     }
     if lower.ends_with(".go") {
@@ -172,11 +245,19 @@ pub fn build_slots(
     patterns: &[VariantPattern],
 ) -> Vec<Slot> {
     let ref_set: BTreeSet<&str> = refs.iter().map(String::as_str).collect();
+    let sorted_patterns = sort_patterns_longest_first(patterns);
+    let mut norm_cache: HashMap<String, (String, String)> = HashMap::new();
     let mut grouped: BTreeMap<(String, String), BTreeMap<String, Vec<Hit>>> = BTreeMap::new();
 
     for hit in hits {
-        let norm_path = normalize_path(&hit.file, patterns);
-        let layer = infer_layer(&norm_path).to_string();
+        let (norm_path, layer) = norm_cache
+            .entry(hit.file.clone())
+            .or_insert_with(|| {
+                let np = normalize_path_sorted(&hit.file, &sorted_patterns);
+                let l = infer_layer(&np).to_string();
+                (np, l)
+            })
+            .clone();
         grouped
             .entry((norm_path, layer))
             .or_default()
@@ -309,5 +390,32 @@ mod tests {
         assert_eq!(infer_layer("services/fulfillment-go/orders.go"), "go-svc");
         assert_eq!(infer_layer("db/V10__create_order.sql"), "db");
         assert_eq!(infer_layer("config/topics.yml"), "config");
+        assert_eq!(infer_layer("config/settings.toml"), "config");
+        assert_eq!(infer_layer("src/app.js"), "web");
+    }
+
+    #[test]
+    fn normalize_path_respects_token_boundaries() {
+        let pats = expand_feature("amarin");
+        assert_eq!(
+            normalize_path("apps/web/amarintv.ts", &pats),
+            "apps/web/amarintv.ts"
+        );
+        assert_eq!(
+            normalize_path("apps/web/myamarin.ts", &pats),
+            "apps/web/myamarin.ts"
+        );
+        assert_eq!(
+            normalize_path("apps/web/amarin.ts", &pats),
+            "apps/web/<FEATURE>.ts"
+        );
+        assert_eq!(
+            normalize_path("apps/web/amarin-handler.ts", &pats),
+            "apps/web/<FEATURE>-handler.ts"
+        );
+        assert_eq!(
+            normalize_path("apps/web/amarinHandler.ts", &pats),
+            "apps/web/<FEATURE>Handler.ts"
+        );
     }
 }

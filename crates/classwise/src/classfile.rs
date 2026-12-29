@@ -13,6 +13,19 @@ pub const ACC_INTERFACE: u16 = 0x0200;
 pub const ACC_ENUM: u16 = 0x4000;
 pub const ACC_ANNOTATION: u16 = 0x2000;
 
+/// Maximum nesting depth allowed for nested annotations and annotation arrays.
+pub const MAX_ANNOTATION_DEPTH: usize = 32;
+
+/// Controls whether `Code` attributes are disassembled during class parsing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ParseMode<'a> {
+    /// Skip `Code` attributes completely (for `impl`, `sig`, `annotations`).
+    MetadataOnly,
+    /// Disassemble `Code` attributes only when the constant pool contains a
+    /// `Utf8` entry matching `method_name`.
+    Callers { method_name: &'a str },
+}
+
 #[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub enum CpEntry {
@@ -266,38 +279,69 @@ impl<'a> Reader<'a> {
     }
 }
 
-/// Decode JVM Modified UTF-8 (handles NUL as 0xC0 0x80 and standard UTF-8).
-fn decode_mutf8(bytes: &[u8]) -> String {
-    if bytes.is_ascii() {
-        return String::from_utf8_lossy(bytes).into_owned();
+/// Decode JVM Modified UTF-8 strictly.
+/// Handles NUL encoded as `0xC0 0x80`, rejects raw `0x00` bytes, invalid
+/// continuation bytes, truncated sequences, overlong encodings, and 4-byte UTF-8.
+fn decode_mutf8(bytes: &[u8]) -> Result<String, String> {
+    // Fast path: pure ASCII with no raw NUL byte.
+    if bytes.iter().all(|&b| (0x01..=0x7F).contains(&b)) {
+        return std::str::from_utf8(bytes)
+            .map(ToString::to_string)
+            .map_err(|e| format!("invalid ASCII in Modified UTF-8: {e}"));
     }
-    if let Ok(s) = std::str::from_utf8(bytes) {
-        return s.to_string();
-    }
+
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
         let b = bytes[i];
-        if b < 0x80 {
+        if b == 0x00 {
+            return Err("invalid Modified UTF-8: unexpected raw NUL byte".to_string());
+        } else if b < 0x80 {
             out.push(b as u16);
             i += 1;
-        } else if b & 0xE0 == 0xC0 && i + 1 < bytes.len() {
-            let b2 = bytes[i + 1];
-            out.push((((b & 0x1F) as u16) << 6) | ((b2 & 0x3F) as u16));
+        } else if (0xC0..=0xDF).contains(&b) {
+            let b2 = *bytes
+                .get(i + 1)
+                .ok_or_else(|| "invalid Modified UTF-8: truncated 2-byte sequence".to_string())?;
+            if b2 & 0xC0 != 0x80 {
+                return Err(format!(
+                    "invalid Modified UTF-8: bad continuation byte 0x{b2:02X} in 2-byte sequence"
+                ));
+            }
+            let unit = (((b & 0x1F) as u16) << 6) | ((b2 & 0x3F) as u16);
+            // Only 0xC0 0x80 (U+0000) is allowed below 0x80 in Modified UTF-8.
+            if unit < 0x80 && !(b == 0xC0 && b2 == 0x80) {
+                return Err("invalid Modified UTF-8: overlong 2-byte sequence".to_string());
+            }
+            out.push(unit);
             i += 2;
-        } else if b & 0xF0 == 0xE0 && i + 2 < bytes.len() {
-            let b2 = bytes[i + 1];
-            let b3 = bytes[i + 2];
-            out.push(
-                (((b & 0x0F) as u16) << 12) | (((b2 & 0x3F) as u16) << 6) | ((b3 & 0x3F) as u16),
-            );
+        } else if (0xE0..=0xEF).contains(&b) {
+            let b2 = *bytes
+                .get(i + 1)
+                .ok_or_else(|| "invalid Modified UTF-8: truncated 3-byte sequence".to_string())?;
+            let b3 = *bytes
+                .get(i + 2)
+                .ok_or_else(|| "invalid Modified UTF-8: truncated 3-byte sequence".to_string())?;
+            if b2 & 0xC0 != 0x80 || b3 & 0xC0 != 0x80 {
+                return Err(format!(
+                    "invalid Modified UTF-8: bad continuation byte in 3-byte sequence (0x{b2:02X}, 0x{b3:02X})"
+                ));
+            }
+            let unit = (((b & 0x0F) as u16) << 12)
+                | (((b2 & 0x3F) as u16) << 6)
+                | ((b3 & 0x3F) as u16);
+            if unit < 0x0800 {
+                return Err("invalid Modified UTF-8: overlong 3-byte sequence".to_string());
+            }
+            out.push(unit);
             i += 3;
         } else {
-            out.push(0xFFFD);
-            i += 1;
+            return Err(format!(
+                "invalid Modified UTF-8: invalid lead byte 0x{b:02X}"
+            ));
         }
     }
-    String::from_utf16_lossy(&out)
+    Ok(String::from_utf16_lossy(&out))
 }
 
 fn cp_utf8(cp: &[CpEntry], idx: u16) -> Result<String, String> {
@@ -389,7 +433,16 @@ pub fn method_arity(desc: &str) -> usize {
     count
 }
 
-fn parse_element_value(r: &mut Reader<'_>, cp: &[CpEntry]) -> Result<AnnotationValue, String> {
+fn parse_element_value(
+    r: &mut Reader<'_>,
+    cp: &[CpEntry],
+    depth: usize,
+) -> Result<AnnotationValue, String> {
+    if depth > MAX_ANNOTATION_DEPTH {
+        return Err(format!(
+            "annotation nesting depth exceeds maximum of {MAX_ANNOTATION_DEPTH}"
+        ));
+    }
     let tag = r.read_u8()?;
     match tag {
         b'B' => {
@@ -464,12 +517,16 @@ fn parse_element_value(r: &mut Reader<'_>, cp: &[CpEntry]) -> Result<AnnotationV
             let class_idx = r.read_u16()?;
             Ok(AnnotationValue::Class(cp_utf8(cp, class_idx)?))
         }
-        b'@' => Ok(AnnotationValue::Annotation(parse_annotation(r, cp)?)),
+        b'@' => Ok(AnnotationValue::Annotation(parse_annotation(
+            r,
+            cp,
+            depth + 1,
+        )?)),
         b'[' => {
             let count = r.read_u16()?;
-            let mut items = Vec::with_capacity(count as usize);
+            let mut items = Vec::with_capacity((count as usize).min(1024));
             for _ in 0..count {
-                items.push(parse_element_value(r, cp)?);
+                items.push(parse_element_value(r, cp, depth + 1)?);
             }
             Ok(AnnotationValue::Array(items))
         }
@@ -477,16 +534,25 @@ fn parse_element_value(r: &mut Reader<'_>, cp: &[CpEntry]) -> Result<AnnotationV
     }
 }
 
-fn parse_annotation(r: &mut Reader<'_>, cp: &[CpEntry]) -> Result<Annotation, String> {
+fn parse_annotation(
+    r: &mut Reader<'_>,
+    cp: &[CpEntry],
+    depth: usize,
+) -> Result<Annotation, String> {
+    if depth > MAX_ANNOTATION_DEPTH {
+        return Err(format!(
+            "annotation nesting depth exceeds maximum of {MAX_ANNOTATION_DEPTH}"
+        ));
+    }
     let type_idx = r.read_u16()?;
     let desc = cp_utf8(cp, type_idx)?;
     let type_name = descriptor_to_dotted(&desc);
     let num_pairs = r.read_u16()?;
-    let mut values = Vec::with_capacity(num_pairs as usize);
+    let mut values = Vec::with_capacity((num_pairs as usize).min(1024));
     for _ in 0..num_pairs {
         let name_idx = r.read_u16()?;
         let name = cp_utf8(cp, name_idx)?;
-        let val = parse_element_value(r, cp)?;
+        let val = parse_element_value(r, cp, depth)?;
         values.push((name, val));
     }
     Ok(Annotation { type_name, values })
@@ -495,9 +561,9 @@ fn parse_annotation(r: &mut Reader<'_>, cp: &[CpEntry]) -> Result<Annotation, St
 fn parse_runtime_visible_annotations(data: &[u8], cp: &[CpEntry]) -> Result<Vec<Annotation>, String> {
     let mut r = Reader::new(data);
     let num = r.read_u16()?;
-    let mut anns = Vec::with_capacity(num as usize);
+    let mut anns = Vec::with_capacity((num as usize).min(1024));
     for _ in 0..num {
-        anns.push(parse_annotation(&mut r, cp)?);
+        anns.push(parse_annotation(&mut r, cp, 0)?);
     }
     Ok(anns)
 }
@@ -636,8 +702,9 @@ fn parse_code_attribute(data: &[u8], cp: &[CpEntry]) -> Result<Vec<InvokeCall>, 
     Ok(calls)
 }
 
-/// Parse a JVM `.class` byte slice into a `ClassFile`.
-pub fn parse_class(bytes: &[u8]) -> Result<ClassFile, String> {
+/// Parse a JVM `.class` byte slice using the given `ParseMode` to avoid
+/// disassembling `Code` attributes when unnecessary.
+pub fn parse_class_with_mode(bytes: &[u8], mode: ParseMode<'_>) -> Result<ClassFile, String> {
     let mut r = Reader::new(bytes);
     let magic = r.read_u32()?;
     if magic != 0xCAFE_BABE {
@@ -656,7 +723,7 @@ pub fn parse_class(bytes: &[u8]) -> Result<ClassFile, String> {
             1 => {
                 let len = r.read_u16()? as usize;
                 let raw = r.read_bytes(len)?;
-                cp[i] = CpEntry::Utf8(decode_mutf8(raw));
+                cp[i] = CpEntry::Utf8(decode_mutf8(raw)?);
             }
             3 => {
                 cp[i] = CpEntry::Integer(r.read_i32()?);
@@ -761,6 +828,13 @@ pub fn parse_class(bytes: &[u8]) -> Result<ClassFile, String> {
         });
     }
 
+    let should_parse_code = match mode {
+        ParseMode::MetadataOnly => false,
+        ParseMode::Callers { method_name } => cp
+            .iter()
+            .any(|e| matches!(e, CpEntry::Utf8(s) if s == method_name)),
+    };
+
     let methods_count = r.read_u16()? as usize;
     let mut methods = Vec::with_capacity(methods_count);
     for _ in 0..methods_count {
@@ -775,7 +849,7 @@ pub fn parse_class(bytes: &[u8]) -> Result<ClassFile, String> {
             let a_len = r.read_u32()? as usize;
             let payload = r.read_bytes(a_len)?;
             match a_name.as_str() {
-                "Code" => {
+                "Code" if should_parse_code => {
                     m_calls = parse_code_attribute(payload, &cp)?;
                 }
                 "RuntimeVisibleAnnotations" => {
@@ -900,5 +974,72 @@ mod tests {
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].pc, 20);
         assert_eq!(calls[0].name, "bar");
+    }
+
+    #[test]
+    fn rejects_excessively_nested_annotations_and_arrays() {
+        let cp = vec![
+            CpEntry::Empty,
+            CpEntry::Utf8("Lcom/example/Nest;".to_string()),
+            CpEntry::Utf8("value".to_string()),
+        ];
+
+        // Build nested annotation: depth = MAX_ANNOTATION_DEPTH + 1 (33 nested @ inside top-level)
+        let depth = MAX_ANNOTATION_DEPTH + 1;
+        let mut ann_data = Vec::new();
+        ann_data.extend_from_slice(&1u16.to_be_bytes()); // num_annotations = 1
+        for _ in 0..depth {
+            ann_data.extend_from_slice(&1u16.to_be_bytes()); // type_idx
+            ann_data.extend_from_slice(&1u16.to_be_bytes()); // num_element_value_pairs = 1
+            ann_data.extend_from_slice(&2u16.to_be_bytes()); // element_name_idx ("value")
+            ann_data.push(b'@');
+        }
+        // Innermost annotation with 0 pairs
+        ann_data.extend_from_slice(&1u16.to_be_bytes());
+        ann_data.extend_from_slice(&0u16.to_be_bytes());
+
+        let err = parse_runtime_visible_annotations(&ann_data, &cp).unwrap_err();
+        assert!(
+            err.contains("nesting depth"),
+            "unexpected error for nested annotations: {err}"
+        );
+
+        // Build nested array value: depth = MAX_ANNOTATION_DEPTH + 1
+        let mut arr_data = Vec::new();
+        arr_data.extend_from_slice(&1u16.to_be_bytes()); // num_annotations = 1
+        arr_data.extend_from_slice(&1u16.to_be_bytes()); // type_idx
+        arr_data.extend_from_slice(&1u16.to_be_bytes()); // num_pairs = 1
+        arr_data.extend_from_slice(&2u16.to_be_bytes()); // element_name_idx
+        for _ in 0..depth {
+            arr_data.push(b'[');
+            arr_data.extend_from_slice(&1u16.to_be_bytes()); // array len = 1
+        }
+        arr_data.push(b's');
+        arr_data.extend_from_slice(&2u16.to_be_bytes());
+
+        let err = parse_runtime_visible_annotations(&arr_data, &cp).unwrap_err();
+        assert!(
+            err.contains("nesting depth"),
+            "unexpected error for nested arrays: {err}"
+        );
+    }
+
+    #[test]
+    fn validates_modified_utf8_strictly() {
+        assert_eq!(decode_mutf8(b"hello/World").unwrap(), "hello/World");
+        assert_eq!(decode_mutf8(&[0xC0, 0x80]).unwrap(), "\0");
+        assert_eq!(decode_mutf8("สวัสดี".as_bytes()).unwrap(), "สวัสดี");
+
+        // Reject raw NUL byte
+        assert!(decode_mutf8(&[b'a', 0x00, b'b']).is_err());
+        // Reject bad continuation byte
+        assert!(decode_mutf8(&[0xC2, 0x41]).is_err());
+        // Reject truncated 2-byte and 3-byte sequences
+        assert!(decode_mutf8(&[0xC2]).is_err());
+        assert!(decode_mutf8(&[0xE0, 0xA0]).is_err());
+        // Reject overlong 2-byte sequence (other than 0xC0 0x80)
+        assert!(decode_mutf8(&[0xC1, 0x81]).is_err());
+        // Reject 4-byte UTF-8 lead byte
+        assert!(decode_mutf8(&[0xF0, 0x9F, 0x98, 0x80]).is_err());
     }
 }

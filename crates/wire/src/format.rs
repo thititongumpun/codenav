@@ -1,5 +1,25 @@
 use crate::model::{FromResult, Hit, LsResult, Role, TraceResult, UnresolvedHit};
+use regex::Regex;
 use std::collections::HashSet;
+use std::sync::OnceLock;
+
+/// Returns true if a config/env key name looks like a secret whose value must be redacted.
+pub fn is_secret_key(key: &str) -> bool {
+    static RE_SECRET_KEY: OnceLock<Regex> = OnceLock::new();
+    let re = RE_SECRET_KEY.get_or_init(|| {
+        Regex::new(r"(?i)(secret|password|passwd|token|api[_-]?key|private[_-]?key)").unwrap()
+    });
+    re.is_match(key)
+}
+
+/// Mask a config value to `<redacted>` if its key matches a secret pattern.
+pub fn mask_secret_value<'a>(key: &str, value: &'a str) -> &'a str {
+    if is_secret_key(key) {
+        "<redacted>"
+    } else {
+        value
+    }
+}
 
 /// Format a `TraceResult` in compact agent-friendly text, strictly obeying `budget_bytes` unless `full == true`.
 pub fn format_trace_text(res: &TraceResult, budget_bytes: usize, full: bool) -> String {
@@ -169,12 +189,23 @@ fn format_hit_line(h: &Hit) -> String {
         .as_deref()
         .map(|v| format!("  [via {}]", v))
         .unwrap_or_default();
+    let snippet_owned;
+    let snippet: &str = if h.role == Role::ConfigDef && is_secret_key(&h.anchor) {
+        if let Some((lhs, _)) = h.snippet.split_once('=') {
+            snippet_owned = format!("{} = <redacted>", lhs.trim_end());
+            &snippet_owned
+        } else {
+            &h.snippet
+        }
+    } else {
+        &h.snippet
+    };
     format!(
         "{:<13} {:<6} {:<36} {}{}{}",
         h.role.bracketed(),
         h.lang.short(),
         loc,
-        h.snippet,
+        snippet,
         sym,
         via
     )
@@ -188,24 +219,14 @@ fn format_unresolved_line(u: &UnresolvedHit) -> String {
         .map(|p| format!(" (partial: {})", p))
         .unwrap_or_default();
     format!(
-        "  [{:?}?]  {:<6} {:<32} {}{}: {}",
-        u.role_hint,
+        "  [{}?]  {:<6} {:<32} {}{}: {}",
+        u.role_hint.as_tag(),
         u.lang.short(),
         loc,
         u.reason,
         partial,
         u.snippet
     )
-    .replace("[Serve?]", "[SERVE?]")
-    .replace("[Call?]", "[CALL?]")
-    .replace("[Produce?]", "[PRODUCE?]")
-    .replace("[Consume?]", "[CONSUME?]")
-    .replace("[TableDef?]", "[TABLE_DEF?]")
-    .replace("[Query?]", "[QUERY?]")
-    .replace("[Cdc?]", "[CDC?]")
-    .replace("[ConfigDef?]", "[CONFIG_DEF?]")
-    .replace("[ConfigRead?]", "[CONFIG_READ?]")
-    .replace("[DiImpl?]", "[DI_IMPL?]")
 }
 
 fn diversify_by_role(hits: &[Hit]) -> Vec<&Hit> {

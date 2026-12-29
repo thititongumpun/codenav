@@ -1,26 +1,38 @@
 use crate::extract::extract_file;
+use crate::format::mask_secret_value;
 use crate::indirection::IndirectionIndex;
 use crate::model::{
     ContractKind, ContractSummary, ExtractedAnchor, FromResult, Hit, LsResult, Role, TraceResult,
     UnresolvedHit,
 };
 use crate::normalize::{
-    anchors_match, extract_prefilter_needles, normalize_query, normalize_route,
+    anchors_match, extract_prefilter_needles, normalize_query, normalize_route, normalize_table,
     partial_route_matches, relaxed_config_key,
 };
 use crate::walker::{
-    content_matches_any_needle, detect_lang, is_config_lang, read_text_file, walk_roots, SourceFile,
+    detect_lang, is_config_lang, read_text_file, walk_roots, NeedleMatcher, SourceFile,
 };
-use regex::Regex;
+use aho_corasick::AhoCorasick;
+use regex::{Regex, RegexBuilder};
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 /// Stage 1 + Stage 2: Trace a contract anchor across all roots.
 pub fn run_trace(query: &str, roots: &[PathBuf]) -> TraceResult {
+    run_trace_with_kind(query, None, roots)
+}
+
+/// Stage 1 + Stage 2: Trace a contract anchor with an optional explicit `--kind` filter.
+pub fn run_trace_with_kind(
+    query: &str,
+    explicit_kind: Option<ContractKind>,
+    roots: &[PathBuf],
+) -> TraceResult {
     let files = walk_roots(roots);
     let indirection = IndirectionIndex::build(&files);
-    trace_with_index(query, &files, &indirection)
+    trace_with_index_kind(query, explicit_kind, &files, &indirection)
 }
 
 pub fn trace_with_index(
@@ -28,11 +40,59 @@ pub fn trace_with_index(
     files: &[SourceFile],
     indirection: &IndirectionIndex,
 ) -> TraceResult {
-    let (normalized, query_kind) = normalize_query(query);
+    trace_with_index_kind(query, None, files, indirection)
+}
 
+pub fn trace_with_index_kind(
+    query: &str,
+    explicit_kind: Option<ContractKind>,
+    files: &[SourceFile],
+    indirection: &IndirectionIndex,
+) -> TraceResult {
+    let trimmed = query.trim();
+    if let Some(kind) = explicit_kind {
+        let normalized = match kind {
+            ContractKind::Route => normalize_route(trimmed),
+            ContractKind::Table => normalize_table(trimmed),
+            ContractKind::Env => trimmed
+                .strip_prefix("${")
+                .and_then(|s| s.strip_suffix('}'))
+                .map(|s| s.split(':').next().unwrap_or(s))
+                .unwrap_or(trimmed)
+                .to_string(),
+            ContractKind::Topic | ContractKind::Di => trimmed.to_string(),
+        };
+        return trace_single_pass(query, &normalized, Some(kind), files, indirection);
+    }
+
+    let (normalized, inferred_kind) = normalize_query(query);
+    let res = trace_single_pass(query, &normalized, inferred_kind, files, indirection);
+
+    // If auto-inferred `Env` for an ALL_CAPS identifier yields 0 hits, retry with `kind = None`
+    // so ALL_CAPS topics/tables like `ORDER_EVENTS` or `USER_ACCOUNTS` still match!
+    if inferred_kind == Some(ContractKind::Env)
+        && !trimmed.starts_with("${")
+        && res.hits.is_empty()
+    {
+        let retry = trace_single_pass(query, trimmed, None, files, indirection);
+        if !retry.hits.is_empty() || !retry.unresolved.is_empty() {
+            return retry;
+        }
+    }
+
+    res
+}
+
+fn trace_single_pass(
+    query: &str,
+    normalized: &str,
+    query_kind: Option<ContractKind>,
+    files: &[SourceFile],
+    indirection: &IndirectionIndex,
+) -> TraceResult {
     // Stage 1: Build candidate prefilter needles (direct tokens + 1-hop reverse-resolved config keys & constants)
-    let mut needles = extract_prefilter_needles(&normalized, query_kind);
-    let reverse_needles = indirection.reverse_lookup_needles(&normalized);
+    let mut needles = extract_prefilter_needles(normalized, query_kind);
+    let reverse_needles = indirection.reverse_lookup_needles(normalized);
     needles.extend(reverse_needles.iter().cloned());
     if normalized != query.trim() {
         needles.extend(indirection.reverse_lookup_needles(query.trim()));
@@ -40,42 +100,71 @@ pub fn trace_with_index(
     needles.sort();
     needles.dedup();
 
+    let matcher = NeedleMatcher::new(&needles);
+
     // Dynamic topic sites (`topics = [variable]`) may not contain the literal topic name,
     // so also allow files containing dynamic topic markers when tracing non-route/non-env anchors.
-    let check_dynamic_topics = !matches!(query_kind, Some(ContractKind::Route) | Some(ContractKind::Env));
+    let check_dynamic_topics =
+        !matches!(query_kind, Some(ContractKind::Route) | Some(ContractKind::Env));
 
-    let mut matched_hits: Vec<Hit> = Vec::new();
-    let mut matched_unresolved: Vec<UnresolvedHit> = Vec::new();
+    let scan_chunk = |chunk: &[SourceFile]| -> (Vec<Hit>, Vec<UnresolvedHit>) {
+        let mut hits = Vec::new();
+        let mut unresolved = Vec::new();
+        for sf in chunk {
+            let Some(content) = read_text_file(&sf.abs_path) else {
+                continue;
+            };
 
-    for sf in files {
-        let Some(content) = read_text_file(&sf.abs_path) else {
-            continue;
-        };
+            // Stage 1 prefilter (check both file content and path for file-based routers like Next.js)
+            let passes_prefilter = is_config_lang(sf.lang)
+                || matcher.is_match(&sf.display_path)
+                || matcher.is_match(&content)
+                || (check_dynamic_topics && has_dynamic_topic_marker(&content));
+            if !passes_prefilter {
+                continue;
+            }
 
-        // Stage 1 prefilter (check both file content and path for file-based routers like Next.js)
-        let passes_prefilter = is_config_lang(sf.lang)
-            || content_matches_any_needle(&sf.display_path, &needles)
-            || content_matches_any_needle(&content, &needles)
-            || (check_dynamic_topics && has_dynamic_topic_marker(&content));
-        if !passes_prefilter {
-            continue;
-        }
+            // Stage 2 extraction on candidate file
+            let extracted = extract_file(sf, &content, indirection);
 
-        // Stage 2 extraction on candidate file
-        let extracted = extract_file(sf, &content, indirection);
+            for hit in extracted.hits {
+                if anchors_match(normalized, query_kind, &hit.anchor, hit.kind) {
+                    hits.push(hit);
+                }
+            }
 
-        for hit in extracted.hits {
-            if anchors_match(&normalized, query_kind, &hit.anchor, hit.kind) {
-                matched_hits.push(hit);
+            for unres in extracted.unresolved {
+                if unresolved_matches_query(normalized, query_kind, &unres) {
+                    unresolved.push(unres);
+                }
             }
         }
+        (hits, unresolved)
+    };
 
-        for unres in extracted.unresolved {
-            if unresolved_matches_query(&normalized, query_kind, &unres) {
-                matched_unresolved.push(unres);
+    let (mut matched_hits, mut matched_unresolved) = if files.len() <= 32 {
+        scan_chunk(files)
+    } else {
+        let threads = std::thread::available_parallelism()
+            .map(|n| n.get().min(8))
+            .unwrap_or(4);
+        let chunk_size = files.len().div_ceil(threads);
+        std::thread::scope(|s| {
+            let handles: Vec<_> = files
+                .chunks(chunk_size)
+                .map(|chunk| s.spawn(move || scan_chunk(chunk)))
+                .collect();
+            let mut all_hits = Vec::new();
+            let mut all_unres = Vec::new();
+            for h in handles {
+                if let Ok((hits, unres)) = h.join() {
+                    all_hits.extend(hits);
+                    all_unres.extend(unres);
+                }
             }
-        }
-    }
+            (all_hits, all_unres)
+        })
+    };
 
     // Surface `[CONFIG_DEF]` entries whose *value* defines the traced anchor (e.g. YAML `app.topics.payment-settled: payments.settled.v1`)
     for entries in indirection.config_by_key.values() {
@@ -86,25 +175,26 @@ pub fn trace_with_index(
                     || entry.value.starts_with("https://")
                 {
                     let norm_val = normalize_route(&entry.value);
-                    anchors_match(&normalized, query_kind, &norm_val, ContractKind::Route)
+                    anchors_match(normalized, query_kind, &norm_val, ContractKind::Route)
                 } else {
                     false
                 }
             } else {
                 entry.value == normalized
-                    || entry.value.eq_ignore_ascii_case(&normalized)
+                    || entry.value.eq_ignore_ascii_case(normalized)
             };
             if val_matches {
+                let display_val = mask_secret_value(&entry.key, &entry.value);
                 matched_hits.push(Hit {
                     role: Role::ConfigDef,
                     kind: ContractKind::Env,
                     anchor: entry.key.clone(),
-                    raw_anchor: entry.value.clone(),
+                    raw_anchor: display_val.to_string(),
                     lang: entry.lang,
                     file: entry.file.clone(),
                     line: entry.line,
                     symbol: None,
-                    snippet: format!("{} = {}", entry.key, entry.value),
+                    snippet: format!("{} = {}", entry.key, display_val),
                     via: Some(format!("defines {}", normalized)),
                 });
             }
@@ -133,7 +223,7 @@ pub fn trace_with_index(
                     || entry.value.starts_with("https://")
                 {
                     let norm_val = normalize_route(&entry.value);
-                    let is_exact = anchors_match(&normalized, query_kind, &norm_val, ContractKind::Route);
+                    let is_exact = anchors_match(normalized, query_kind, &norm_val, ContractKind::Route);
                     let site_tag = format!("({}:{})", entry.file, entry.line);
                     let is_referenced = referenced_via_tags
                         .iter()
@@ -144,20 +234,21 @@ pub fn trace_with_index(
                 }
             } else {
                 entry.value == normalized
-                    || entry.value.eq_ignore_ascii_case(&normalized)
+                    || entry.value.eq_ignore_ascii_case(normalized)
             };
             if val_matches {
                 let anchor = entry.qualified.clone().unwrap_or_else(|| entry.name.clone());
+                let display_val = mask_secret_value(&anchor, &entry.value);
                 matched_hits.push(Hit {
                     role: Role::ConfigDef,
                     kind: ContractKind::Env,
                     anchor: anchor.clone(),
-                    raw_anchor: entry.value.clone(),
+                    raw_anchor: display_val.to_string(),
                     lang: entry.lang,
                     file: entry.file.clone(),
                     line: entry.line,
                     symbol: None,
-                    snippet: format!("{} = \"{}\"", anchor, entry.value),
+                    snippet: format!("{} = \"{}\"", anchor, display_val),
                     via: Some(format!("defines {}", normalized)),
                 });
             }
@@ -186,7 +277,7 @@ pub fn trace_with_index(
 
     TraceResult {
         query: query.to_string(),
-        normalized,
+        normalized: normalized.to_string(),
         kind: effective_kind,
         hits: matched_hits,
         unresolved: matched_unresolved,
@@ -194,16 +285,34 @@ pub fn trace_with_index(
 }
 
 fn has_dynamic_topic_marker(content: &str) -> bool {
-    content.contains("topics")
-        || content.contains("subscribe")
-        || content.contains("SubscribeTopics")
-        || content.contains("KafkaListener")
-        || content.contains("RabbitListener")
-        || content.contains("KafkaConsumer")
-        || content.contains("AIOKafkaConsumer")
-        || content.contains("ReaderConfig")
-        || content.contains("producer.send")
-        || content.contains("kafkaTemplate.send")
+    static AC: OnceLock<AhoCorasick> = OnceLock::new();
+    let ac = AC.get_or_init(|| {
+        AhoCorasick::new([
+            "topics",
+            "subscribe",
+            "SubscribeTopics",
+            "KafkaListener",
+            "RabbitListener",
+            "KafkaConsumer",
+            "AIOKafkaConsumer",
+            "ReaderConfig",
+            "producer.send",
+            "kafkaTemplate.send",
+        ])
+        .unwrap()
+    });
+    ac.is_match(content)
+}
+
+fn compile_bounded_regex(pattern: &str) -> Option<Regex> {
+    if pattern.is_empty() || pattern.len() > 512 {
+        return None;
+    }
+    RegexBuilder::new(pattern)
+        .size_limit(256 * 1024)
+        .dfa_size_limit(256 * 1024)
+        .build()
+        .ok()
 }
 
 fn topic_domain_segments(s: &str) -> Vec<String> {
@@ -246,7 +355,7 @@ fn unresolved_matches_query(
             }
             if let Some(ref pattern) = unres.partial_anchor {
                 if unres.reason.starts_with("regex topic subscription") {
-                    if let Ok(re) = Regex::new(pattern) {
+                    if let Some(re) = compile_bounded_regex(pattern) {
                         return re.is_match(query_norm);
                     }
                     return pattern.contains(query_norm);
@@ -259,7 +368,7 @@ fn unresolved_matches_query(
                 if !pat_segs.is_empty() && !q_segs.is_empty() {
                     return pat_segs.iter().any(|ps| q_segs.contains(ps));
                 }
-                if let Ok(re) = Regex::new(pattern) {
+                if let Some(re) = compile_bounded_regex(pattern) {
                     return re.is_match(query_norm);
                 }
                 return pattern.contains(query_norm);
@@ -388,17 +497,43 @@ pub fn run_ls(kind_filter: Option<ContractKind>, roots: &[PathBuf]) -> LsResult 
     let files = walk_roots(roots);
     let indirection = IndirectionIndex::build(&files);
 
-    let mut all_hits: Vec<Hit> = Vec::new();
-    let mut all_unresolved: Vec<UnresolvedHit> = Vec::new();
+    let scan_chunk = |chunk: &[SourceFile]| -> (Vec<Hit>, Vec<UnresolvedHit>) {
+        let mut hits = Vec::new();
+        let mut unresolved = Vec::new();
+        for sf in chunk {
+            let Some(content) = read_text_file(&sf.abs_path) else {
+                continue;
+            };
+            let ext = extract_file(sf, &content, &indirection);
+            hits.extend(ext.hits);
+            unresolved.extend(ext.unresolved);
+        }
+        (hits, unresolved)
+    };
 
-    for sf in &files {
-        let Some(content) = read_text_file(&sf.abs_path) else {
-            continue;
-        };
-        let ext = extract_file(sf, &content, &indirection);
-        all_hits.extend(ext.hits);
-        all_unresolved.extend(ext.unresolved);
-    }
+    let (mut all_hits, mut all_unresolved) = if files.len() <= 32 {
+        scan_chunk(&files)
+    } else {
+        let threads = std::thread::available_parallelism()
+            .map(|n| n.get().min(8))
+            .unwrap_or(4);
+        let chunk_size = files.len().div_ceil(threads);
+        std::thread::scope(|s| {
+            let handles: Vec<_> = files
+                .chunks(chunk_size)
+                .map(|chunk| s.spawn(move || scan_chunk(chunk)))
+                .collect();
+            let mut hits = Vec::new();
+            let mut unres = Vec::new();
+            for h in handles {
+                if let Ok((ch_hits, ch_unres)) = h.join() {
+                    hits.extend(ch_hits);
+                    unres.extend(ch_unres);
+                }
+            }
+            (hits, unres)
+        })
+    };
 
     dedup_and_sort_hits(&mut all_hits);
     dedup_and_sort_unresolved(&mut all_unresolved);

@@ -1,10 +1,12 @@
 use std::fs;
 use std::path::PathBuf;
+use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use wire::engine::{run_from, run_ls, run_trace};
+use wire::engine::{run_from, run_ls, run_trace, run_trace_with_kind};
 use wire::format::{format_ls_text, format_trace_text};
 use wire::model::{ContractKind, Lang, Role};
 use wire::normalize::{anchors_match, normalize_route, partial_route_matches, routes_match};
+use wire::walker::validate_roots;
 
 static COUNTER: AtomicUsize = AtomicUsize::new(0);
 
@@ -1349,6 +1351,450 @@ func postPhoto(ctx context.Context, studioHTTP *http.Client, studioURL, reelID s
             .any(|h| h.role == Role::Call && h.lang == Lang::Go && h.anchor == "/content/news/latest"),
         "expected Go CALL hit for studioHTTP.Get(studioURL + \"/content/news/latest?limit=5\"), got: {:?}",
         latest.hits
+    );
+}
+
+#[test]
+fn test_missing_root_exits_with_code_2() {
+    let missing = std::env::temp_dir().join(format!(
+        "wire-nonexistent-root-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&missing);
+
+    assert!(validate_roots(&[missing.clone()]).is_err());
+
+    let bin = env!("CARGO_BIN_EXE_wire");
+    for args in [
+        vec!["ls", "--root", missing.to_str().unwrap()],
+        vec!["trace", "/api/v1/orders", "--root", missing.to_str().unwrap()],
+        vec!["from", "a.rs:1", "--root", missing.to_str().unwrap()],
+    ] {
+        let output = Command::new(bin).args(&args).output().unwrap();
+        assert_eq!(
+            output.status.code(),
+            Some(2),
+            "expected exit code 2 for {:?}, got {:?}, stderr: {}",
+            args,
+            output.status.code(),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("root path does not exist"),
+            "expected clear stderr error for {:?}, got: {}",
+            args,
+            stderr
+        );
+    }
+}
+
+#[test]
+fn test_dynamic_template_literal_binding_emitted_in_unresolved() {
+    let ws = TempWorkspace::new("dynamic-template-binding");
+    ws.write(
+        "services/orders/OrderController.java",
+        r#"
+@RestController
+@RequestMapping("/api/v1/orders")
+public class OrderController {
+    @GetMapping("/{id}")
+    public void getOrder() {}
+}
+"#,
+    );
+    ws.write(
+        "apps/web-ts/src/api/dynamicClient.ts",
+        r#"
+function getApiBase(): string {
+  return process.env.API_BASE_URL ?? '/api/v1';
+}
+
+export async function callOrderAction(action: string, body?: unknown): Promise<Response> {
+  const endpoint = `${getApiBase()}/orders/${action}`;
+  return fetch(endpoint, {
+    method: body ? 'POST' : 'GET',
+    headers: { 'content-type': 'application/json' },
+    body: body ? JSON.stringify(body) : undefined,
+  });
+}
+"#,
+    );
+
+    let res = run_trace("/api/v1/orders/{id}", &[ws.root.clone()]);
+    assert!(
+        res.unresolved.iter().any(|u| {
+            u.file == "apps/web-ts/src/api/dynamicClient.ts"
+                && u.role_hint == Role::Call
+                && u.partial_anchor.as_deref() == Some("/orders/*")
+                && u.snippet.contains("fetch(endpoint")
+        }),
+        "expected dynamicClient.ts `const endpoint = ...; fetch(endpoint)` in unresolved, got: {:?}",
+        res.unresolved
+    );
+
+    let text = format_trace_text(&res, 4096, false);
+    assert!(
+        text.contains("unresolved:") && text.contains("[CALL?]") && text.contains("dynamicClient.ts"),
+        "expected formatted unresolved section with [CALL?] and dynamicClient.ts:\n{}",
+        text
+    );
+}
+
+#[test]
+fn test_path_variable_not_emitted_as_route() {
+    let ws = TempWorkspace::new("path-variable-no-false-route");
+    ws.write(
+        "api/OrderController.java",
+        r#"
+@RestController
+@RequestMapping("/api/v1/orders")
+public class OrderController {
+    @GetMapping("/{id}")
+    public Order getOrder(
+        @PathVariable("id")
+        String id
+    ) {
+        return null;
+    }
+}
+"#,
+    );
+    ws.write(
+        "api/JaxRsResource.java",
+        r#"
+@Path("/api/v1/items")
+public class JaxRsResource {
+    @Path("/{itemId}")
+    public Item getItem(
+        @PathParam("itemId")
+        String itemId
+    ) {
+        return null;
+    }
+}
+"#,
+    );
+
+    let ls = run_ls(Some(ContractKind::Route), &[ws.root.clone()]);
+    assert!(
+        !ls.contracts.iter().any(|c| c.anchor == "/api/v1/orders/id" || c.anchor == "/id"),
+        "@PathVariable must NOT emit a fake route, got: {:?}",
+        ls.contracts
+    );
+    assert!(
+        !ls.contracts.iter().any(|c| c.anchor.contains("itemId") && !c.anchor.contains('*')),
+        "@PathParam must NOT emit a fake route, got: {:?}",
+        ls.contracts
+    );
+    assert!(
+        ls.contracts.iter().any(|c| c.anchor == "/api/v1/orders/*"),
+        "expected real @GetMapping route, got: {:?}",
+        ls.contracts
+    );
+    assert!(
+        ls.contracts.iter().any(|c| c.anchor == "/api/v1/items/*"),
+        "expected genuine JAX-RS @Path route, got: {:?}",
+        ls.contracts
+    );
+}
+
+#[test]
+fn test_secret_config_values_masked_as_redacted() {
+    let ws = TempWorkspace::new("secret-redaction");
+    ws.write(
+        ".env",
+        r#"
+DB_PASSWORD=hunter2
+JWT_SECRET=super-secret-value
+STRIPE_API_KEY=sk_live_99999
+AUTH_TOKEN=tok_abc_123
+SERVICE_APIKEY=key_xyz
+SSH_PRIVATE_KEY=-----BEGIN-KEY-----
+ADMIN_PASSWD=p@ss
+DATABASE_URL=postgres://db:5432/app
+"#,
+    );
+    ws.write(
+        "app.py",
+        r#"
+import os
+pw = os.getenv("DB_PASSWORD")
+db = os.getenv("DATABASE_URL")
+"#,
+    );
+
+    for secret_key in [
+        "DB_PASSWORD",
+        "JWT_SECRET",
+        "STRIPE_API_KEY",
+        "AUTH_TOKEN",
+        "SERVICE_APIKEY",
+        "SSH_PRIVATE_KEY",
+        "ADMIN_PASSWD",
+    ] {
+        let res = run_trace(secret_key, &[ws.root.clone()]);
+        let def = res
+            .hits
+            .iter()
+            .find(|h| h.role == Role::ConfigDef)
+            .unwrap_or_else(|| panic!("expected CONFIG_DEF for {}", secret_key));
+        assert!(
+            def.snippet.contains("<redacted>"),
+            "expected <redacted> in snippet for {}, got: {}",
+            secret_key,
+            def.snippet
+        );
+        let text = format_trace_text(&res, 4096, true);
+        assert!(
+            !text.contains("hunter2")
+                && !text.contains("super-secret-value")
+                && !text.contains("sk_live_99999")
+                && !text.contains("tok_abc_123")
+                && !text.contains("key_xyz")
+                && !text.contains("BEGIN-KEY")
+                && !text.contains("p@ss"),
+            "raw secret leaked in trace text for {}:\n{}",
+            secret_key,
+            text
+        );
+    }
+
+    // Non-secret config values remain visible
+    let db_res = run_trace("DATABASE_URL", &[ws.root.clone()]);
+    let db_def = db_res
+        .hits
+        .iter()
+        .find(|h| h.role == Role::ConfigDef)
+        .expect("expected CONFIG_DEF for DATABASE_URL");
+    assert!(
+        db_def.snippet.contains("postgres://db:5432/app"),
+        "non-secret DATABASE_URL should not be redacted, got: {}",
+        db_def.snippet
+    );
+}
+
+#[test]
+fn test_multiline_http_and_router_call_extraction() {
+    let ws = TempWorkspace::new("multiline-calls");
+    ws.write(
+        "web/client.ts",
+        r#"
+export async function createOrder(id: string, body: unknown) {
+    await fetch(
+        `/api/v1/orders/${id}`,
+        {
+            method: "POST",
+            body: JSON.stringify(body),
+        }
+    );
+    await axios.post(
+        "/api/v1/orders/bulk",
+        body
+    );
+}
+"#,
+    );
+    ws.write(
+        "py/api.py",
+        r#"
+from fastapi import APIRouter
+import requests
+
+router = APIRouter(
+    prefix="/api/v1/orders",
+    tags=["orders"],
+)
+
+@router.post(
+    "/{id}",
+    status_code=201,
+)
+async def update_order(id: str):
+    requests.post(
+        "http://billing:8080/api/v1/orders/bulk",
+        json={"id": id},
+    )
+    return {"id": id}
+"#,
+    );
+
+    let order_res = run_trace("/api/v1/orders/{id}", &[ws.root.clone()]);
+    assert!(
+        order_res
+            .hits
+            .iter()
+            .any(|h| h.role == Role::Call && h.lang == Lang::TypeScript),
+        "expected multi-line TS fetch() CALL hit, got: {:?}",
+        order_res.hits
+    );
+    assert!(
+        order_res.hits.iter().any(|h| {
+            h.role == Role::Serve
+                && h.lang == Lang::Python
+                && h.symbol.as_deref() == Some("update_order")
+        }),
+        "expected multi-line Python APIRouter + @router.post SERVE hit with symbol update_order, got: {:?}",
+        order_res.hits
+    );
+
+    let bulk_res = run_trace("/api/v1/orders/bulk", &[ws.root.clone()]);
+    assert!(
+        bulk_res
+            .hits
+            .iter()
+            .any(|h| h.role == Role::Call && h.lang == Lang::TypeScript),
+        "expected multi-line TS axios.post() CALL hit, got: {:?}",
+        bulk_res.hits
+    );
+    assert!(
+        bulk_res
+            .hits
+            .iter()
+            .any(|h| h.role == Role::Call && h.lang == Lang::Python),
+        "expected multi-line Python requests.post() CALL hit, got: {:?}",
+        bulk_res.hits
+    );
+}
+
+#[test]
+fn test_all_caps_topic_and_table_fallback_and_explicit_kind() {
+    let ws = TempWorkspace::new("all-caps-fallback");
+    ws.write(
+        "svc/events.py",
+        r#"
+producer.send("ORDER_EVENTS", b"payload")
+consumer.subscribe(["ORDER_EVENTS"])
+"#,
+    );
+    ws.write(
+        "db/schema.sql",
+        r#"
+CREATE TABLE USER_ACCOUNTS (
+    id BIGINT PRIMARY KEY
+);
+SELECT id FROM USER_ACCOUNTS;
+"#,
+    );
+    ws.write(
+        "svc/impl.rs",
+        r#"
+impl OrderRepo for PgOrderRepo {}
+"#,
+    );
+
+    // Auto-inferred Env for ALL_CAPS yields 0 hits -> retries with kind = None
+    let topic_res = run_trace("ORDER_EVENTS", &[ws.root.clone()]);
+    assert_eq!(topic_res.kind, Some(ContractKind::Topic));
+    assert!(
+        topic_res.hits.iter().any(|h| h.role == Role::Produce),
+        "expected PRODUCE hit for ALL_CAPS topic ORDER_EVENTS, got: {:?}",
+        topic_res.hits
+    );
+    assert!(
+        topic_res.hits.iter().any(|h| h.role == Role::Consume),
+        "expected CONSUME hit for ALL_CAPS topic ORDER_EVENTS, got: {:?}",
+        topic_res.hits
+    );
+
+    let table_res = run_trace("USER_ACCOUNTS", &[ws.root.clone()]);
+    assert_eq!(table_res.kind, Some(ContractKind::Table));
+    assert!(
+        table_res.hits.iter().any(|h| h.role == Role::TableDef),
+        "expected TABLE_DEF hit for ALL_CAPS table USER_ACCOUNTS, got: {:?}",
+        table_res.hits
+    );
+    assert!(
+        table_res.hits.iter().any(|h| h.role == Role::Query),
+        "expected QUERY hit for ALL_CAPS table USER_ACCOUNTS, got: {:?}",
+        table_res.hits
+    );
+
+    // Explicit `--kind env` must NOT fall back to topic
+    let env_only = run_trace_with_kind("ORDER_EVENTS", Some(ContractKind::Env), &[ws.root.clone()]);
+    assert!(
+        env_only.hits.is_empty(),
+        "explicit --kind env should not return topic hits: {:?}",
+        env_only.hits
+    );
+
+    // Explicit `--kind di` on `wire ls` and `wire trace`
+    let di_ls = run_ls(Some(ContractKind::Di), &[ws.root.clone()]);
+    assert!(
+        di_ls.contracts.iter().any(|c| c.anchor == "OrderRepo"),
+        "expected DI contract OrderRepo in ls --kind di, got: {:?}",
+        di_ls.contracts
+    );
+    let bin = env!("CARGO_BIN_EXE_wire");
+    let out = Command::new(bin)
+        .args(["ls", "--kind", "di", "--root", ws.root.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    assert!(String::from_utf8_lossy(&out.stdout).contains("OrderRepo"));
+
+    let out_trace = Command::new(bin)
+        .args([
+            "trace",
+            "ORDER_EVENTS",
+            "--kind",
+            "topic",
+            "--root",
+            ws.root.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(out_trace.status.success());
+    assert!(String::from_utf8_lossy(&out_trace.stdout).contains("[PRODUCE]"));
+}
+
+#[test]
+fn test_constant_resolution_scope_no_cross_file_bare_var_leak() {
+    let ws = TempWorkspace::new("const-scope");
+    ws.write(
+        "other-service/defs.ts",
+        r#"
+const url = "/api/v1/secret-admin";
+const message = "unrelated.topic";
+"#,
+    );
+    ws.write(
+        "orders-service/client.ts",
+        r#"
+export function sendDynamic(url: string) {
+    return fetch(url);
+}
+"#,
+    );
+    ws.write(
+        "orders-service/publisher.java",
+        r#"
+public class Publisher {
+    public void emit(String message) {
+        kafkaTemplate.send(message, "body");
+    }
+}
+"#,
+    );
+
+    let route_res = run_trace("/api/v1/secret-admin", &[ws.root.clone()]);
+    assert!(
+        !route_res
+            .hits
+            .iter()
+            .any(|h| h.file == "orders-service/client.ts"),
+        "bare variable `url` must NOT resolve to another file's `const url`: {:?}",
+        route_res.hits
+    );
+
+    let topic_res = run_trace("unrelated.topic", &[ws.root.clone()]);
+    assert!(
+        !topic_res
+            .hits
+            .iter()
+            .any(|h| h.file == "orders-service/publisher.java"),
+        "bare variable `message` must NOT resolve across unrelated languages/files: {:?}",
+        topic_res.hits
     );
 }
 

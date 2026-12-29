@@ -1,15 +1,33 @@
 use std::collections::HashMap;
-use std::fs::{self, File};
+use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::{Instant, SystemTime};
 
 use ignore::WalkBuilder;
+use serde::Serialize;
 use zip::ZipArchive;
 
-use crate::classfile::{parse_class, ClassFile};
+use crate::classfile::{parse_class_with_mode, ClassFile, ParseMode};
 
 const SKIP_DIRS: &[&str] = &[".git", "node_modules", ".codegraph"];
+
+/// Maximum uncompressed size allowed for a single `.class` entry inside a JAR (16 MB).
+pub const MAX_CLASS_ENTRY_BYTES: u64 = 16 * 1024 * 1024;
+/// Maximum cumulative uncompressed bytes read across all JAR entries (128 MB).
+pub const MAX_TOTAL_JAR_BYTES: u64 = 128 * 1024 * 1024;
+
+/// Initial `Vec::with_capacity` cap so untrusted ZIP headers cannot trigger OOM.
+const MAX_INITIAL_CAPACITY: u64 = 64 * 1024;
+
+/// Deterministic freshness state of a compiled `.class` file relative to its `.java` source.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Staleness {
+    Fresh,
+    Stale,
+    Unknown,
+}
 
 #[derive(Debug, Clone)]
 pub struct LoadedClass {
@@ -17,7 +35,7 @@ pub struct LoadedClass {
     /// Display path of the `.class` file (or `foo.jar!/pkg/Foo.class`)
     pub location: String,
     pub source_path: Option<String>,
-    pub stale: bool,
+    pub staleness: Staleness,
 }
 
 pub struct WorkspaceIndex {
@@ -27,13 +45,30 @@ pub struct WorkspaceIndex {
     pub parse_errors: usize,
 }
 
-pub fn load_workspace(root: &Path) -> Result<WorkspaceIndex, String> {
+pub fn should_skip_jar(path: &Path) -> bool {
+    let name = match path.file_name().and_then(|n| n.to_str()) {
+        Some(n) => n.to_ascii_lowercase(),
+        None => return false,
+    };
+    name == "gradle-wrapper.jar"
+        || name.ends_with("-sources.jar")
+        || name.ends_with("-javadoc.jar")
+}
+
+pub fn load_workspace(
+    root: &Path,
+    include_jars: bool,
+    mode: ParseMode<'_>,
+) -> Result<WorkspaceIndex, String> {
+    if !root.exists() {
+        return Err(format!("root path does not exist: {}", root.display()));
+    }
+
     let start = Instant::now();
-    let mut class_paths: Vec<PathBuf> = Vec::new();
+    let mut class_entries: Vec<(PathBuf, Option<SystemTime>)> = Vec::new();
     let mut jar_paths: Vec<PathBuf> = Vec::new();
-    // Map: normalized suffix (e.g. `com/example/OrderService.java`) or filename -> Vec<(PathBuf, SystemTime)>
-    let mut java_by_suffix: HashMap<String, (PathBuf, Option<SystemTime>)> = HashMap::new();
-    let mut java_by_name: HashMap<String, Vec<(PathBuf, Option<SystemTime>)>> = HashMap::new();
+    // Map: filename (e.g. `OrderService.java`) -> Vec<(normalized_rel_path, mtime)>
+    let mut java_by_name: HashMap<String, Vec<(String, Option<SystemTime>)>> = HashMap::new();
 
     let walker = WalkBuilder::new(root)
         .standard_filters(false)
@@ -60,111 +95,110 @@ pub fn load_workspace(root: &Path) -> Result<WorkspaceIndex, String> {
             None => continue,
         };
         match ext.as_str() {
-            "class" => class_paths.push(path.to_path_buf()),
-            "jar" => jar_paths.push(path.to_path_buf()),
+            "class" => {
+                let mtime = entry.metadata().ok().and_then(|m| m.modified().ok());
+                class_entries.push((path.to_path_buf(), mtime));
+            }
+            "jar" if include_jars && !should_skip_jar(path) => {
+                jar_paths.push(path.to_path_buf());
+            }
             "java" => {
-                let mtime = fs::metadata(path).and_then(|m| m.modified()).ok();
+                let mtime = entry.metadata().ok().and_then(|m| m.modified().ok());
                 let rel = path
                     .strip_prefix(root)
                     .unwrap_or(path)
                     .to_string_lossy()
                     .replace('\\', "/");
-                java_by_suffix.insert(rel.clone(), (path.to_path_buf(), mtime));
                 if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
                     java_by_name
                         .entry(name.to_string())
                         .or_default()
-                        .push((path.to_path_buf(), mtime));
+                        .push((rel, mtime));
                 }
             }
             _ => {}
         }
     }
 
-    let mut classes = Vec::new();
-    let mut parse_errors = 0usize;
-
-    for path in &class_paths {
-        let bytes = match fs::read(path) {
-            Ok(b) => b,
-            Err(_) => {
-                parse_errors += 1;
-                continue;
-            }
-        };
-        let cf = match parse_class(&bytes) {
-            Ok(c) => c,
-            Err(_) => {
-                parse_errors += 1;
-                continue;
-            }
-        };
-        let class_mtime = fs::metadata(path).and_then(|m| m.modified()).ok();
-        let (source_path, stale) = find_source_and_staleness(
-            root,
-            &cf,
-            class_mtime,
-            &java_by_suffix,
-            &java_by_name,
-        );
-        let rel = path
-            .strip_prefix(root)
-            .unwrap_or(path)
-            .to_string_lossy()
-            .replace('\\', "/");
-        classes.push(LoadedClass {
-            class: cf,
-            location: rel,
-            source_path,
-            stale,
-        });
-    }
+    let (mut classes, mut parse_errors) =
+        parse_loose_classes(root, &class_entries, &java_by_name, mode);
 
     let mut jar_files_scanned = 0usize;
-    for jar_path in &jar_paths {
-        let file = match File::open(jar_path) {
-            Ok(f) => f,
-            Err(_) => {
-                parse_errors += 1;
-                continue;
-            }
-        };
-        let mut archive = match ZipArchive::new(file) {
-            Ok(a) => a,
-            Err(_) => {
-                parse_errors += 1;
-                continue;
-            }
-        };
-        jar_files_scanned += 1;
-        let jar_rel = jar_path
-            .strip_prefix(root)
-            .unwrap_or(jar_path)
-            .to_string_lossy()
-            .replace('\\', "/");
+    let mut total_jar_bytes = 0u64;
 
-        for idx in 0..archive.len() {
-            let mut item = match archive.by_index(idx) {
-                Ok(i) => i,
-                Err(_) => continue,
-            };
-            let name = item.name().to_string();
-            if !name.ends_with(".class") || name == "module-info.class" {
-                continue;
-            }
-            let mut bytes = Vec::with_capacity(item.size() as usize);
-            if item.read_to_end(&mut bytes).is_err() {
+    if include_jars {
+        'jars: for jar_path in &jar_paths {
+            if total_jar_bytes >= MAX_TOTAL_JAR_BYTES {
                 parse_errors += 1;
-                continue;
+                break;
             }
-            match parse_class(&bytes) {
-                Ok(cf) => classes.push(LoadedClass {
-                    class: cf,
-                    location: format!("{jar_rel}!/{name}"),
-                    source_path: None,
-                    stale: false,
-                }),
-                Err(_) => parse_errors += 1,
+            let file = match File::open(jar_path) {
+                Ok(f) => f,
+                Err(_) => {
+                    parse_errors += 1;
+                    continue;
+                }
+            };
+            let mut archive = match ZipArchive::new(file) {
+                Ok(a) => a,
+                Err(_) => {
+                    parse_errors += 1;
+                    continue;
+                }
+            };
+            jar_files_scanned += 1;
+            let jar_rel = jar_path
+                .strip_prefix(root)
+                .unwrap_or(jar_path)
+                .to_string_lossy()
+                .replace('\\', "/");
+
+            for idx in 0..archive.len() {
+                let remaining = MAX_TOTAL_JAR_BYTES.saturating_sub(total_jar_bytes);
+                if remaining == 0 {
+                    parse_errors += 1;
+                    break 'jars;
+                }
+                let mut item = match archive.by_index(idx) {
+                    Ok(i) => i,
+                    Err(_) => {
+                        parse_errors += 1;
+                        continue;
+                    }
+                };
+                let name = item.name().to_string();
+                if !name.ends_with(".class") || name == "module-info.class" {
+                    continue;
+                }
+
+                let entry_cap = MAX_CLASS_ENTRY_BYTES.min(remaining);
+                let init_cap = item.size().min(entry_cap).min(MAX_INITIAL_CAPACITY) as usize;
+                let mut bytes = Vec::with_capacity(init_cap);
+                let read_limit = entry_cap.saturating_add(1);
+                if item.by_ref().take(read_limit).read_to_end(&mut bytes).is_err() {
+                    parse_errors += 1;
+                    continue;
+                }
+                let read_len = bytes.len() as u64;
+                if read_len > MAX_CLASS_ENTRY_BYTES {
+                    parse_errors += 1;
+                    continue;
+                }
+                if read_len > remaining {
+                    parse_errors += 1;
+                    break 'jars;
+                }
+                total_jar_bytes += read_len;
+
+                match parse_class_with_mode(&bytes, mode) {
+                    Ok(cf) => classes.push(LoadedClass {
+                        class: cf,
+                        location: format!("{jar_rel}!/{name}"),
+                        source_path: None,
+                        staleness: Staleness::Unknown,
+                    }),
+                    Err(_) => parse_errors += 1,
+                }
             }
         }
     }
@@ -179,16 +213,112 @@ pub fn load_workspace(root: &Path) -> Result<WorkspaceIndex, String> {
     })
 }
 
-fn find_source_and_staleness(
+fn parse_loose_classes(
     root: &Path,
+    class_entries: &[(PathBuf, Option<SystemTime>)],
+    java_by_name: &HashMap<String, Vec<(String, Option<SystemTime>)>>,
+    mode: ParseMode<'_>,
+) -> (Vec<LoadedClass>, usize) {
+    if class_entries.is_empty() {
+        return (Vec::new(), 0);
+    }
+
+    let worker_count = if class_entries.len() < 32 {
+        1
+    } else {
+        std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .min(8)
+            .min(class_entries.len())
+    };
+
+    if worker_count <= 1 {
+        return parse_class_chunk(root, class_entries, java_by_name, mode);
+    }
+
+    let chunk_size = class_entries.len().div_ceil(worker_count);
+    let mut all_classes = Vec::with_capacity(class_entries.len());
+    let mut total_errors = 0usize;
+
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = class_entries
+            .chunks(chunk_size)
+            .map(|chunk| scope.spawn(move || parse_class_chunk(root, chunk, java_by_name, mode)))
+            .collect();
+
+        for handle in handles {
+            match handle.join() {
+                Ok((mut part_classes, part_errors)) => {
+                    all_classes.append(&mut part_classes);
+                    total_errors += part_errors;
+                }
+                Err(_) => {
+                    total_errors += 1;
+                }
+            }
+        }
+    });
+
+    (all_classes, total_errors)
+}
+
+fn parse_class_chunk(
+    root: &Path,
+    chunk: &[(PathBuf, Option<SystemTime>)],
+    java_by_name: &HashMap<String, Vec<(String, Option<SystemTime>)>>,
+    mode: ParseMode<'_>,
+) -> (Vec<LoadedClass>, usize) {
+    let mut classes = Vec::with_capacity(chunk.len());
+    let mut errors = 0usize;
+
+    for (path, class_mtime) in chunk {
+        let bytes = match std::fs::read(path) {
+            Ok(b) => b,
+            Err(_) => {
+                errors += 1;
+                continue;
+            }
+        };
+        let cf = match parse_class_with_mode(&bytes, mode) {
+            Ok(c) => c,
+            Err(_) => {
+                errors += 1;
+                continue;
+            }
+        };
+        let (source_path, staleness) =
+            find_source_and_staleness(&cf, *class_mtime, java_by_name);
+        let rel = path
+            .strip_prefix(root)
+            .unwrap_or(path)
+            .to_string_lossy()
+            .replace('\\', "/");
+        classes.push(LoadedClass {
+            class: cf,
+            location: rel,
+            source_path,
+            staleness,
+        });
+    }
+
+    (classes, errors)
+}
+
+fn find_source_and_staleness(
     cf: &ClassFile,
     class_mtime: Option<SystemTime>,
-    java_by_suffix: &HashMap<String, (PathBuf, Option<SystemTime>)>,
-    java_by_name: &HashMap<String, Vec<(PathBuf, Option<SystemTime>)>>,
-) -> (Option<String>, bool) {
+    java_by_name: &HashMap<String, Vec<(String, Option<SystemTime>)>>,
+) -> (Option<String>, Staleness) {
     let sf = match &cf.source_file {
         Some(s) => s,
-        None => return (None, false),
+        None => return (None, Staleness::Unknown),
+    };
+
+    // O(1) lookup by filename; only inspect the few candidates sharing this name.
+    let candidates = match java_by_name.get(sf) {
+        Some(list) => list,
+        None => return (None, Staleness::Unknown),
     };
 
     let pkg_prefix = cf
@@ -196,36 +326,33 @@ fn find_source_and_staleness(
         .rsplit_once('/')
         .map(|(pkg, _)| format!("{pkg}/{sf}"))
         .unwrap_or_else(|| sf.clone());
+    let pkg_suffix = format!("/{pkg_prefix}");
 
-    // Prefer exact package+SourceFile suffix match (e.g. `src/main/java/com/example/Foo.java`)
-    let matched = java_by_suffix
+    let matched = candidates
         .iter()
-        .find(|(rel, _)| *rel == &pkg_prefix || rel.ends_with(&format!("/{pkg_prefix}")))
-        .map(|(_, entry)| entry.clone())
+        .find(|(rel, _)| rel == &pkg_prefix || rel.ends_with(&pkg_suffix))
         .or_else(|| {
-            // Fall back to unique filename match
-            java_by_name.get(sf).and_then(|list| {
-                if list.len() == 1 {
-                    Some(list[0].clone())
-                } else {
-                    None
-                }
-            })
+            if candidates.len() == 1 {
+                Some(&candidates[0])
+            } else {
+                None
+            }
         });
 
     match matched {
-        Some((src_path, java_mtime)) => {
-            let stale = match (java_mtime, class_mtime) {
-                (Some(jm), Some(cm)) => jm > cm,
-                _ => false,
+        Some((rel, java_mtime)) => {
+            let staleness = match (*java_mtime, class_mtime) {
+                (Some(jm), Some(cm)) => {
+                    if jm > cm {
+                        Staleness::Stale
+                    } else {
+                        Staleness::Fresh
+                    }
+                }
+                _ => Staleness::Unknown,
             };
-            let rel = src_path
-                .strip_prefix(root)
-                .unwrap_or(&src_path)
-                .to_string_lossy()
-                .replace('\\', "/");
-            (Some(rel), stale)
+            (Some(rel.clone()), staleness)
         }
-        None => (None, false),
+        None => (None, Staleness::Unknown),
     }
 }
