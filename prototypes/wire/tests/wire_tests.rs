@@ -1042,3 +1042,314 @@ def start():
     );
 }
 
+#[test]
+fn test_go_servemux_method_prefix_normalization_and_trace() {
+    assert_eq!(normalize_route("POST /ingest"), "/ingest");
+    assert_eq!(normalize_route("GET /events"), "/events");
+    assert_eq!(normalize_route("DELETE /items/{id}"), "/items/*");
+    assert_eq!(normalize_route("GET example.com/path"), "/path");
+    assert_eq!(normalize_route("GET example.com/items/{id}"), "/items/*");
+    assert_eq!(normalize_route("GET /{$}"), "/");
+
+    let ws = TempWorkspace::new("go-servemux-verb");
+    ws.write(
+        "hub/main.go",
+        r#"
+package main
+
+import "net/http"
+
+func routes(h *hub) *http.ServeMux {
+    mux := http.NewServeMux()
+    mux.HandleFunc("POST /ingest", h.ingest)
+    mux.HandleFunc("GET /events", h.events)
+    mux.HandleFunc("DELETE /items/{id}", h.deleteItem)
+    mux.HandleFunc("GET example.com/healthz", h.health)
+    return mux
+}
+"#,
+    );
+    ws.write(
+        "hub/main_test.go",
+        r#"
+package main
+
+import (
+    "net/http"
+    "strings"
+)
+
+func testIngest(srv *httptest.Server, body string) {
+    req, _ := http.NewRequest("POST", srv.URL+"/ingest", strings.NewReader(body))
+    _ = req
+}
+"#,
+    );
+    ws.write(
+        "studio/unrelated.py",
+        r#"
+URL = "https://other.example.com/news/archive/"
+"#,
+    );
+
+    let ingest = run_trace("/ingest", &[ws.root.clone()]);
+    assert!(
+        ingest
+            .hits
+            .iter()
+            .any(|h| h.role == Role::Serve && h.lang == Lang::Go && h.file == "hub/main.go" && h.anchor == "/ingest"),
+        "expected Go SERVE hit for HandleFunc(\"POST /ingest\"), got: {:?}",
+        ingest.hits
+    );
+    assert!(
+        ingest
+            .hits
+            .iter()
+            .any(|h| h.role == Role::Call && h.lang == Lang::Go && h.file == "hub/main_test.go" && h.anchor == "/ingest"),
+        "expected Go CALL hit for http.NewRequest(\"POST\", baseURL+\"/ingest\"), got: {:?}",
+        ingest.hits
+    );
+
+    let items = run_trace("/items/{id}", &[ws.root.clone()]);
+    assert!(
+        items
+            .hits
+            .iter()
+            .any(|h| h.role == Role::Serve && h.anchor == "/items/*"),
+        "expected Go SERVE hit for DELETE /items/{{id}}, got: {:?}",
+        items.hits
+    );
+
+    let health = run_trace("/healthz", &[ws.root.clone()]);
+    assert!(
+        health
+            .hits
+            .iter()
+            .any(|h| h.role == Role::Serve && h.anchor == "/healthz"),
+        "expected Go SERVE hit for GET example.com/healthz, got: {:?}",
+        health.hits
+    );
+
+    let ls = run_ls(Some(ContractKind::Route), &[ws.root.clone()]);
+    assert!(
+        !ls.contracts.iter().any(|c| c.anchor.starts_with("/POST/") || c.anchor.starts_with("/GET/") || c.anchor.starts_with("/DELETE/")),
+        "ServeMux verb prefixes must not remain in route anchors: {:?}",
+        ls.contracts
+    );
+}
+
+#[test]
+fn test_header_and_dict_get_not_emitted_as_routes() {
+    let ws = TempWorkspace::new("no-header-dict-routes");
+    ws.write(
+        "go-svc/handler.go",
+        r#"
+package handler
+
+import "net/http"
+
+func handle(w http.ResponseWriter, r *http.Request) {
+    _ = r.Header.Get("X-Hub-Key")
+    _ = r.Header.Get("Authorization")
+    _ = r.Header.Get("Content-Type")
+    q := r.URL.Query()
+    _ = q.Get("after")
+    _ = env.Get("SOME_VAR")
+    _ = params.Get("Location")
+}
+"#,
+    );
+    ws.write(
+        "web/middleware.ts",
+        r#"
+export function check(req: Request, map: Map<string, string>) {
+    const auth = req.headers.get("Authorization");
+    const ct = headers.get("Content-Type");
+    const val = map.get("X-Hub-Key");
+    const p = params.get("after");
+    return { auth, ct, val, p };
+}
+"#,
+    );
+    ws.write(
+        "py-svc/auth.py",
+        r#"
+def check(req, headers, data, session, client):
+    a = req.headers.get("Authorization")
+    b = headers.get("Content-Type")
+    c = data.get("X-Hub-Key")
+    d = session.get("user_id")
+    e = client.get("cache_key")
+    return a, b, c, d, e
+"#,
+    );
+
+    let ls = run_ls(Some(ContractKind::Route), &[ws.root.clone()]);
+    assert!(
+        ls.contracts.is_empty(),
+        "header/dict/query/session .get/.Get calls must NOT emit routes, got: {:?}",
+        ls.contracts
+    );
+}
+
+#[test]
+fn test_all_wildcard_routes_never_match_concrete_route_queries() {
+    assert!(!routes_match("/api/promo-revalidate", "/*/*"));
+    assert!(!routes_match("/content/news/hot", "/*/*/*"));
+    assert!(!routes_match("/ingest", "/*"));
+    assert!(!routes_match("/api/promo-revalidate", "/api/*"));
+    assert!(routes_match("/", "/"));
+    assert!(!routes_match("/", "/ingest"));
+    assert!(!partial_route_matches("/api/promo-revalidate", "/*/*"));
+    assert!(!partial_route_matches("/content/news/hot", "/*/*/*"));
+    assert!(!partial_route_matches("/ingest", "/*"));
+
+    let ws = TempWorkspace::new("no-all-wildcard-match");
+    ws.write(
+        "web/app/api/promo-revalidate/route.ts",
+        r#"
+export async function POST(request: Request) {
+    return Response.json({ ok: true });
+}
+"#,
+    );
+    ws.write(
+        "studio/fb.py",
+        r#"
+import requests
+
+GRAPH_BASE = "https://graph.facebook.com"
+VERSION_UPLOAD = "v21.0"
+
+def check_video(video_id):
+    return requests.get(f"{GRAPH_BASE}/{VERSION_UPLOAD}/{video_id}")
+
+def check_unknown(base, ver, item_id):
+    return requests.get(f"{base}/{ver}/{item_id}")
+"#,
+    );
+    ws.write(
+        "web/fb.ts",
+        r#"
+export async function ping(version: string) {
+    return fetch(`https://graph.facebook.com/${version}/`);
+}
+"#,
+    );
+
+    let res = run_trace("/api/promo-revalidate", &[ws.root.clone()]);
+    assert!(
+        res.hits
+            .iter()
+            .any(|h| h.role == Role::Serve && h.file.contains("promo-revalidate/route.ts")),
+        "expected Next.js SERVE hit, got: {:?}",
+        res.hits
+    );
+    assert!(
+        !res.hits.iter().any(|h| h.file.contains("studio/fb.py")),
+        "all-wildcard requests.get(f\"{{BASE}}/{{VER}}/{{id}}\") must NOT match /api/promo-revalidate: {:?}",
+        res.hits
+    );
+    assert!(
+        !res.unresolved.iter().any(|u| u.file.contains("studio/fb.py")),
+        "all-wildcard unresolved call must NOT pollute /api/promo-revalidate unresolved: {:?}",
+        res.unresolved
+    );
+
+    let ls = run_ls(Some(ContractKind::Route), &[ws.root.clone()]);
+    assert!(
+        !ls.contracts
+            .iter()
+            .any(|c| c.anchor == "/*" || c.anchor == "/*/*" || c.anchor == "/*/*/*"),
+        "all-wildcard dynamic URLs must be classified as unresolved, not verified route contracts: {:?}",
+        ls.contracts
+    );
+}
+
+#[test]
+fn test_go_custom_http_client_concat_and_tight_constant_prefix_matching() {
+    let ws = TempWorkspace::new("go-client-concat-and-const");
+    ws.write(
+        "studio/content_router.py",
+        r#"
+from fastapi import APIRouter
+
+router = APIRouter(prefix="/content")
+
+@router.post("/news/hot")
+async def trigger_news_hot():
+    return {"ok": True}
+"#,
+    );
+    ws.write(
+        "studio/news_post.py",
+        r#"
+HONE_SITE = "https://www.honekrasae.com/content/"
+"#,
+    );
+    ws.write(
+        "worker/reels.go",
+        r#"
+package service
+
+import (
+    "context"
+    "net/http"
+    "net/url"
+)
+
+func postPhoto(ctx context.Context, studioHTTP *http.Client, studioURL, reelID string) {
+    resp, _ := studioHTTP.Post(studioURL+"/content/news/hot?video_id="+url.QueryEscape(reelID), "", nil)
+    _ = resp
+    req, _ := http.NewRequestWithContext(ctx, "GET", studioURL+"/content/news/status", nil)
+    _, _ = studioHTTP.Do(req)
+    _, _ = studioHTTP.Get(studioURL + "/content/news/latest?limit=5")
+}
+"#,
+    );
+
+    let hot = run_trace("/content/news/hot", &[ws.root.clone()]);
+    assert!(
+        hot.hits
+            .iter()
+            .any(|h| h.role == Role::Serve && h.lang == Lang::Python && h.file == "studio/content_router.py"),
+        "expected Python SERVE hit for /content/news/hot, got: {:?}",
+        hot.hits
+    );
+    assert!(
+        hot.hits
+            .iter()
+            .any(|h| h.role == Role::Call && h.lang == Lang::Go && h.file == "worker/reels.go" && h.anchor == "/content/news/hot"),
+        "expected Go CALL hit for studioHTTP.Post(studioURL+\"/content/news/hot?...\"), got: {:?}",
+        hot.hits
+    );
+    assert!(
+        !hot.hits
+            .iter()
+            .any(|h| h.role == Role::ConfigDef && h.anchor.contains("HONE_SITE")),
+        "unrelated 1-segment external base URL HONE_SITE must NOT match /content/news/hot: {:?}",
+        hot.hits
+    );
+
+    let status = run_trace("/content/news/status", &[ws.root.clone()]);
+    assert!(
+        status
+            .hits
+            .iter()
+            .any(|h| h.role == Role::Call && h.lang == Lang::Go && h.anchor == "/content/news/status"),
+        "expected Go CALL hit for http.NewRequestWithContext with base+\"/content/news/status\", got: {:?}",
+        status.hits
+    );
+
+    let latest = run_trace("/content/news/latest", &[ws.root.clone()]);
+    assert!(
+        latest
+            .hits
+            .iter()
+            .any(|h| h.role == Role::Call && h.lang == Lang::Go && h.anchor == "/content/news/latest"),
+        "expected Go CALL hit for studioHTTP.Get(studioURL + \"/content/news/latest?limit=5\"), got: {:?}",
+        latest.hits
+    );
+}
+
+

@@ -49,15 +49,54 @@ fn re_printf_spec() -> &'static Regex {
     RE.get_or_init(|| Regex::new(r"%[sdvfuxXo]").unwrap())
 }
 
+fn is_verb_route_target(rest: &str) -> bool {
+    let r = rest.trim();
+    if r.starts_with('/')
+        || r.starts_with("http://")
+        || r.starts_with("https://")
+        || r.starts_with("ws://")
+        || r.starts_with("wss://")
+    {
+        return true;
+    }
+    // Go 1.22+ ServeMux host+path pattern: e.g. `example.com/path` or `localhost:8080/path`
+    if let Some(slash_idx) = r.find('/') {
+        let host = &r[..slash_idx];
+        !host.is_empty()
+            && !host.chars().any(|c| c.is_whitespace())
+            && (host.contains('.')
+                || host.contains(':')
+                || host.eq_ignore_ascii_case("localhost"))
+    } else {
+        false
+    }
+}
+
 /// Strip optional HTTP method prefix from a route string, returning (optional_method, path).
+/// Only strips when the remainder is a route/URL target (`/...`, `http(s)://...`, or `host/...`).
 pub fn split_http_verb(raw: &str) -> (Option<&str>, &str) {
     let trimmed = raw.trim();
     if let Some(caps) = re_http_verb_prefix().captures(trimmed) {
         let verb = caps.get(1).map(|m| m.as_str());
-        let rest = caps.get(2).map(|m| m.as_str()).unwrap_or(trimmed);
-        return (verb, rest.trim());
+        let rest = caps.get(2).map(|m| m.as_str().trim()).unwrap_or(trimmed);
+        if is_verb_route_target(rest) {
+            return (verb, rest);
+        }
     }
     (None, trimmed)
+}
+
+/// Strip a Go 1.22+ ServeMux `METHOD host/path` prefix to `/path` when `verb_present` is true.
+fn strip_servemux_host(verb_present: bool, path: &str) -> &str {
+    if verb_present
+        && !path.starts_with('/')
+        && !path.contains("://")
+    {
+        if let Some(slash_idx) = path.find('/') {
+            return &path[slash_idx..];
+        }
+    }
+    path
 }
 
 /// Normalize an HTTP/RPC route path into a canonical wildcard form.
@@ -65,25 +104,40 @@ pub fn split_http_verb(raw: &str) -> (Option<&str>, &str) {
 /// - `/api/v1/orders/{id}` -> `/api/v1/orders/*`
 /// - `/api/v1/orders/:id` -> `/api/v1/orders/*`
 /// - `/api/v1/orders/${id}` -> `/api/v1/orders/*`
+/// - `POST /ingest` -> `/ingest`
+/// - `GET example.com/items/{id}` -> `/items/*`
 /// - `http://orders:8080/api/v1/orders/<int:id>?expand=true` -> `/api/v1/orders/*`
 pub fn normalize_route(raw: &str) -> String {
-    let (_, without_verb) = split_http_verb(raw);
+    let unquoted = raw
+        .trim()
+        .trim_matches(|c| c == '"' || c == '\'' || c == '`');
+    let (verb, without_verb) = split_http_verb(unquoted);
     let mut s = without_verb
         .trim()
         .trim_matches(|c| c == '"' || c == '\'' || c == '`')
         .to_string();
 
-    // Strip scheme + host if present
+    // Strip scheme + host if present, or bare Go 1.22+ ServeMux host when verb prefix was present
     if re_scheme_host().is_match(&s) {
         s = re_scheme_host().replace(&s, "").to_string();
         if s.is_empty() {
             s.push('/');
+        }
+    } else {
+        let stripped = strip_servemux_host(verb.is_some(), &s);
+        if stripped.len() != s.len() {
+            s = stripped.to_string();
         }
     }
 
     // Strip query string and fragment
     if let Some(idx) = s.find(['?', '#']) {
         s.truncate(idx);
+    }
+
+    // Go 1.22+ ServeMux exact-end marker `/{$}` is not a wildcard segment
+    if s.contains("{$}") {
+        s = s.replace("{$}", "");
     }
 
     // Replace inline param syntaxes before segment cleanup
@@ -124,7 +178,9 @@ pub fn normalize_route(raw: &str) -> String {
 /// Join a base route prefix and a relative method/child path cleanly.
 pub fn join_route_paths(prefix: &str, suffix: &str) -> String {
     let p = prefix.trim().trim_matches(|c| c == '"' || c == '\'' || c == '`');
-    let s = suffix.trim().trim_matches(|c| c == '"' || c == '\'' || c == '`');
+    let s_raw = suffix.trim().trim_matches(|c| c == '"' || c == '\'' || c == '`');
+    let (verb, s_no_verb) = split_http_verb(s_raw);
+    let s = strip_servemux_host(verb.is_some(), s_no_verb);
 
     if p.is_empty() {
         if s.is_empty() {
@@ -245,10 +301,11 @@ pub fn relaxed_config_key(key: &str) -> String {
 /// Infer likely ContractKind from a user query anchor.
 pub fn infer_kind(anchor: &str) -> Option<ContractKind> {
     let trimmed = anchor.trim();
-    let (_, path_part) = split_http_verb(trimmed);
+    let (verb, path_part) = split_http_verb(trimmed);
     if path_part.starts_with('/')
         || path_part.starts_with("http://")
         || path_part.starts_with("https://")
+        || (verb.is_some() && path_part.contains('/'))
     {
         return Some(ContractKind::Route);
     }
@@ -287,9 +344,19 @@ pub fn normalize_query(raw: &str) -> (String, Option<ContractKind>) {
     }
 }
 
+/// Returns true if a normalized route contains at least one non-wildcard literal segment.
+pub fn route_has_literal_segment(route: &str) -> bool {
+    route
+        .split('/')
+        .any(|s| !s.is_empty() && s != "*" && s.chars().any(|c| c != '*'))
+}
+
 /// Check if two normalized routes match (supports `*` segment wildcards on either side).
+/// All-wildcard routes (e.g. `/*`, `/*/*`, `/*/*/*`) NEVER match concrete routes with literal
+/// segments, and matching requires at least one shared literal segment (and at least one shared
+/// non-generic literal segment whenever either route contains non-generic segments).
 pub fn routes_match(a: &str, b: &str) -> bool {
-    if a == b {
+    if a == "/" && b == "/" {
         return true;
     }
     let segs_a: Vec<&str> = a.split('/').filter(|s| !s.is_empty()).collect();
@@ -297,10 +364,38 @@ pub fn routes_match(a: &str, b: &str) -> bool {
     if segs_a.len() != segs_b.len() {
         return false;
     }
-    segs_a
-        .iter()
-        .zip(segs_b.iter())
-        .all(|(sa, sb)| sa == sb || *sa == "*" || *sb == "*")
+    if segs_a.is_empty() {
+        return true;
+    }
+    if !route_has_literal_segment(a) || !route_has_literal_segment(b) {
+        return false;
+    }
+
+    let mut matched_lit = 0usize;
+    let mut matched_non_generic = 0usize;
+    for (sa, sb) in segs_a.iter().zip(segs_b.iter()) {
+        if sa == sb {
+            if *sa != "*" {
+                matched_lit += 1;
+                if !is_generic_route_segment(sa) {
+                    matched_non_generic += 1;
+                }
+            }
+        } else if *sa != "*" && *sb != "*" {
+            return false;
+        }
+    }
+
+    if matched_lit == 0 {
+        return false;
+    }
+
+    let any_non_generic = segs_a.iter().any(|s| !is_generic_route_segment(s))
+        || segs_b.iter().any(|s| !is_generic_route_segment(s));
+    if any_non_generic && matched_non_generic == 0 {
+        return false;
+    }
+    true
 }
 
 /// Check if a route segment is a generic API/version prefix or wildcard that should not count as a domain match.

@@ -148,11 +148,29 @@ impl IndirectionIndex {
         if let Some(entries) = self.const_by_name.get(trimmed) {
             return entries.first();
         }
-        // Try last identifier after `.` or `::` (e.g., `TopicNames.PAYMENT_SETTLED` -> `PAYMENT_SETTLED`)
-        if let Some(last) = trimmed.rsplit(['.', ':']).next() {
-            if !last.is_empty() && last != trimmed {
+        // Try qualified lookup after `.` or `::` (e.g., `facebook.GRAPH_BASE` -> `GRAPH_BASE` in `facebook.py`),
+        // but ONLY when the prefix matches the entry's file stem or qualified container so struct fields
+        // like Go's `srv.URL` do not accidentally resolve to an unrelated `URL` constant in another file/language.
+        if let Some((prefix, last)) = trimmed
+            .rsplit_once('.')
+            .or_else(|| trimmed.rsplit_once("::"))
+        {
+            let prefix_leaf = prefix.rsplit(['.', ':']).next().unwrap_or(prefix).trim();
+            if !last.is_empty() && !prefix_leaf.is_empty() {
                 if let Some(entries) = self.const_by_name.get(last) {
-                    return entries.first();
+                    if let Some(matched) = entries.iter().find(|e| {
+                        e.qualified
+                            .as_deref()
+                            .map(|q| q.eq_ignore_ascii_case(trimmed))
+                            .unwrap_or(false)
+                            || std::path::Path::new(&e.file)
+                                .file_stem()
+                                .and_then(|s| s.to_str())
+                                .map(|stem| stem.eq_ignore_ascii_case(prefix_leaf))
+                                .unwrap_or(false)
+                    }) {
+                        return Some(matched);
+                    }
                 }
             }
         }
@@ -162,7 +180,7 @@ impl IndirectionIndex {
     /// Find config keys and constant names whose values relate to the user's trace query
     /// (for Stage 1 reverse-indirection prefiltering!).
     pub fn reverse_lookup_needles(&self, query: &str) -> Vec<String> {
-        use crate::normalize::{normalize_route, routes_match};
+        use crate::normalize::{normalize_route, route_domain_segments, routes_match};
 
         let mut needles = Vec::new();
         let q_lower = query.to_ascii_lowercase();
@@ -176,9 +194,16 @@ impl IndirectionIndex {
             {
                 return true;
             }
-            if q_is_route && (val.starts_with('/') || val.starts_with("http://") || val.starts_with("https://")) {
+            if q_is_route
+                && (val.starts_with('/')
+                    || val.starts_with("http://")
+                    || val.starts_with("https://"))
+            {
                 let norm_v = normalize_route(val);
-                if routes_match(query, &norm_v) || query.starts_with(&norm_v) {
+                let is_prefix = norm_v != "/"
+                    && !route_domain_segments(&norm_v).is_empty()
+                    && query.starts_with(&format!("{}/", norm_v));
+                if routes_match(query, &norm_v) || is_prefix {
                     return true;
                 }
             }
@@ -444,7 +469,9 @@ impl IndirectionIndex {
     fn index_java_kotlin_consts(&mut self, sf: &SourceFile, content: &str) {
         static RE_CLASS: OnceLock<Regex> = OnceLock::new();
         static RE_JAVA_CONST: OnceLock<Regex> = OnceLock::new();
+        static RE_JAVA_CONCAT: OnceLock<Regex> = OnceLock::new();
         static RE_KT_CONST: OnceLock<Regex> = OnceLock::new();
+        static RE_KT_CONCAT: OnceLock<Regex> = OnceLock::new();
 
         let re_class = RE_CLASS.get_or_init(|| {
             Regex::new(r"\b(?:class|interface|object)\s+([A-Za-z_][A-Za-z0-9_]*)").unwrap()
@@ -452,11 +479,18 @@ impl IndirectionIndex {
         let re_java = RE_JAVA_CONST.get_or_init(|| {
             Regex::new(r#"\bfinal\s+String\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*"([^"]+)""#).unwrap()
         });
+        let re_java_concat = RE_JAVA_CONCAT.get_or_init(|| {
+            Regex::new(r#"\bfinal\s+String\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*([A-Za-z_][A-Za-z0-9_.]*)\s*\+\s*"([^"]+)""#).unwrap()
+        });
         let re_kt = RE_KT_CONST.get_or_init(|| {
             Regex::new(r#"\b(?:const\s+)?val\s+([A-Za-z_][A-Za-z0-9_]*)(?:\s*:\s*String)?\s*=\s*"([^"]+)""#).unwrap()
         });
+        let re_kt_concat = RE_KT_CONCAT.get_or_init(|| {
+            Regex::new(r#"\b(?:const\s+)?val\s+([A-Za-z_][A-Za-z0-9_]*)(?:\s*:\s*String)?\s*=\s*([A-Za-z_][A-Za-z0-9_.]*)\s*\+\s*"([^"]+)""#).unwrap()
+        });
 
         let mut current_class: Option<String> = None;
+        let mut local_consts: HashMap<String, String> = HashMap::new();
         for (idx, line) in content.lines().enumerate() {
             let trimmed = line.trim();
             if trimmed.starts_with("//") || trimmed.starts_with('*') || trimmed.starts_with("/*") {
@@ -469,6 +503,7 @@ impl IndirectionIndex {
                 let name = caps.get(1).unwrap().as_str().to_string();
                 let val = caps.get(2).unwrap().as_str().to_string();
                 let qualified = current_class.as_ref().map(|c| format!("{}.{}", c, name));
+                local_consts.insert(name.clone(), val.clone());
                 self.insert_const(ConstEntry {
                     name,
                     qualified,
@@ -477,11 +512,18 @@ impl IndirectionIndex {
                     line: idx + 1,
                     lang: sf.lang,
                 });
-            } else if sf.lang == Lang::Kotlin {
-                if let Some(caps) = re_kt.captures(line) {
-                    let name = caps.get(1).unwrap().as_str().to_string();
-                    let val = caps.get(2).unwrap().as_str().to_string();
+            } else if let Some(caps) = re_java_concat.captures(line) {
+                let name = caps.get(1).unwrap().as_str().to_string();
+                let base_ref = caps.get(2).unwrap().as_str();
+                let suffix = caps.get(3).unwrap().as_str();
+                let base_val = local_consts
+                    .get(base_ref)
+                    .cloned()
+                    .or_else(|| self.lookup_const(base_ref).map(|c| c.value.clone()));
+                if let Some(bv) = base_val {
+                    let val = format!("{}{}", bv, suffix);
                     let qualified = current_class.as_ref().map(|c| format!("{}.{}", c, name));
+                    local_consts.insert(name.clone(), val.clone());
                     self.insert_const(ConstEntry {
                         name,
                         qualified,
@@ -490,6 +532,42 @@ impl IndirectionIndex {
                         line: idx + 1,
                         lang: sf.lang,
                     });
+                }
+            } else if sf.lang == Lang::Kotlin {
+                if let Some(caps) = re_kt.captures(line) {
+                    let name = caps.get(1).unwrap().as_str().to_string();
+                    let val = caps.get(2).unwrap().as_str().to_string();
+                    let qualified = current_class.as_ref().map(|c| format!("{}.{}", c, name));
+                    local_consts.insert(name.clone(), val.clone());
+                    self.insert_const(ConstEntry {
+                        name,
+                        qualified,
+                        value: val,
+                        file: sf.display_path.clone(),
+                        line: idx + 1,
+                        lang: sf.lang,
+                    });
+                } else if let Some(caps) = re_kt_concat.captures(line) {
+                    let name = caps.get(1).unwrap().as_str().to_string();
+                    let base_ref = caps.get(2).unwrap().as_str();
+                    let suffix = caps.get(3).unwrap().as_str();
+                    let base_val = local_consts
+                        .get(base_ref)
+                        .cloned()
+                        .or_else(|| self.lookup_const(base_ref).map(|c| c.value.clone()));
+                    if let Some(bv) = base_val {
+                        let val = format!("{}{}", bv, suffix);
+                        let qualified = current_class.as_ref().map(|c| format!("{}.{}", c, name));
+                        local_consts.insert(name.clone(), val.clone());
+                        self.insert_const(ConstEntry {
+                            name,
+                            qualified,
+                            value: val,
+                            file: sf.display_path.clone(),
+                            line: idx + 1,
+                            lang: sf.lang,
+                        });
+                    }
                 }
             }
         }

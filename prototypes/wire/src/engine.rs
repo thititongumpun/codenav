@@ -81,8 +81,15 @@ pub fn trace_with_index(
     for entries in indirection.config_by_key.values() {
         for entry in entries {
             let val_matches = if matches!(query_kind, Some(ContractKind::Route)) {
-                let norm_val = normalize_route(&entry.value);
-                anchors_match(&normalized, query_kind, &norm_val, ContractKind::Route)
+                if entry.value.starts_with('/')
+                    || entry.value.starts_with("http://")
+                    || entry.value.starts_with("https://")
+                {
+                    let norm_val = normalize_route(&entry.value);
+                    anchors_match(&normalized, query_kind, &norm_val, ContractKind::Route)
+                } else {
+                    false
+                }
             } else {
                 entry.value == normalized
                     || entry.value.eq_ignore_ascii_case(&normalized)
@@ -104,7 +111,15 @@ pub fn trace_with_index(
         }
     }
 
-    // Surface `[CONFIG_DEF]` entries for code constants whose *value* defines (or is a base route prefix of) the traced anchor
+    // Collect constant definition sites actually referenced by verified hits in this trace
+    let referenced_via_tags: Vec<String> = matched_hits
+        .iter()
+        .filter_map(|h| h.via.as_deref())
+        .map(|s| s.to_string())
+        .collect();
+
+    // Surface `[CONFIG_DEF]` entries for code constants whose exact normalized path matches the query
+    // OR that are actually referenced as a prefix/base by a verified hit in this trace
     let mut seen_consts: HashSet<(String, usize, String)> = HashSet::new();
     for entries in indirection.const_by_name.values() {
         for entry in entries {
@@ -119,10 +134,11 @@ pub fn trace_with_index(
                 {
                     let norm_val = normalize_route(&entry.value);
                     let is_exact = anchors_match(&normalized, query_kind, &norm_val, ContractKind::Route);
-                    let is_domain_prefix = norm_val != "/"
-                        && normalized.starts_with(&format!("{}/", norm_val))
-                        && !crate::normalize::route_domain_segments(&norm_val).is_empty();
-                    is_exact || is_domain_prefix
+                    let site_tag = format!("({}:{})", entry.file, entry.line);
+                    let is_referenced = referenced_via_tags
+                        .iter()
+                        .any(|via| via.contains(&site_tag));
+                    is_exact || is_referenced
                 } else {
                     false
                 }

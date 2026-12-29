@@ -2,6 +2,7 @@ use crate::indirection::IndirectionIndex;
 use crate::model::{ContractKind, Hit, Lang, Role, UnresolvedHit};
 use crate::normalize::{
     detect_dynamic_prefix_route, join_route_paths, normalize_route, normalize_table,
+    route_has_literal_segment, split_http_verb,
 };
 use crate::walker::SourceFile;
 use regex::Regex;
@@ -277,20 +278,19 @@ fn resolve_expr(
 
     // String concatenation in Java/JS/TS/Python/Go: `baseUrl + "/orders/" + id`
     if is_route && expr.contains('+') {
-        static RE_QUOTED_LIT: OnceLock<Regex> = OnceLock::new();
-        let re_lit = RE_QUOTED_LIT.get_or_init(|| Regex::new(r#"["'`]([^"'`]+)["'`]"#).unwrap());
-        let parts: Vec<&str> = expr.split('+').map(|p| p.trim()).collect();
-        if let Some(first) = parts.first() {
-            let first_is_lit = first.starts_with('"') || first.starts_with('\'') || first.starts_with('`');
-            if first_is_lit {
+        let parts: Vec<String> = split_top_level_plus(expr);
+        if let Some(first_owned) = parts.first() {
+            let first = first_owned.trim();
+            if unquote_literal(first).is_some() {
                 // Static leading literal + dynamic path segments: `"/api/v1/orders/" + id + "/items"`
                 let mut assembled = String::new();
-                for (i, part) in parts.iter().enumerate() {
-                    if let Some(c) = re_lit.captures(part) {
-                        assembled.push_str(c.get(1).unwrap().as_str());
+                for (i, part_raw) in parts.iter().enumerate() {
+                    let part = part_raw.trim();
+                    if let Some(lit) = unquote_literal(part) {
+                        assembled.push_str(lit);
                     } else if let Some(c) = indirection.lookup_const(part) {
                         assembled.push_str(&c.value);
-                    } else {
+                    } else if !assembled.contains('?') {
                         if !assembled.ends_with('/') && i > 0 {
                             assembled.push('/');
                         }
@@ -305,17 +305,17 @@ fn resolve_expr(
                     };
                 }
             } else {
-                // Leading dynamic variable! Try resolving `first`
-                let static_lits: Vec<&str> = re_lit
-                    .captures_iter(expr)
-                    .filter_map(|c| c.get(1).map(|m| m.as_str()))
-                    .collect();
-                let suffix = if !static_lits.is_empty() {
+                // Leading dynamic expression! Assemble any literal `/...` path suffix from `parts[1..]`
+                let has_static_lit = parts[1..].iter().any(|p| unquote_literal(p.trim()).is_some());
+                let suffix = if has_static_lit {
                     let mut assembled = String::new();
-                    for (i, part) in parts[1..].iter().enumerate() {
-                        if let Some(c) = re_lit.captures(part) {
-                            assembled.push_str(c.get(1).unwrap().as_str());
-                        } else {
+                    for (i, part_raw) in parts[1..].iter().enumerate() {
+                        let part = part_raw.trim();
+                        if let Some(lit) = unquote_literal(part) {
+                            assembled.push_str(lit);
+                        } else if let Some(c) = indirection.lookup_const(part) {
+                            assembled.push_str(&c.value);
+                        } else if !assembled.contains('?') {
                             if !assembled.ends_with('/') && i > 0 {
                                 assembled.push('/');
                             }
@@ -331,7 +331,7 @@ fn resolve_expr(
                     None
                 };
 
-                if let Some((val, via)) = local_vars.get(*first) {
+                if let Some((val, via)) = local_vars.get(first) {
                     if let Some(ref suf) = suffix {
                         return ResolvedExpr::Exact {
                             value: join_route_paths(val, suf),
@@ -346,6 +346,15 @@ fn resolve_expr(
                             value: join_route_paths(&c.value, suf),
                             raw: expr.to_string(),
                             via: Some(format!("const {} ({}:{})", first, c.file, c.line)),
+                        };
+                    }
+                }
+                if let Some(cfg) = indirection.lookup_config(first) {
+                    if let Some(ref suf) = suffix {
+                        return ResolvedExpr::Exact {
+                            value: join_route_paths(&cfg.value, suf),
+                            raw: expr.to_string(),
+                            via: Some(format!("config {} ({}:{})", first, cfg.file, cfg.line)),
                         };
                     }
                 }
@@ -781,6 +790,158 @@ fn looks_like_contract_const_value(val: &str) -> bool {
         && val
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | ':' | '/' | '{' | '}'))
+}
+
+fn unquote_literal(s: &str) -> Option<&str> {
+    let t = s.trim();
+    if t.len() >= 2
+        && ((t.starts_with('"') && t.ends_with('"'))
+            || (t.starts_with('\'') && t.ends_with('\''))
+            || (t.starts_with('`') && t.ends_with('`')))
+    {
+        Some(&t[1..t.len() - 1])
+    } else {
+        None
+    }
+}
+
+fn split_top_level_plus(s: &str) -> Vec<String> {
+    let mut parts = Vec::new();
+    let mut cur = String::new();
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut in_backtick = false;
+    let mut escaped = false;
+    let mut depth = 0i32;
+
+    for ch in s.chars() {
+        if escaped {
+            cur.push(ch);
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' && (in_double || in_single) {
+            cur.push(ch);
+            escaped = true;
+            continue;
+        }
+        match ch {
+            '"' if !in_single && !in_backtick => {
+                in_double = !in_double;
+                cur.push(ch);
+            }
+            '\'' if !in_double && !in_backtick => {
+                in_single = !in_single;
+                cur.push(ch);
+            }
+            '`' if !in_double && !in_single => {
+                in_backtick = !in_backtick;
+                cur.push(ch);
+            }
+            '(' | '[' | '{' if !in_double && !in_single && !in_backtick => {
+                depth += 1;
+                cur.push(ch);
+            }
+            ')' | ']' | '}' if !in_double && !in_single && !in_backtick => {
+                depth -= 1;
+                cur.push(ch);
+            }
+            '+' if !in_double && !in_single && !in_backtick && depth == 0 => {
+                parts.push(std::mem::take(&mut cur));
+            }
+            _ => cur.push(ch),
+        }
+    }
+    if !cur.is_empty() {
+        parts.push(cur);
+    }
+    parts
+}
+
+fn is_non_route_receiver(obj: &str) -> bool {
+    let lower = obj.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "header"
+            | "headers"
+            | "hdr"
+            | "query"
+            | "q"
+            | "values"
+            | "form"
+            | "postform"
+            | "env"
+            | "os"
+            | "viper"
+            | "map"
+            | "dict"
+            | "params"
+            | "searchparams"
+            | "pathparams"
+            | "queryparams"
+            | "cookies"
+            | "cookie"
+            | "store"
+            | "cache"
+            | "config"
+            | "cfg"
+            | "settings"
+            | "options"
+            | "opts"
+            | "ctx"
+            | "context"
+            | "meta"
+            | "metadata"
+            | "attr"
+            | "attrs"
+            | "props"
+            | "properties"
+            | "state"
+            | "storage"
+            | "localstorage"
+            | "sessionstorage"
+            | "formdata"
+            | "flags"
+            | "redis"
+            | "rdb"
+            | "db"
+            | "kv"
+            | "bucket"
+            | "axios"
+            | "api"
+            | "client"
+            | "httpclient"
+            | "ky"
+            | "got"
+    )
+}
+
+fn is_go_non_router_receiver(obj: &str) -> bool {
+    let lower = obj.to_ascii_lowercase();
+    is_non_route_receiver(obj)
+        || lower == "http"
+        || lower.ends_with("http")
+        || lower.ends_with("client")
+        || lower.contains("httpclient")
+}
+
+/// Returns true if `path` looks like an HTTP server route registration pattern:
+/// starts with `/`, or is a Go 1.22+ ServeMux `METHOD /...` / `METHOD host/...` pattern,
+/// or is empty when combined with a non-empty router prefix. Rejects bare header/dict keys
+/// like `"Authorization"`, `"X-Hub-Key"`, `"Content-Type"`, `"after"` as well as full URLs.
+fn is_valid_server_route_arg(path: &str, has_prefix: bool) -> bool {
+    let p = path.trim();
+    if p.is_empty() {
+        return has_prefix;
+    }
+    if p.starts_with("http://") || p.starts_with("https://") {
+        return false;
+    }
+    if p.starts_with('/') {
+        return true;
+    }
+    let (verb, rest) = split_http_verb(p);
+    verb.is_some() && !rest.starts_with("http://") && !rest.starts_with("https://")
 }
 
 fn strip_outer_call_args(after_open_paren: &str) -> &str {
@@ -1258,24 +1419,28 @@ fn extract_java_kotlin(
                 ktor_prefixes.push((seg, brace_depth));
             }
             if let Some(caps) = re_ktor_method.captures(trimmed) {
+                let m_start = caps.get(0).unwrap().start();
+                let preceded_by_dot = m_start > 0 && trimmed.as_bytes()[m_start - 1] == b'.';
                 let sub = caps.get(2).unwrap().as_str();
-                let mut full = String::new();
-                for (p, _) in &ktor_prefixes {
-                    full = join_route_paths(&full, p);
+                if !preceded_by_dot && is_valid_server_route_arg(sub, !ktor_prefixes.is_empty()) {
+                    let mut full = String::new();
+                    for (p, _) in &ktor_prefixes {
+                        full = join_route_paths(&full, p);
+                    }
+                    full = join_route_paths(&full, sub);
+                    out.hits.push(Hit {
+                        role: Role::Serve,
+                        kind: ContractKind::Route,
+                        anchor: normalize_route(&full),
+                        raw_anchor: full,
+                        lang: sf.lang,
+                        file: sf.display_path.clone(),
+                        line: line_no,
+                        symbol: None,
+                        snippet: clean_snippet(trimmed),
+                        via: None,
+                    });
                 }
-                full = join_route_paths(&full, sub);
-                out.hits.push(Hit {
-                    role: Role::Serve,
-                    kind: ContractKind::Route,
-                    anchor: normalize_route(&full),
-                    raw_anchor: full,
-                    lang: sf.lang,
-                    file: sf.display_path.clone(),
-                    line: line_no,
-                    symbol: None,
-                    snippet: clean_snippet(trimmed),
-                    via: None,
-                });
             }
         }
 
@@ -1490,6 +1655,53 @@ fn emit_http_call(
     base_prefix: Option<&str>,
     out: &mut FileExtractions,
 ) {
+    emit_http_call_impl(
+        url_arg,
+        sf,
+        line_no,
+        snippet,
+        indirection,
+        local_vars,
+        base_prefix,
+        false,
+        out,
+    );
+}
+
+fn emit_go_http_call(
+    url_arg: &str,
+    sf: &SourceFile,
+    line_no: usize,
+    snippet: &str,
+    indirection: &IndirectionIndex,
+    local_vars: &HashMap<String, (String, Option<String>)>,
+    out: &mut FileExtractions,
+) {
+    emit_http_call_impl(
+        url_arg,
+        sf,
+        line_no,
+        snippet,
+        indirection,
+        local_vars,
+        None,
+        true,
+        out,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_http_call_impl(
+    url_arg: &str,
+    sf: &SourceFile,
+    line_no: usize,
+    snippet: &str,
+    indirection: &IndirectionIndex,
+    local_vars: &HashMap<String, (String, Option<String>)>,
+    base_prefix: Option<&str>,
+    promote_dynamic_base_concat: bool,
+    out: &mut FileExtractions,
+) {
     match resolve_expr(url_arg, indirection, local_vars, true) {
         ResolvedExpr::Exact { value, raw, via } => {
             let full = match base_prefix {
@@ -1498,7 +1710,48 @@ fn emit_http_call(
                 }
                 _ => value,
             };
+            let trimmed_full = full.trim();
+            let (_, after_verb) = split_http_verb(trimmed_full);
+            let is_url_or_path = after_verb.starts_with('/')
+                || after_verb.starts_with("http://")
+                || after_verb.starts_with("https://")
+                || after_verb.starts_with("ws://")
+                || after_verb.starts_with("wss://");
+            if !is_url_or_path {
+                // Dynamic interpolation without leading `/` (e.g. `f"{BASE}{slug}/"`) -> unresolved
+                if trimmed_full.contains('/')
+                    && (trimmed_full.contains('{') || trimmed_full.contains("${"))
+                {
+                    let norm = normalize_route(trimmed_full);
+                    out.unresolved.push(UnresolvedHit {
+                        role_hint: Role::Call,
+                        kind: ContractKind::Route,
+                        partial_anchor: Some(norm),
+                        lang: sf.lang,
+                        file: sf.display_path.clone(),
+                        line: line_no,
+                        reason: format!("dynamic URL interpolation `{}`", raw),
+                        snippet: clean_snippet(snippet),
+                    });
+                }
+                return;
+            }
             let norm = normalize_route(&full);
+            // An all-wildcard route (`/*`, `/*/*`, `/*/*/*`) has zero literal route segments
+            // and must be recorded as unresolved rather than a verified concrete `[CALL]`.
+            if norm.contains('*') && !route_has_literal_segment(&norm) {
+                out.unresolved.push(UnresolvedHit {
+                    role_hint: Role::Call,
+                    kind: ContractKind::Route,
+                    partial_anchor: Some(norm),
+                    lang: sf.lang,
+                    file: sf.display_path.clone(),
+                    line: line_no,
+                    reason: format!("all-wildcard dynamic URL `{}` (no literal route segments)", raw),
+                    snippet: clean_snippet(snippet),
+                });
+                return;
+            }
             out.hits.push(Hit {
                 role: Role::Call,
                 kind: ContractKind::Route,
@@ -1513,6 +1766,29 @@ fn emit_http_call(
             });
         }
         ResolvedExpr::Dynamic { partial_route, reason } => {
+            if promote_dynamic_base_concat && reason.starts_with("dynamic URL concatenation") {
+                if let Some(ref suf) = partial_route {
+                    if route_has_literal_segment(suf) {
+                        let base_via = reason
+                            .split('`')
+                            .nth(1)
+                            .map(|b| format!("base `{}`", b));
+                        out.hits.push(Hit {
+                            role: Role::Call,
+                            kind: ContractKind::Route,
+                            anchor: suf.clone(),
+                            raw_anchor: url_arg.to_string(),
+                            lang: sf.lang,
+                            file: sf.display_path.clone(),
+                            line: line_no,
+                            symbol: None,
+                            snippet: clean_snippet(snippet),
+                            via: base_via,
+                        });
+                        return;
+                    }
+                }
+            }
             out.unresolved.push(UnresolvedHit {
                 role_hint: Role::Call,
                 kind: ContractKind::Route,
@@ -1632,41 +1908,45 @@ fn extract_python(
         // FastAPI / Flask decorators
         if let Some(caps) = re_dec.captures(trimmed) {
             let obj = caps.get(1).unwrap().as_str();
-            let path_expr = caps.get(3).unwrap().as_str().trim();
-            let sym = find_next_method_name(&lines, idx + 1, Lang::Python);
-            let prefix = router_prefixes.get(obj).map(|s| s.as_str()).unwrap_or("");
-            match resolve_expr(path_expr, indirection, &local_vars, true) {
-                ResolvedExpr::Exact { value, raw, via } => {
-                    let full = join_route_paths(prefix, &value);
-                    let snippet = if !prefix.is_empty() {
-                        format!("prefix=\"{}\" + {}", prefix, clean_snippet(trimmed))
-                    } else {
-                        clean_snippet(trimmed)
-                    };
-                    out.hits.push(Hit {
-                        role: Role::Serve,
-                        kind: ContractKind::Route,
-                        anchor: normalize_route(&full),
-                        raw_anchor: join_route_paths(prefix, &raw),
-                        lang: Lang::Python,
-                        file: sf.display_path.clone(),
-                        line: line_no,
-                        symbol: sym,
-                        snippet,
-                        via,
-                    });
-                }
-                ResolvedExpr::Dynamic { partial_route, reason } => {
-                    out.unresolved.push(UnresolvedHit {
-                        role_hint: Role::Serve,
-                        kind: ContractKind::Route,
-                        partial_anchor: partial_route,
-                        lang: Lang::Python,
-                        file: sf.display_path.clone(),
-                        line: line_no,
-                        reason,
-                        snippet: clean_snippet(trimmed),
-                    });
+            if !is_non_route_receiver(obj) {
+                let path_expr = caps.get(3).unwrap().as_str().trim();
+                let sym = find_next_method_name(&lines, idx + 1, Lang::Python);
+                let prefix = router_prefixes.get(obj).map(|s| s.as_str()).unwrap_or("");
+                match resolve_expr(path_expr, indirection, &local_vars, true) {
+                    ResolvedExpr::Exact { value, raw, via } => {
+                        if is_valid_server_route_arg(&value, !prefix.is_empty()) {
+                            let full = join_route_paths(prefix, &value);
+                            let snippet = if !prefix.is_empty() {
+                                format!("prefix=\"{}\" + {}", prefix, clean_snippet(trimmed))
+                            } else {
+                                clean_snippet(trimmed)
+                            };
+                            out.hits.push(Hit {
+                                role: Role::Serve,
+                                kind: ContractKind::Route,
+                                anchor: normalize_route(&full),
+                                raw_anchor: join_route_paths(prefix, &raw),
+                                lang: Lang::Python,
+                                file: sf.display_path.clone(),
+                                line: line_no,
+                                symbol: sym,
+                                snippet,
+                                via,
+                            });
+                        }
+                    }
+                    ResolvedExpr::Dynamic { partial_route, reason } => {
+                        out.unresolved.push(UnresolvedHit {
+                            role_hint: Role::Serve,
+                            kind: ContractKind::Route,
+                            partial_anchor: partial_route,
+                            lang: Lang::Python,
+                            file: sf.display_path.clone(),
+                            line: line_no,
+                            reason,
+                            snippet: clean_snippet(trimmed),
+                        });
+                    }
                 }
             }
         }
@@ -1919,7 +2199,7 @@ fn extract_ts_js(
         Regex::new(r#"\.use\s*\(\s*['"]([^'"]+)['"]\s*,\s*([A-Za-z_][A-Za-z0-9_]*)"#).unwrap()
     });
     let re_express = RE_EXPRESS_ROUTE.get_or_init(|| {
-        Regex::new(r#"\b([A-Za-z_][A-Za-z0-9_]*)\.(get|post|put|delete|patch|all)\s*\(\s*(['"`][^'"`]+['"`])"#).unwrap()
+        Regex::new(r#"\b([A-Za-z_][A-Za-z0-9_]*)\.(get|post|put|delete|patch|all)\s*\(\s*(['"`][^'"`]+['"`])(\s*,)?"#).unwrap()
     });
     let re_nest_ctrl = RE_NEST_CTRL.get_or_init(|| {
         Regex::new(r#"@Controller\s*\(\s*['"]([^'"]+)['"]\s*\)"#).unwrap()
@@ -2058,13 +2338,14 @@ fn extract_ts_js(
             });
         }
 
-        // Express / Fastify / Hono routes (exclude HTTP clients like axios/client/http/api/ky/got)
+        // Express / Fastify / Hono routes (exclude HTTP clients, headers, maps, dicts, caches)
         if let Some(caps) = re_express.captures(trimmed) {
             let obj = caps.get(1).unwrap().as_str();
-            if !matches!(obj, "axios" | "api" | "client" | "http" | "httpClient" | "ky" | "got" | "map" | "headers" | "searchParams" | "params" | "store" | "cache") {
+            let has_comma = caps.get(4).is_some();
+            if !is_non_route_receiver(obj) && obj != "http" && has_comma {
                 let path_lit = caps.get(3).unwrap().as_str();
                 let inner = &path_lit[1..path_lit.len() - 1];
-                if inner.starts_with('/') {
+                if is_valid_server_route_arg(inner, router_prefixes.contains_key(obj)) {
                     let prefix = router_prefixes.get(obj).map(|s| s.as_str()).unwrap_or("");
                     let full = join_route_paths(prefix, inner);
                     out.hits.push(Hit {
@@ -2276,10 +2557,10 @@ fn extract_go(
         Regex::new(r#"([A-Za-z_][A-Za-z0-9_]*)\s*:=\s*[A-Za-z_][A-Za-z0-9_]*\.Group\s*\(\s*"([^"]+)""#).unwrap()
     });
     let re_route = RE_ROUTE_CALL.get_or_init(|| {
-        Regex::new(r#"\b([A-Za-z_][A-Za-z0-9_]*)\.(HandleFunc|Handle|GET|POST|PUT|DELETE|PATCH|Get|Post|Put|Delete|Patch)\s*\(\s*"([^"]+)""#).unwrap()
+        Regex::new(r#"\b([A-Za-z_][A-Za-z0-9_]*)\.(HandleFunc|Handle|GET|POST|PUT|DELETE|PATCH|Get|Post|Put|Delete|Patch)\s*\(\s*"([^"]*)"(\s*,)?"#).unwrap()
     });
     let re_http_client = RE_HTTP_CLIENT.get_or_init(|| {
-        Regex::new(r#"\bhttp\.(?:Get|Post|Head)\s*\(\s*((?:[^()]*|\([^()]*\))+)"#).unwrap()
+        Regex::new(r#"\b([A-Za-z_][A-Za-z0-9_]*)\.(Get|Post|Head|PostForm|Do)\s*\("#).unwrap()
     });
     let re_fmt_sprintf = RE_FMT_SPRINTF.get_or_init(|| {
         Regex::new(r#"\bfmt\.Sprintf\s*\(\s*"([^"]+)"(?:\s*,\s*([^,)]+))?"#).unwrap()
@@ -2340,6 +2621,31 @@ fn extract_go(
                 caps.get(1).unwrap().as_str().to_string(),
                 (caps.get(2).unwrap().as_str().to_string(), None),
             );
+        } else if trimmed.contains('+') && trimmed.contains('/') {
+            // Track local URL concatenation assignments like `u := baseURL + "/ingest"` for 1-hop HTTP calls
+            static RE_GO_CONCAT_ASSIGN: OnceLock<Regex> = OnceLock::new();
+            let re_ca = RE_GO_CONCAT_ASSIGN.get_or_init(|| {
+                Regex::new(r#"^\s*(?:var\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*:?=\s*(.+)$"#).unwrap()
+            });
+            if let Some(caps) = re_ca.captures(trimmed) {
+                let var_name = caps.get(1).unwrap().as_str();
+                let rhs = caps.get(2).unwrap().as_str().trim();
+                match resolve_expr(rhs, indirection, &local_vars, true) {
+                    ResolvedExpr::Exact { value, via, .. } if value.contains('/') => {
+                        local_vars.insert(var_name.to_string(), (value, via));
+                    }
+                    ResolvedExpr::Dynamic {
+                        partial_route: Some(suf),
+                        reason,
+                    } if reason.starts_with("dynamic URL concatenation")
+                        && route_has_literal_segment(&suf) =>
+                    {
+                        let base_via = reason.split('`').nth(1).map(|b| format!("base `{}`", b));
+                        local_vars.insert(var_name.to_string(), (suf, base_via));
+                    }
+                    _ => {}
+                }
+            }
         }
 
         // Track entering Kafka producer/consumer struct literals (supports multi-line structs of any length)
@@ -2349,19 +2655,33 @@ fn extract_go(
             kafka_role_stack.push((Role::Consume, brace_depth));
         }
 
+        let mut line_handled_route = false;
         if let Some(caps) = re_route.captures(trimmed) {
             let obj = caps.get(1).unwrap().as_str();
             let method = caps.get(2).unwrap().as_str();
             let path = caps.get(3).unwrap().as_str();
-            // Skip `http.Get(...)` which is a client call handled below!
-            if !(obj == "http" && matches!(method, "Get" | "Post")) {
+            let has_comma = caps.get(4).is_some();
+            let is_servemux_method = matches!(method, "HandleFunc" | "Handle");
+            let is_title_method = matches!(method, "Get" | "Post" | "Put" | "Delete" | "Patch");
+
+            let receiver_ok = is_servemux_method || !is_go_non_router_receiver(obj);
+            let arity_ok = !is_title_method || has_comma;
+            let path_ok = is_valid_server_route_arg(path, group_prefixes.contains_key(obj));
+
+            if receiver_ok && arity_ok && path_ok {
                 let prefix = group_prefixes.get(obj).map(|s| s.as_str()).unwrap_or("");
                 let full = join_route_paths(prefix, path);
+                let norm = normalize_route(&full);
+                line_handled_route = true;
                 out.hits.push(Hit {
                     role: Role::Serve,
                     kind: ContractKind::Route,
-                    anchor: normalize_route(&full),
-                    raw_anchor: full,
+                    anchor: norm,
+                    raw_anchor: if prefix.is_empty() {
+                        path.to_string()
+                    } else {
+                        full
+                    },
                     lang: Lang::Go,
                     file: sf.display_path.clone(),
                     line: line_no,
@@ -2374,25 +2694,114 @@ fn extract_go(
 
         let mut line_handled_http = false;
         for caps in re_http_client.captures_iter(trimmed) {
-            line_handled_http = true;
-            let arg = caps.get(1).unwrap().as_str().trim();
-            emit_http_call(arg, sf, line_no, trimmed, indirection, &local_vars, None, out);
+            let full_m = caps.get(0).unwrap();
+            let obj = caps.get(1).unwrap().as_str();
+            let method = caps.get(2).unwrap().as_str();
+            // Skip obvious non-HTTP-client getters (headers, query params, maps, dicts, caches, env, db)
+            let obj_lower = obj.to_ascii_lowercase();
+            let is_getter_receiver = is_non_route_receiver(obj)
+                && !matches!(obj_lower.as_str(), "client" | "httpclient" | "api");
+            if is_getter_receiver {
+                continue;
+            }
+            // If this line was already recognized as a server router registration (e.g. `r.Get("/users", handler)`), don't treat it as an HTTP client call
+            if line_handled_route && matches!(method, "Get" | "Post") {
+                continue;
+            }
+
+            let after_open = if trimmed[full_m.end()..].contains(')') {
+                trimmed[full_m.end()..].to_string()
+            } else {
+                let joined = lines[idx..(idx + 6).min(lines.len())].join(" ");
+                if let Some(pos) = joined.find(full_m.as_str()) {
+                    joined[pos + full_m.as_str().len()..].to_string()
+                } else {
+                    trimmed[full_m.end()..].to_string()
+                }
+            };
+            let args_slice = strip_outer_call_args(&after_open);
+            let args = split_top_level_comma(args_slice);
+            if args.is_empty() {
+                continue;
+            }
+
+            if method == "Do" {
+                if trimmed.contains("http.NewRequest") {
+                    continue;
+                }
+                // Only treat `<ident>.Do(...)` as a direct URL call if an argument is a URL literal or `<expr> + "/..."` concat
+                for raw_arg in &args {
+                    let a = raw_arg.trim();
+                    let is_url_expr = unquote_literal(a)
+                        .map(|s| s.starts_with("http://") || s.starts_with("https://"))
+                        .unwrap_or(false)
+                        || (a.contains('+') && a.contains('/'));
+                    if is_url_expr {
+                        line_handled_http = true;
+                        emit_go_http_call(a, sf, line_no, trimmed, indirection, &local_vars, out);
+                    }
+                }
+                continue;
+            }
+
+            let arg0 = args[0].trim();
+            let arg0_is_http_lit = unquote_literal(arg0)
+                .map(|s| s.starts_with("http://") || s.starts_with("https://"))
+                .unwrap_or(false);
+            let arg0_is_route_concat = arg0.contains('+')
+                && split_top_level_plus(arg0)
+                    .iter()
+                    .any(|p| unquote_literal(p.trim()).map(|s| s.contains('/')).unwrap_or(false));
+            let arg0_is_sprintf = arg0.starts_with("fmt.Sprintf(");
+            let looks_like_http_client = obj == "http"
+                || method == "PostForm"
+                || obj_lower.contains("http")
+                || obj_lower.contains("client")
+                || arg0_is_http_lit
+                || arg0_is_route_concat
+                || arg0_is_sprintf;
+
+            if looks_like_http_client && !arg0.is_empty() {
+                line_handled_http = true;
+                emit_go_http_call(arg0, sf, line_no, trimmed, indirection, &local_vars, out);
+            }
         }
         if trimmed.contains("http.NewRequest") {
             // Handle NewRequest(method, url, body) vs NewRequestWithContext(ctx, method, url, body)
-            if let Some(open) = trimmed.find("NewRequest") {
+            // (supports both single-line and multi-line calls)
+            if let Some(open) = trimmed.find("http.NewRequest") {
+                let is_ctx = trimmed[open..].starts_with("http.NewRequestWithContext");
                 if let Some(paren) = trimmed[open..].find('(') {
-                    let after_open = &trimmed[open + paren + 1..];
-                    let args_slice = strip_outer_call_args(after_open);
-                    let args = split_top_level_comma(args_slice);
-                    let url_idx = if trimmed[open..].starts_with("NewRequestWithContext") {
-                        2
+                    let after_start = open + paren + 1;
+                    let after_open = if trimmed[after_start..].contains(')') {
+                        trimmed[after_start..].to_string()
                     } else {
-                        1
+                        let joined = lines[idx..(idx + 6).min(lines.len())].join(" ");
+                        let needle = if is_ctx {
+                            "http.NewRequestWithContext("
+                        } else {
+                            "http.NewRequest("
+                        };
+                        if let Some(pos) = joined.find(needle) {
+                            joined[pos + needle.len()..].to_string()
+                        } else {
+                            trimmed[after_start..].to_string()
+                        }
                     };
+                    let args_slice = strip_outer_call_args(&after_open);
+                    let args = split_top_level_comma(args_slice);
+                    let url_idx = if is_ctx { 2 } else { 1 };
                     if let Some(url_arg) = args.get(url_idx) {
                         line_handled_http = true;
-                        emit_http_call(url_arg.trim(), sf, line_no, trimmed, indirection, &local_vars, None, out);
+                        emit_go_http_call(
+                            url_arg.trim(),
+                            sf,
+                            line_no,
+                            trimmed,
+                            indirection,
+                            &local_vars,
+                            out,
+                        );
                     }
                 }
             }
@@ -2432,21 +2841,37 @@ fn extract_go(
                     match resolve_expr(&full_call, indirection, &local_vars, true) {
                         ResolvedExpr::Exact { value, raw, via } => {
                             let norm = normalize_route(&value);
-                            if let Some(ref v) = assign_var {
-                                local_vars.insert(v.clone(), (norm.clone(), via.clone()));
+                            if norm.contains('*') && !route_has_literal_segment(&norm) {
+                                out.unresolved.push(UnresolvedHit {
+                                    role_hint: Role::Call,
+                                    kind: ContractKind::Route,
+                                    partial_anchor: Some(norm),
+                                    lang: Lang::Go,
+                                    file: sf.display_path.clone(),
+                                    line: line_no,
+                                    reason: format!(
+                                        "all-wildcard dynamic format URL `{}` (no literal route segments)",
+                                        raw
+                                    ),
+                                    snippet: clean_snippet(trimmed),
+                                });
+                            } else {
+                                if let Some(ref v) = assign_var {
+                                    local_vars.insert(v.clone(), (norm.clone(), via.clone()));
+                                }
+                                out.hits.push(Hit {
+                                    role: Role::Call,
+                                    kind: ContractKind::Route,
+                                    anchor: norm,
+                                    raw_anchor: raw,
+                                    lang: Lang::Go,
+                                    file: sf.display_path.clone(),
+                                    line: line_no,
+                                    symbol: None,
+                                    snippet: clean_snippet(trimmed),
+                                    via,
+                                });
                             }
-                            out.hits.push(Hit {
-                                role: Role::Call,
-                                kind: ContractKind::Route,
-                                anchor: norm,
-                                raw_anchor: raw,
-                                lang: Lang::Go,
-                                file: sf.display_path.clone(),
-                                line: line_no,
-                                symbol: None,
-                                snippet: clean_snippet(trimmed),
-                                via,
-                            });
                         }
                         ResolvedExpr::Dynamic { partial_route, reason } => {
                             out.unresolved.push(UnresolvedHit {
