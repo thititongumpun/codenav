@@ -179,6 +179,56 @@ const MSG_KEYS: &[&str] = &[
     "fields.message",
 ];
 
+/// Names that `detect_json_level` looks up next to `LEVEL_KEYS`.
+const OTHER_LEVEL_KEYS: &[&str] = &[
+    "short_message",
+    "PRIORITY",
+    "s",
+    "SeverityNumber",
+    "severityNumber",
+    "at",
+    "status",
+];
+const OUTCOME_KEYS: &[&str] = &["ok", "success", "succeeded", "failed"];
+
+const HAS_LEVEL: u8 = 1;
+const HAS_ERR: u8 = 2;
+const HAS_STATUS: u8 = 4;
+const HAS_MSG: u8 = 8;
+const HAS_OUTCOME: u8 = 16;
+
+/// Which groups of the names above an object may have, from one pass over its keys: a record has
+/// few of them, and each lookup of a missing one costs time. A group it reports can be missing,
+/// a group it does not report is not there.
+fn groups_of(obj: &Map<String, Value>) -> u8 {
+    static GROUPS: OnceLock<[u8; 1024]> = OnceLock::new();
+    let slot = |key: &str| {
+        let b = key.as_bytes();
+        let at = |i: usize| b.get(i).map_or(0, |c| usize::from(*c));
+        (at(0) * 7 + at(b.len() / 2) * 37 + at(b.len().wrapping_sub(1)) * 101 + b.len() * 211)
+            % 1024
+    };
+    let groups = GROUPS.get_or_init(|| {
+        let mut groups = [0; 1024];
+        for (keys, group) in [
+            (LEVEL_KEYS, HAS_LEVEL),
+            (OTHER_LEVEL_KEYS, HAS_LEVEL),
+            (ERR_KEYS, HAS_ERR),
+            (STATUS_KEYS, HAS_STATUS),
+            (MSG_KEYS, HAS_MSG),
+            (OUTCOME_KEYS, HAS_OUTCOME),
+        ] {
+            for key in keys {
+                groups[slot(key)] |= group;
+                // `lookup_dot_path` also reads `{"log": {"level": …}}`
+                groups[slot(key.split('.').next().unwrap_or(key))] |= group;
+            }
+        }
+        groups
+    });
+    obj.keys().fold(0, |found, key| found | groups[slot(key)])
+}
+
 /// Level written in a JSON value: a name, or a pino/bunyan number.
 pub fn level_of_value(v: &Value) -> Option<Level> {
     if let Some(s) = v.as_str() {
@@ -253,7 +303,7 @@ fn http_status(val: &Value) -> Option<i64> {
 /// Signal-Before-Prune: inspect the FULL JSON value before any de-bloating/pruning.
 /// Returns `(inferred_level, optional_signal, is_http_4xx)`.
 pub fn detect_json_signal(val: &Value) -> (Level, Option<Signal>, bool) {
-    let mut level = detect_json_level(val);
+    let mut level = Level::Unknown;
     let Some(obj) = val.as_object() else {
         if let Some(s) = val.as_str() {
             let (l, sig) = detect_text_signal(s, level);
@@ -262,23 +312,21 @@ pub fn detect_json_signal(val: &Value) -> (Level, Option<Signal>, bool) {
         return (level, None, false);
     };
 
-    let ctx_prefix = build_json_context_prefix(obj);
+    let groups = groups_of(obj);
+    let has = |group: u8| groups & group != 0;
+    if has(HAS_LEVEL) {
+        level = detect_json_level(val);
+    }
 
     // 1. Explicit ok==false / success==false / failed==true
-    let mut bool_fail = false;
-    for k in ["ok", "success", "succeeded"] {
-        if obj.get(k).and_then(Value::as_bool) == Some(false) {
-            bool_fail = true;
-            break;
-        }
-    }
-    if obj.get("failed").and_then(Value::as_bool) == Some(true) {
-        bool_fail = true;
-    }
+    let bool_fail = has(HAS_OUTCOME)
+        && OUTCOME_KEYS
+            .iter()
+            .any(|k| obj.get(*k).and_then(Value::as_bool) == Some(*k == "failed"));
 
     // 2. Explicit non-null/non-empty err/error/exception fields (NEVER match null, "", false, 0, [], {})
     let mut err_field_val: Option<(String, String)> = None;
-    for &k in ERR_KEYS {
+    for &k in ERR_KEYS.iter().filter(|_| has(HAS_ERR)) {
         if let Some(v) = obj.get(k) {
             if let Some(desc) = error_field(k, v) {
                 err_field_val = Some((k.to_string(), desc));
@@ -290,6 +338,9 @@ pub fn detect_json_signal(val: &Value) -> (Level, Option<Signal>, bool) {
     if err_field_val.is_none() {
         for (parent_k, parent_v) in obj {
             if let Some(child_obj) = parent_v.as_object() {
+                if groups_of(child_obj) & HAS_ERR == 0 {
+                    continue;
+                }
                 for &k in ERR_KEYS {
                     if let Some(v) = child_obj.get(k) {
                         if let Some(desc) = error_field(k, v) {
@@ -306,9 +357,15 @@ pub fn detect_json_signal(val: &Value) -> (Level, Option<Signal>, bool) {
     }
 
     // 3. HTTP status codes
-    let status = http_status(val);
+    let status = has(HAS_STATUS).then(|| http_status(val)).flatten();
     let http_5xx = status.filter(|c| *c >= 500);
     let is_4xx = status.is_some_and(|c| (400..=499).contains(&c));
+
+    let failed = err_field_val.is_some() || http_5xx.is_some() || bool_fail || is_4xx;
+    if !failed && level != Level::Unknown && level < Level::Warn {
+        return (level, None, false);
+    }
+    let ctx_prefix = build_json_context_prefix(obj);
 
     // Prioritize strongest structured signal
     if let Some((ek, ev)) = err_field_val {
@@ -438,7 +495,7 @@ pub fn detect_json_signal(val: &Value) -> (Level, Option<Signal>, bool) {
 
     // 5. No level field: the message may be a complete log line of its own (`INFO …`, nested
     // JSON), as in Docker's `log` or CloudWatch's `message`
-    if level == Level::Unknown {
+    if level == Level::Unknown && has(HAS_MSG) {
         for &k in MSG_KEYS {
             let Some(s) = lookup_dot_path(val, k).and_then(Value::as_str) else {
                 continue;

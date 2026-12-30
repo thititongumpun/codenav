@@ -300,6 +300,8 @@ fn cap_scalar_string(s: &str, max_bytes: usize) -> String {
 struct JsonArrayStreamSeed<'a, F> {
     stream_name: &'a str,
     max_scalar_bytes: usize,
+    /// The first element is made up (see `Resume`).
+    skip_first: bool,
     outcome: &'a mut StreamOutcome,
     cb: &'a mut F,
 }
@@ -335,6 +337,9 @@ where
         while let Some(val) = seq.next_element_seed(BoundedValueSeed {
             max_scalar_bytes: self.max_scalar_bytes,
         })? {
+            if std::mem::take(&mut self.skip_first) {
+                continue;
+            }
             if self.emit(val).is_break() {
                 return Err(de::Error::custom(EARLY_STOP_SENTINEL));
             }
@@ -400,6 +405,128 @@ impl<F> JsonArrayStreamSeed<'_, F>
 where
     F: FnMut(Record) -> ControlFlow<()>,
 {
+    /// Read an array element by element from memory, much faster than serde_json's own reader.
+    /// `Break` when the callback wants no more records, `None` after the closing bracket.
+    ///
+    /// Everything but plain good elements is left to serde_json, and nothing is read that it would
+    /// not read: errors, their positions and byte counts stay the same.
+    fn read_elements<R: Read>(
+        &mut self,
+        reader: &mut LineCountingReader<R>,
+    ) -> ControlFlow<(), Option<Resume>> {
+        // JSON has no form feed
+        const SPACE: &[u8] = b" \t\n\r";
+        let first_line = reader.lines;
+        reader.column = 0;
+        reader.consume(1);
+        let mut head = b"[".to_vec();
+        loop {
+            let mut next = reader.next_byte(SPACE);
+            let mut expected = head.len() == 1;
+            if let Ok(Some(b']')) = next {
+                reader.consume(1);
+                return ControlFlow::Continue(None);
+            }
+            if let (false, Ok(Some(b','))) = (expected, &next) {
+                reader.consume(1);
+                head.push(b',');
+                next = reader.next_byte(SPACE);
+                expected = true;
+            }
+            let made_up = head.len();
+            let line = (reader.lines - first_line) as usize + 1;
+            let column = reader.column;
+            let val = match next {
+                Ok(Some(b'{' | b'[')) if expected => self.read_element(reader, &mut head),
+                Ok(_) => None,
+                Err(e) => {
+                    reader.failed = Some(e);
+                    None
+                }
+            };
+            let Some(val) = val else {
+                return ControlFlow::Continue(Some(Resume {
+                    head,
+                    made_up,
+                    line,
+                    column,
+                }));
+            };
+            self.emit(val)?;
+            head.clear();
+            head.extend(b"[null");
+        }
+    }
+
+    /// The object or array that starts here, or `None` when serde_json has to look at it. What was
+    /// taken from the reader is added to `head`.
+    fn read_element<R: Read>(
+        &self,
+        reader: &mut LineCountingReader<R>,
+        head: &mut Vec<u8>,
+    ) -> Option<Value> {
+        // serde_json allows 127 levels, and the array around this is one
+        const MAX_DEPTH: usize = 126;
+        // Each part is parsed again with the next one: of a large element that is slower
+        const MAX_PART_BYTES: usize = 32 * 1024;
+        let start = head.len();
+        let (mut depth, mut quoted, mut escaped) = (0, false, false);
+        loop {
+            let chunk = match reader.inner.fill_buf() {
+                Ok(chunk) => chunk,
+                Err(e) => {
+                    reader.failed = Some(e);
+                    return None;
+                }
+            };
+            let mut end = 0;
+            while end < chunk.len() {
+                if quoted && !escaped {
+                    match memchr::memchr2(b'"', b'\\', &chunk[end..]) {
+                        Some(skip) => end += skip,
+                        None => {
+                            end = chunk.len();
+                            break;
+                        }
+                    }
+                }
+                let byte = chunk[end];
+                end += 1;
+                match byte {
+                    _ if escaped => escaped = false,
+                    b'\\' => escaped = true,
+                    b'"' => quoted = !quoted,
+                    b'{' | b'[' if depth == MAX_DEPTH => return None,
+                    b'{' | b'[' => depth += 1,
+                    b'}' | b']' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if end == 0 {
+                return None;
+            }
+            head.extend_from_slice(&chunk[..end]);
+            reader.consume(end);
+            if depth > 0 && head.len() > MAX_PART_BYTES {
+                return None;
+            }
+            // Also for a part of an element: serde_json would not read on after an error in it
+            let seed = BoundedValueSeed {
+                max_scalar_bytes: self.max_scalar_bytes,
+            };
+            match seed.deserialize(&mut serde_json::Deserializer::from_slice(&head[start..])) {
+                Ok(val) if depth == 0 => return Some(val),
+                Err(e) if depth > 0 && e.is_eof() => {}
+                _ => return None,
+            }
+        }
+    }
+
     fn emit(&mut self, val: Value) -> ControlFlow<()> {
         self.outcome.records += 1;
         let raw_bytes = estimate_value_bytes(&val);
@@ -414,11 +541,42 @@ where
     }
 }
 
+/// Where serde_json takes over an array of which the first elements are already read.
+struct Resume {
+    /// `[null,` in place of what was read before, then the start of the next element
+    head: Vec<u8>,
+    /// Length of that `[null,`
+    made_up: usize,
+    /// Position in the array of what comes after it
+    line: usize,
+    column: usize,
+}
+
+impl Resume {
+    /// The error with its position in the array instead of in `head`.
+    fn describe(&self, e: &serde_json::Error) -> String {
+        let msg = e.to_string();
+        let position = format!(" at line {} column {}", e.line(), e.column());
+        let Some(what) = msg.strip_suffix(&position) else {
+            return msg;
+        };
+        let (line, column) = match e.line() {
+            1 => (self.line, self.column + e.column() - self.made_up),
+            n => (self.line + n - 1, e.column()),
+        };
+        format!("{what} at line {line} column {column}")
+    }
+}
+
 /// Counts the lines that a JSON parser reads, so that text after a JSON value gets the right
 /// line number.
 struct LineCountingReader<R> {
     inner: BufReader<R>,
     lines: u64,
+    /// Bytes since the last line break, as far as `consume` took them
+    column: usize,
+    /// An error of `inner` that the parser has to see
+    failed: Option<io::Error>,
 }
 
 impl<R: Read> Read for LineCountingReader<R> {
@@ -430,6 +588,9 @@ impl<R: Read> Read for LineCountingReader<R> {
             self.inner.consume(1);
             return Ok(1);
         }
+        if let Some(e) = self.failed.take() {
+            return Err(e);
+        }
         let n = self.inner.read(buf)?;
         self.lines += buf[..n].iter().filter(|b| **b == b'\n').count() as u64;
         Ok(n)
@@ -437,17 +598,26 @@ impl<R: Read> Read for LineCountingReader<R> {
 }
 
 impl<R: Read> LineCountingReader<R> {
+    fn consume(&mut self, n: usize) {
+        let bytes = &self.inner.buffer()[..n];
+        self.lines += memchr::memchr_iter(b'\n', bytes).count() as u64;
+        self.column = match memchr::memrchr(b'\n', bytes) {
+            Some(at) => n - at - 1,
+            None => self.column + n,
+        };
+        self.inner.consume(n);
+    }
+
     /// Skip white space and return the byte after it without consuming that.
-    fn next_byte(&mut self) -> io::Result<Option<u8>> {
+    fn next_byte(&mut self, space: &[u8]) -> io::Result<Option<u8>> {
         loop {
             let Some(&b) = self.inner.fill_buf()?.first() else {
                 return Ok(None);
             };
-            if !b.is_ascii_whitespace() {
+            if !space.contains(&b) {
                 return Ok(Some(b));
             }
-            self.lines += u64::from(b == b'\n');
-            self.inner.consume(1);
+            self.consume(1);
         }
     }
 }
@@ -465,6 +635,8 @@ where
     let mut reader = LineCountingReader {
         inner: BufReader::with_capacity(64 * 1024, reader),
         lines: 0,
+        column: 0,
+        failed: None,
     };
     if reader.inner.fill_buf()?.starts_with(&[0xEF, 0xBB, 0xBF]) {
         reader.inner.consume(3);
@@ -476,21 +648,37 @@ where
     };
 
     // One value, or several (`[…]\n[…]`, `{…}\n{…}`), or a JSON dump with log lines after it
-    while let Some(first) = reader.next_byte()? {
+    while let Some(first) = reader.next_byte(b" \t\n\x0C\r")? {
         if !matches!(first, b'[' | b'{') {
             let line_no = reader.lines;
             return stream_lines(stream_name, reader.inner, false, line_no, outcome, cb);
         }
-        let seed = JsonArrayStreamSeed {
+        let mut seed = JsonArrayStreamSeed {
             stream_name,
             max_scalar_bytes,
+            skip_first: false,
             outcome,
             cb,
         };
+        let mut resume = Resume {
+            head: Vec::new(),
+            made_up: 0,
+            line: 1,
+            column: 0,
+        };
+        if first == b'[' {
+            resume = match seed.read_elements(&mut reader) {
+                ControlFlow::Continue(Some(resume)) => resume,
+                ControlFlow::Continue(None) => continue,
+                ControlFlow::Break(()) => return Ok(()),
+            };
+            seed.skip_first = resume.made_up > 1;
+        }
         // The parser stops right after the closing bracket
-        let mut de = serde_json::Deserializer::from_reader(&mut reader);
+        let head = std::mem::take(&mut resume.head);
+        let mut de = serde_json::Deserializer::from_reader(PrefixReader::new(head, &mut reader));
         if let Err(e) = seed.deserialize(&mut de) {
-            let msg = e.to_string();
+            let msg = resume.describe(&e);
             if msg.contains(EARLY_STOP_SENTINEL) {
                 return Ok(());
             }
@@ -1155,4 +1343,112 @@ pub fn strip_ansi(s: &str) -> std::borrow::Cow<'_, str> {
         }
     }
     std::borrow::Cow::Owned(String::from_utf8_lossy(&out).into_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Gives a few bytes at a time and counts them.
+    struct Slow<'a> {
+        data: &'a [u8],
+        step: usize,
+        taken: usize,
+    }
+
+    impl Read for Slow<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let n = self.step.min(buf.len()).min(self.data.len());
+            buf[..n].copy_from_slice(&self.data[..n]);
+            self.data = &self.data[n..];
+            self.taken += n;
+            Ok(n)
+        }
+    }
+
+    /// Records, error and bytes taken of the array in `data`, read by `read_elements` first or by
+    /// serde_json alone.
+    fn array(data: &[u8], step: usize, fast: bool) -> (Vec<String>, Option<String>, usize) {
+        let mut source = Slow {
+            data,
+            step,
+            taken: 0,
+        };
+        let mut records = Vec::new();
+        let mut cb = |rec: Record| {
+            if let RecordBody::Json { value, .. } = rec.body {
+                records.push(format!("{} {value}", rec.index));
+            }
+            ControlFlow::Continue(())
+        };
+        let mut outcome = StreamOutcome::default();
+        if fast {
+            stream_json_array("a", &mut source, false, &mut outcome, &mut cb).unwrap();
+        } else {
+            let seed = JsonArrayStreamSeed {
+                stream_name: "a",
+                max_scalar_bytes: usize::MAX,
+                skip_first: false,
+                outcome: &mut outcome,
+                cb: &mut cb,
+            };
+            let reader = BufReader::with_capacity(64 * 1024, &mut source);
+            if let Err(e) = seed.deserialize(&mut serde_json::Deserializer::from_reader(reader)) {
+                let row = outcome.records + 1;
+                outcome.corrupt(|| format!("a#{row}: {e}"));
+            }
+        }
+        (records, outcome.first_corrupt, source.taken)
+    }
+
+    #[test]
+    fn broken_arrays_read_as_serde_json_reads_them() {
+        let good = concat!(
+            "[ {\"m\":\"a}]\\\"\\u00e9\u{e9}\",\"n\":-1.5e3},\n\r\n[[1],{}] , null,{\"a\":{\"b\":[]}}\t,",
+            "\"x\", 12 ,{\"k\":1},{}]"
+        );
+        let mut cases = vec![good.as_bytes().to_vec()];
+        for at in 0..good.len() {
+            cases.push(good.as_bytes()[..at].to_vec());
+            cases.push([&good.as_bytes()[..at], b"\xff", &good.as_bytes()[at..]].concat());
+            for put in [
+                "", ",", "]", "}", "{", "[", "\"", "\\", "\n", "\x0c", "0", ":", "\\ud800",
+                "\u{7f}",
+            ] {
+                let rest = &good.as_bytes()[at..];
+                cases.push([&good.as_bytes()[..at], put.as_bytes(), rest].concat());
+                cases.push([&good.as_bytes()[..at], put.as_bytes(), &rest[1..]].concat());
+            }
+        }
+        for depth in 125..130 {
+            let (open, close) = ("[".repeat(depth), "]".repeat(depth));
+            cases.push(format!("[1,{open}{close}]").into_bytes());
+            cases.push(format!("[{open}{close},{{}}]").into_bytes());
+        }
+        // Text after the array is not for the parser
+        for case in cases.iter().filter(|c| c.starts_with(b"[")) {
+            for step in [1, 7, 4096] {
+                let (want, got) = (array(case, step, false), array(case, step, true));
+                let case = String::from_utf8_lossy(case);
+                if want.1.is_some() {
+                    assert_eq!(got, want, "{case:?} in steps of {step}");
+                } else {
+                    assert_eq!(got.0[..want.0.len()], want.0, "{case:?} in steps of {step}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn large_elements_are_read_like_small_ones() {
+        let blob = "x".repeat(150_000);
+        let small = "{\"m\":\"ok\"},".repeat(20_000);
+        let good = format!("[{small}{{\"b\":\"{blob}\"}},{small}{{\"b\":[1,\n2}}]");
+        let (want, got) = (
+            array(good.as_bytes(), 64 * 1024, false),
+            array(good.as_bytes(), 64 * 1024, true),
+        );
+        assert_eq!(want.0.len(), 40_001);
+        assert!(want == got, "{:?} is not {:?}", got.1, want.1);
+    }
 }
