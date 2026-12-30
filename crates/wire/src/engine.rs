@@ -15,6 +15,7 @@ use crate::walker::{
 };
 use aho_corasick::AhoCorasick;
 use regex::{Regex, RegexBuilder};
+use std::cell::LazyCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -848,7 +849,8 @@ fn add_hints(contracts: &mut [ContractSummary], unresolved: &[UnresolvedHit]) {
             calls.push((path.clone(), last(path), site, is_test_path(&u.file), None));
         }
     }
-    let near = CallIndex::new(calls.iter().map(|c| c.0.as_str()));
+    // Only an orphan server asks for it
+    let near = LazyCell::new(|| CallIndex::new(calls.iter().map(|c| c.0.as_str())));
     for i in (0..contracts.len()).filter(|_| !calls.is_empty()) {
         let c = &contracts[i];
         let mut serves = c.hits.iter().filter(|h| h.role == Role::Serve).peekable();
