@@ -2,6 +2,7 @@ use crate::model::{lookup_dot_path, Level, Signal};
 use crate::timestamp::{clock_end, leading_ts, ts_at, TS_FIELD_CANDIDATES};
 use regex::Regex;
 use serde_json::{Map, Value};
+use std::ops::Range;
 use std::sync::OnceLock;
 
 struct SignalRegexes {
@@ -528,10 +529,12 @@ pub fn analyze_text(text: &str, known_level: Level) -> (Level, Option<Signal>, O
 /// Fields written inside a text line, and whether they are the whole record (a JSON object
 /// behind a transport prefix, or logfmt) rather than extras after a message.
 fn embedded_fields(line: &str) -> Option<(Value, bool)> {
-    let body = strip_transport(line);
-    if body.starts_with('{') {
-        if let Ok(v @ Value::Object(_)) = serde_json::from_str(body) {
-            return Some((v, true));
+    if line.contains('{') {
+        let body = strip_transport(line);
+        if body.starts_with('{') {
+            if let Ok(v @ Value::Object(_)) = serde_json::from_str(body) {
+                return Some((v, true));
+            }
         }
     }
     if line.contains('=') {
@@ -581,11 +584,43 @@ fn strip_transport(line: &str) -> &str {
     rest.trim()
 }
 
+/// The next match of the `attr` regex at or after `at`, in a single ASCII line: the ranges of its
+/// key and value.
+fn next_attr(line: &str, mut at: usize) -> Option<(Range<usize>, Range<usize>)> {
+    let b = line.as_bytes();
+    loop {
+        let eq = at + memchr::memchr(b'=', &b[at..])?;
+        let in_key = |c: &&u8| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'.' | b'-');
+        let mut key = eq - b[at..eq].iter().rev().take_while(in_key).count();
+        key += b[key..eq]
+            .iter()
+            .take_while(|c| !c.is_ascii_alphabetic() && **c != b'_')
+            .count();
+        at = eq + 1;
+        let end = if b.get(at) == Some(&b'"') {
+            let mut end = at + 1;
+            loop {
+                match b.get(end) {
+                    None => break at,
+                    Some(b'"') => break end + 1,
+                    Some(b'\\') => end += 2,
+                    Some(_) => end += 1,
+                }
+            }
+        } else {
+            let in_value = |c: &&u8| !matches!(c, b'\t'..=b'\r' | b' ' | b'"');
+            at + b[at..].iter().take_while(in_value).count()
+        };
+        if key < eq && at < end {
+            return Some((key..eq, at..end));
+        }
+    }
+}
+
 /// `key=value key="quoted value"` pairs; words that are not pairs are skipped.
 fn logfmt_fields(line: &str) -> Map<String, Value> {
     let mut map = Map::new();
-    for c in regexes().attr.captures_iter(line) {
-        let raw = &c[2];
+    let mut insert = |key: &str, raw: &str| {
         let value = if let Some(q) = raw.strip_prefix('"') {
             // Go's %q is close enough to a JSON string; fall back to the text between the quotes
             serde_json::from_str(raw)
@@ -601,13 +636,30 @@ fn logfmt_fields(line: &str) -> Map<String, Value> {
                 },
             }
         };
-        map.entry(c[1].to_string()).or_insert(value);
+        map.entry(key.to_string()).or_insert(value);
+    };
+    if line.is_ascii() {
+        let mut at = 0;
+        while let Some((key, value)) = next_attr(line, at) {
+            at = value.end;
+            insert(&line[key], &line[value]);
+        }
+    } else {
+        for c in regexes().attr.captures_iter(line) {
+            insert(&c[1], &c[2]);
+        }
     }
     map
 }
 
 /// `(method, path, status, is_access_log_line)` of an HTTP request logged as text.
 pub fn http_access(line: &str) -> Option<(&str, &str, i64, bool)> {
+    static METHOD: OnceLock<Regex> = OnceLock::new();
+    let method =
+        METHOD.get_or_init(|| Regex::new("GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS").unwrap());
+    if !method.is_match(line) {
+        return None;
+    }
     let c = regexes().access.captures(line)?;
     let code: i64 = c[5].parse().ok()?;
     let path = c.get(2)?.as_str();
@@ -1185,6 +1237,18 @@ fn is_logger_token(tok: &str) -> bool {
 }
 
 fn match_failure_in_text(text: &str) -> Option<(Level, &'static str, String)> {
+    // One word of every pattern below. No word has a space: taking out `0 errors` leaves one, so
+    // that could complete a phrase that is not in `text`.
+    static WORDS: OnceLock<Regex> = OnceLock::new();
+    let words = WORDS.get_or_init(|| {
+        Regex::new(
+            r"FATAL|CRITICAL|PANIC|OOMKilled|SIGSEGV|SIGKILL|Segmentation|panicked|fatal|dumped\)|terminate|memory:|oom-kill|Fatal|Exception|Error|Fault|Panic|ERROR|Traceback|Assertion|I/O|ERR_PNPM_|(?i:fail)",
+        )
+        .unwrap()
+    });
+    if !words.is_match(text) {
+        return None;
+    }
     let re = regexes();
     let first = first_line(text);
     let (first_svc, _) = extract_service_prefix(first);
@@ -1626,4 +1690,57 @@ pub fn truncate_clean(s: &str, max_bytes: usize) -> String {
         end -= 1;
     }
     format!("{}...", &s[..end])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn next_attr_finds_what_the_regex_finds() {
+        const PIECES: &[&str] = &[
+            "=",
+            "\"",
+            "\\",
+            " ",
+            "\t",
+            "\x0b",
+            "\x1f",
+            "\r",
+            ".",
+            "-",
+            "_",
+            "a",
+            "Z",
+            "7",
+            "k=v",
+            "k=\"v w\"",
+            "={",
+            ",",
+        ];
+        let mut seed = 7u64;
+        let mut next = |n: usize| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            (seed >> 33) as usize % n
+        };
+        for _ in 0..50_000 {
+            let line: String = (0..next(14)).map(|_| PIECES[next(PIECES.len())]).collect();
+            let want: Vec<_> = regexes()
+                .attr
+                .captures_iter(&line)
+                .map(|c| (c.get(1).unwrap().range(), c.get(2).unwrap().range()))
+                .collect();
+            let first = next_attr(&line, 0);
+            let found = std::iter::successors(first, |(_, value)| next_attr(&line, value.end));
+            assert_eq!(found.collect::<Vec<_>>(), want, "{line:?}");
+        }
+    }
+
+    #[test]
+    fn a_phrase_completed_by_removing_a_benign_word_is_still_a_failure() {
+        for line in ["Segmentation,'error'fault", "x panicked,'error'at y"] {
+            let (level, _) = detect_text_signal(line, Level::Unknown);
+            assert_eq!(level, Level::Fatal, "{line}");
+        }
+    }
 }
