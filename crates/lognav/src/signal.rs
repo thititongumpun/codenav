@@ -189,13 +189,9 @@ const OTHER_LEVEL_KEYS: &[&str] = &[
     "at",
     "status",
 ];
-const OUTCOME_KEYS: &[&str] = &["ok", "success", "succeeded", "failed"];
 
 const HAS_LEVEL: u8 = 1;
 const HAS_ERR: u8 = 2;
-const HAS_STATUS: u8 = 4;
-const HAS_MSG: u8 = 8;
-const HAS_OUTCOME: u8 = 16;
 
 /// Which groups of the names above an object may have, from one pass over its keys: a record has
 /// few of them, and each lookup of a missing one costs time. A group it reports can be missing,
@@ -214,9 +210,6 @@ fn groups_of(obj: &Map<String, Value>) -> u8 {
             (LEVEL_KEYS, HAS_LEVEL),
             (OTHER_LEVEL_KEYS, HAS_LEVEL),
             (ERR_KEYS, HAS_ERR),
-            (STATUS_KEYS, HAS_STATUS),
-            (MSG_KEYS, HAS_MSG),
-            (OUTCOME_KEYS, HAS_OUTCOME),
         ] {
             for key in keys {
                 groups[slot(key)] |= group;
@@ -319,10 +312,16 @@ pub fn detect_json_signal(val: &Value) -> (Level, Option<Signal>, bool) {
     }
 
     // 1. Explicit ok==false / success==false / failed==true
-    let bool_fail = has(HAS_OUTCOME)
-        && OUTCOME_KEYS
-            .iter()
-            .any(|k| obj.get(*k).and_then(Value::as_bool) == Some(*k == "failed"));
+    let mut bool_fail = false;
+    for k in ["ok", "success", "succeeded"] {
+        if obj.get(k).and_then(Value::as_bool) == Some(false) {
+            bool_fail = true;
+            break;
+        }
+    }
+    if obj.get("failed").and_then(Value::as_bool) == Some(true) {
+        bool_fail = true;
+    }
 
     // 2. Explicit non-null/non-empty err/error/exception fields (NEVER match null, "", false, 0, [], {})
     let mut err_field_val: Option<(String, String)> = None;
@@ -357,7 +356,7 @@ pub fn detect_json_signal(val: &Value) -> (Level, Option<Signal>, bool) {
     }
 
     // 3. HTTP status codes
-    let status = has(HAS_STATUS).then(|| http_status(val)).flatten();
+    let status = http_status(val);
     let http_5xx = status.filter(|c| *c >= 500);
     let is_4xx = status.is_some_and(|c| (400..=499).contains(&c));
 
@@ -495,7 +494,7 @@ pub fn detect_json_signal(val: &Value) -> (Level, Option<Signal>, bool) {
 
     // 5. No level field: the message may be a complete log line of its own (`INFO …`, nested
     // JSON), as in Docker's `log` or CloudWatch's `message`
-    if level == Level::Unknown && has(HAS_MSG) {
+    if level == Level::Unknown {
         for &k in MSG_KEYS {
             let Some(s) = lookup_dot_path(val, k).and_then(Value::as_str) else {
                 continue;
