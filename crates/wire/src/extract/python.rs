@@ -39,7 +39,8 @@ pub fn extract(ex: &mut Extractor) {
             while ex.vars.marker().is_some_and(|m| indent <= m) {
                 ex.vars.pop();
             }
-            if let Some(m) = re!(r"^(?:async\s+)?def\s+\w+\s*\(").find(text) {
+            let def = has(text, &["def"]).then(|| re!(r"^(?:async\s+)?def\s+\w+\s*\(").find(text));
+            if let Some(m) = def.flatten() {
                 let (params, _) = ex.args(at + m.end());
                 let names = param_names(&params.join(","), Lang::Python);
                 ex.vars.push(indent, names);
@@ -57,7 +58,9 @@ pub fn extract(ex: &mut Extractor) {
             if let Some(own) = &mut own {
                 own.statement(ex, at, indent, logical_line_end(ex, at, start + raw.len()));
             }
-            if let Some(caps) = re!(r"^([A-Za-z_]\w*)\s*(?::[^=]+)?=([^=].*)$").captures(text) {
+            if !text.contains('=') {
+                // no assignment of any kind
+            } else if let Some(caps) = re!(r"^([A-Za-z_]\w*)\s*(?::[^=]+)?=([^=].*)$").captures(text) {
                 // Take the whole right side when it spans lines inside brackets.
                 let eq = at + caps.get(2).unwrap().start();
                 let end = if parens > 0 {
@@ -111,7 +114,9 @@ pub fn extract(ex: &mut Extractor) {
             let statement = &ex.lx.mask[at..logical_line_end(ex, at, start + raw.len())];
             let mut bound: Vec<String> = Vec::new();
             let mut lists: Vec<(String, LocalVar)> = Vec::new();
-            for c in re!(r"[^\s:]\s+for\s+([\w\s,()]+?)\s+in\b").captures_iter(statement) {
+            let loops = has(statement, &["for"])
+                .then(|| re!(r"[^\s:]\s+for\s+([\w\s,()]+?)\s+in\b").captures_iter(statement));
+            for c in loops.into_iter().flatten() {
                 let names = param_names(&c[1], Lang::Python);
                 lists.extend(loop_values(ex, &names, at + c.get(0).unwrap().end()));
                 bound.extend(names);
@@ -142,7 +147,7 @@ pub fn extract(ex: &mut Extractor) {
         }
 
         // FastAPI / Flask / Starlette decorators: whatever the object is called, it is a server
-        if let Some(caps) = serves.captures(text) {
+        if let Some(caps) = text.starts_with('@').then(|| serves.captures(text)).flatten() {
             let object = leaf(&caps[1]);
             let (args, close) = ex.args(at + caps.get(0).unwrap().end());
             let path = named_arg(&args, "path")
@@ -182,11 +187,14 @@ pub fn extract(ex: &mut Extractor) {
             }
         }
 
-        if let Some(caps) = re!(r"^topics\s*=\s*\[([^\]]+)\]").captures(text) {
+        let topics = text.starts_with("topics").then(|| re!(r"^topics\s*=\s*\[([^\]]+)\]").captures(text));
+        if let Some(caps) = topics.flatten() {
             ex.dynamic_topic_list(&caps[1], line, text);
         }
 
-        if let Some(caps) = re!(r#"__tablename__\s*=\s*['"]([^'"]+)['"]"#).captures(text) {
+        let named = has(text, &["__tablename__"])
+            .then(|| re!(r#"__tablename__\s*=\s*['"]([^'"]+)['"]"#).captures(text));
+        if let Some(caps) = named.flatten() {
             let table = match class_schema(&ex.lines, idx) {
                 Some(schema) => format!("{}.{}", schema, &caps[1]),
                 None => caps[1].to_string(),
@@ -194,7 +202,9 @@ pub fn extract(ex: &mut Extractor) {
             ex.table_def(&table, line);
         }
         // Django `db_table`, Alembic, SQLAlchemy Core
-        if let Some(caps) = re!(r#"^db_table\s*=\s*['"]([^'"]+)['"]|\bop\.create_table\s*\(\s*['"]([^'"]+)['"]|\bTable\s*\(\s*['"]([^'"]+)['"]\s*,\s*\w*meta"#).captures(&join_open_call(ex, idx, text)) {
+        let joined = join_open_call(ex, idx, text);
+        let table = has(&joined, &["_table", "Table"]).then(|| re!(r#"^db_table\s*=\s*['"]([^'"]+)['"]|\bop\.create_table\s*\(\s*['"]([^'"]+)['"]|\bTable\s*\(\s*['"]([^'"]+)['"]\s*,\s*\w*meta"#).captures(&joined));
+        if let Some(caps) = table.flatten() {
             let table = caps.iter().skip(1).flatten().next().map_or(String::new(), |m| m.as_str().to_string());
             ex.table_def(&table, line);
         }
@@ -202,16 +212,18 @@ pub fn extract(ex: &mut Extractor) {
         let env = re!(
             r#"\b(?:environ(?:\.get)?\s*[\[(]|getenv\s*\()\s*['"]([^'"]+)['"]\s*(\]\s*=(?:[^=]|$))?|\b(?:env(?:\.\w+)?|config)\s*\(\s*['"]([A-Z][A-Z0-9_]+)['"]"#
         );
-        let opens = re!(r"(?i)env\w*(?:\.get)?\s*\($").is_match(text);
+        let opens = text.ends_with('(') && re!(r"(?i)env\w*(?:\.get)?\s*\($").is_match(text);
         let call = if opens { join_open_call(ex, idx, text) } else { text.into() };
         // `os.environ["X"] = "1"` sets it
-        for caps in env.captures_iter(&call).filter(|c| c.get(2).is_none()) {
+        let reads = has(&call, &["env", "config"]).then(|| env.captures_iter(&call));
+        for caps in reads.into_iter().flatten().filter(|c| c.get(2).is_none()) {
             let key = caps.get(1).or(caps.get(3)).map_or("", |m| m.as_str());
             ex.env_read(key, line);
         }
         ex.env_helpers(&call, line);
 
-        if let Some(caps) = re!(r"^class\s+([A-Za-z_]\w*)\s*\(").captures(text) {
+        let class = text.starts_with("class").then(|| re!(r"^class\s+([A-Za-z_]\w*)\s*\(").captures(text));
+        if let Some(caps) = class.flatten() {
             let (bases, _) = ex.args(at + caps.get(0).unwrap().end());
             if bases.iter().any(|b| leaf(b) == "BaseSettings") {
                 let env_prefix = ex.lines[idx + 1..]
@@ -533,7 +545,8 @@ fn route_tables(ex: &mut Extractor, idx: usize, at: usize, mounts: &Mounts, urls
     if !text.contains('(') {
         return;
     }
-    for caps in re!(URL_CALL).captures_iter(text) {
+    let urls_called = has(text, &["path", "url"]).then(|| re!(URL_CALL).captures_iter(text));
+    for caps in urls_called.into_iter().flatten() {
         let call = at + caps.get(0).unwrap().start();
         let (args, close) = ex.args(at + caps.get(0).unwrap().end());
         let is_def = text.starts_with("def ") || !caps[1].is_empty();
@@ -573,7 +586,9 @@ fn route_tables(ex: &mut Extractor, idx: usize, at: usize, mounts: &Mounts, urls
             }
         }
     }
-    for caps in re!(r"\b(\w+)\.register\s*\(").captures_iter(text) {
+    let registered = has(text, &[".register"])
+        .then(|| re!(r"\b(\w+)\.register\s*\(").captures_iter(text));
+    for caps in registered.into_iter().flatten() {
         let (args, _) = ex.args(at + caps.get(0).unwrap().end());
         if args.len() > 1 && args[1].ends_with("ViewSet") {
             if let ResolvedExpr::Exact { value, .. } = ex.resolve(&args[0], false) {
@@ -598,7 +613,8 @@ fn route_tables(ex: &mut Extractor, idx: usize, at: usize, mounts: &Mounts, urls
             }
         }
     }
-    for caps in re!(r"(?:\b(\w+)\.)?\b(Route|WebSocketRoute|add_api_route|add_url_rule|add_route|add_get|add_post|add_put|add_delete|add_patch)\s*\(|\b(web)\.(?:get|post|put|delete|patch|view)\s*\(").captures_iter(text) {
+    let tables = has(text, &["Route", "add_", "web."]).then(|| re!(r"(?:\b(\w+)\.)?\b(Route|WebSocketRoute|add_api_route|add_url_rule|add_route|add_get|add_post|add_put|add_delete|add_patch)\s*\(|\b(web)\.(?:get|post|put|delete|patch|view)\s*\(").captures_iter(text));
+    for caps in tables.into_iter().flatten() {
         let (args, close) = ex.args(at + caps.get(0).unwrap().end());
         let path = named_arg(&args, "path").or(named_arg(&args, "rule")).or(args.first().map(|a| a.as_str()));
         let Some(path) = path.filter(|p| args.len() > 1 && p.trim_start_matches(['r', 'f']).starts_with(['"', '\''])) else {
@@ -645,7 +661,9 @@ fn http_calls(ex: &mut Extractor, idx: usize, at: usize, clients: &[Client], kno
     let text = ex.lines[idx].trim();
     let line = idx + 1;
     // `Request("http://...", data=b)`; a later `urlopen(req)` is the same call
-    for m in re!(r"\b(?:urllib\.request\.|urllib2\.)Request\s*\(").find_iter(text) {
+    let requests = has(text, &["Request"])
+        .then(|| re!(r"\b(?:urllib\.request\.|urllib2\.)Request\s*\(").find_iter(text));
+    for m in requests.into_iter().flatten() {
         let (args, close) = ex.args(at + m.end());
         if let Some(url) = named_arg(&args, "url").or(args.first().map(|a| a.as_str())) {
             let snippet = ex.snippet(idx, close);
@@ -865,13 +883,17 @@ fn messaging(ex: &mut Extractor, idx: usize, at: usize) {
     if !text.contains('(') {
         return;
     }
-    for m in re!(r"\b\w*producer\.(?:send|produce|send_and_wait)\s*\(").find_iter(text) {
+    let sends = has(text, &["producer."])
+        .then(|| re!(r"\b\w*producer\.(?:send|produce|send_and_wait)\s*\(").find_iter(text));
+    for m in sends.into_iter().flatten() {
         let (args, _) = ex.args(at + m.end());
         if let Some(topic) = named_arg(&args, "topic").or(args.first().map(|a| a.as_str())) {
             ex.topic(topic, Role::Produce, line, text);
         }
     }
-    if let Some(m) = re!(r"\b(?:KafkaConsumer|AIOKafkaConsumer)\s*\(").find(text) {
+    let consumer = has(text, &["KafkaConsumer"])
+        .then(|| re!(r"\b(?:KafkaConsumer|AIOKafkaConsumer)\s*\(").find(text));
+    if let Some(m) = consumer.flatten() {
         let (args, _) = ex.args(at + m.end());
         for topic in args
             .iter()
@@ -881,8 +903,9 @@ fn messaging(ex: &mut Extractor, idx: usize, at: usize) {
         }
     }
     // `consumer.subscribe([...])`, `Consumer({...}).subscribe([...])`
-    if let Some(m) = re!(r"\bsubscribe\s*\(")
-        .find(text)
+    if let Some(m) = has(text, &["subscribe"])
+        .then(|| re!(r"\bsubscribe\s*\(").find(text))
+        .flatten()
         .filter(|_| !text.starts_with("def ") && !text.starts_with("async def "))
     {
         let receiver = text[..m.start()].to_ascii_lowercase();
@@ -904,7 +927,9 @@ fn messaging(ex: &mut Extractor, idx: usize, at: usize) {
         }
     }
     // RabbitMQ (pika)
-    for caps in re!(r"\.(basic_publish|basic_consume)\s*\(").captures_iter(text) {
+    let pika = has(text, &[".basic_"])
+        .then(|| re!(r"\.(basic_publish|basic_consume)\s*\(").captures_iter(text));
+    for caps in pika.into_iter().flatten() {
         let (args, _) = ex.args(at + caps.get(0).unwrap().end());
         let (key, position, role) = if &caps[1] == "basic_publish" {
             ("routing_key", 1, Role::Produce)

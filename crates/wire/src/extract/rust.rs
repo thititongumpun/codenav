@@ -61,9 +61,9 @@ pub fn extract(ex: &mut Extractor) {
         let start = lx.line_start(idx) + (ex.lines[idx].len() - ex.lines[idx].trim_start().len());
         let end = start + text.len();
         let after = ex.close_leading(start, end);
-        if let Some(caps) =
-            re!(r"^(let\s+(?:mut\s+)?)?([a-z_]\w*)\s*(?::[^=]+)?=([^=>].*)?$").captures(text)
-        {
+        let assigned = has(text, &["="])
+            .then(|| re!(r"^(let\s+(?:mut\s+)?)?([a-z_]\w*)\s*(?::[^=]+)?=([^=>].*)?$").captures(text));
+        if let Some(caps) = assigned.flatten() {
             let from = caps.get(3).map_or(text.len(), |m| m.start());
             let rhs = ex.rhs(start + from);
             ex.bind(&caps[2], rhs, caps.get(1).is_some());
@@ -85,7 +85,9 @@ pub fn extract(ex: &mut Extractor) {
         }
         if text.contains('(') {
             // Axum / Actix routers
-            for caps in re!(r"(\.route|\bweb::resource)\s*\(").captures_iter(text) {
+            let routes = has(text, &[".route", "web::resource"])
+                .then(|| re!(r"(\.route|\bweb::resource)\s*\(").captures_iter(text));
+            for caps in routes.into_iter().flatten() {
                 let whole = caps.get(0).unwrap();
                 let (args, close) = ex.args(start + whole.end());
                 // `web::resource("/x").route(web::get())` has no path of its own
@@ -104,13 +106,16 @@ pub fn extract(ex: &mut Extractor) {
             ex.verbs.clear();
             http_calls(ex, idx, start);
             // rdkafka
-            for m in re!(r"\b(?:FutureRecord|BaseRecord)(?:::<[^()]*>)?::to\s*\(").find_iter(text) {
+            let records = has(text, &["Record"])
+                .then(|| re!(r"\b(?:FutureRecord|BaseRecord)(?:::<[^()]*>)?::to\s*\(").find_iter(text));
+            for m in records.into_iter().flatten() {
                 let (args, _) = ex.args(start + m.end());
                 if let Some(t) = args.first() {
                     ex.topic(t, Role::Produce, line, text);
                 }
             }
-            for m in re!(r"\.subscribe\s*\(").find_iter(text) {
+            let subscribes = has(text, &[".subscribe"]).then(|| re!(r"\.subscribe\s*\(").find_iter(text));
+            for m in subscribes.into_iter().flatten() {
                 let (args, _) = ex.args(start + m.end());
                 if let Some(list) = args
                     .first()
@@ -122,10 +127,11 @@ pub fn extract(ex: &mut Extractor) {
                     }
                 }
             }
-            for caps in
+            let env = has(text, &["env"]).then(|| {
                 re!(r#"\b(?:env::var(?:_os)?|dotenvy::var|env!|option_env!)\s*\(\s*"([^"]+)""#)
                     .captures_iter(text)
-            {
+            });
+            for caps in env.into_iter().flatten() {
                 ex.env_read(&caps[1], line);
                 // Cargo sets these for a build script and `env!`
                 if re!(r"^(?:OUT_DIR|TARGET|HOST|PROFILE|OPT_LEVEL|NUM_JOBS|DEBUG|RUSTC|RUSTDOC|DEP_\w+)$").is_match(&caps[1])
@@ -137,7 +143,9 @@ pub fn extract(ex: &mut Extractor) {
             ex.env_helpers(text, line);
         }
         // SeaORM `table_name = "x"`, Diesel `#[diesel(table_name = x)]`
-        if let Some(caps) = re!(r#"\btable_name\s*=\s*(?:"([^"]+)"|([\w:]+))"#).captures(text) {
+        let table = has(text, &["table_name"])
+            .then(|| re!(r#"\btable_name\s*=\s*(?:"([^"]+)"|([\w:]+))"#).captures(text));
+        if let Some(caps) = table.flatten() {
             match caps.get(1) {
                 Some(name) => {
                     let schema = re!(r#"\bschema_name\s*=\s*"([^"]+)""#)

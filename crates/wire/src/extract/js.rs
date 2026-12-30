@@ -92,7 +92,8 @@ pub fn extract(ex: &mut Extractor) {
 
 fn bindings(ex: &mut Extractor, idx: usize, start: usize) {
     let text = ex.lines[idx].trim();
-    if let Some(caps) = re!(r"^(?:export\s+)?((?:const|let|var|private|public|protected|static|readonly)\s+)*([A-Za-z_$][\w$]*)\s*(?::[^=;(]+)?=([^=>]|$)").captures(text) {
+    let assigns = text.contains('=');
+    if let Some(caps) = assigns.then(|| re!(r"^(?:export\s+)?((?:const|let|var|private|public|protected|static|readonly)\s+)*([A-Za-z_$][\w$]*)\s*(?::[^=;(]+)?=([^=>]|$)").captures(text)).flatten() {
         let rhs = ex.rhs(start + caps.get(3).unwrap().start());
         // Functions that change a module variable or a field run in any order.
         let changed = match caps.get(1).map(|m| m.as_str().trim()) {
@@ -106,10 +107,13 @@ fn bindings(ex: &mut Extractor, idx: usize, start: usize) {
         } else {
             ex.bind(&caps[2], rhs, caps.get(1).is_some());
         }
-    } else if let Some(caps) =
-        re!(r"^(?:let|var)\s+([A-Za-z_$][\w$]*)\s*(?::[^=]+)?;?$").captures(text)
-    {
-        ex.vars.declare(&caps[1], LocalVar::Opaque);
+    } else if !assigns {
+        if let Some(caps) = has(text, &["let", "var"])
+            .then(|| re!(r"^(?:let|var)\s+([A-Za-z_$][\w$]*)\s*(?::[^=]+)?;?$").captures(text))
+            .flatten()
+        {
+            ex.vars.declare(&caps[1], LocalVar::Opaque);
+        }
     } else if let Some(caps) = re!(r"^(?:const|let|var)\s+(\{[^}]*\})\s*=").captures(text) {
         for name in param_names(&caps[1], ex.sf.lang) {
             ex.vars.declare(&name, LocalVar::Opaque);
@@ -839,7 +843,10 @@ fn fetch_calls(ex: &mut Extractor, idx: usize, start: usize, clients: &[Client])
     let text = ex.lines[idx].trim();
     let line = idx + 1;
     // `new EventSource(url)`, `navigator.sendBeacon(url, x)`, `xhr.open("GET", url)`
-    for caps in re!(r#"(\bnew\s+(?:EventSource|WebSocket)|\bsendBeacon|\.open)\s*\("#).captures_iter(text) {
+    let opens = has(text, &["EventSource", "WebSocket", "sendBeacon", ".open"]).then(|| {
+        re!(r#"(\bnew\s+(?:EventSource|WebSocket)|\bsendBeacon|\.open)\s*\("#).captures_iter(text)
+    });
+    for caps in opens.into_iter().flatten() {
         let (args, close) = ex.args(start + caps.get(0).unwrap().end());
         let url = if &caps[1] == ".open" {
             let is_verb = |a: &String| re!(r#"^["'](?i:GET|POST|PUT|DELETE|PATCH|HEAD)["']$"#).is_match(a);
@@ -857,7 +864,10 @@ fn fetch_calls(ex: &mut Extractor, idx: usize, start: usize, clients: &[Client])
             ex.http_call_if_url(url, line, &snippet);
         }
     }
-    for caps in re!(r"(?:([\w$]+)\.|(^|[^\w$.]))(fetch|\$fetch|ofetch|useFetch|useSWR|axios|ky|got)\s*(?:\(|<|$)").captures_iter(text) {
+    let calls = has(text, &["fetch", "Fetch", "useSWR", "axios", "ky", "got"]).then(|| {
+        re!(r"(?:([\w$]+)\.|(^|[^\w$.]))(fetch|\$fetch|ofetch|useFetch|useSWR|axios|ky|got)\s*(?:\(|<|$)").captures_iter(text)
+    });
+    for caps in calls.into_iter().flatten() {
         let name = &caps[3];
         let owner = caps.get(1).map(|m| m.as_str());
         if owner.is_some() && name != "fetch" {
@@ -908,7 +918,10 @@ fn messaging(ex: &mut Extractor, idx: usize, start: usize) {
     let text = ex.lines[idx].trim();
     let line = idx + 1;
     let mut subscribed = false;
-    for caps in re!(r"\b\w*(?:[pP]roducer\.(send)|[cC]onsumer\.(subscribe))\s*\(|\.(sendToQueue)\s*\(|\b\w*[cC]h(?:annel)?\.(consume)\s*\(").captures_iter(text) {
+    let calls = has(text, &["roducer.", "onsumer.", ".sendToQueue", ".consume"]).then(|| {
+        re!(r"\b\w*(?:[pP]roducer\.(send)|[cC]onsumer\.(subscribe))\s*\(|\.(sendToQueue)\s*\(|\b\w*[cC]h(?:annel)?\.(consume)\s*\(").captures_iter(text)
+    });
+    for caps in calls.into_iter().flatten() {
         let (args, _) = ex.args(start + caps.get(0).unwrap().end());
         let Some(arg) = args.first() else { continue };
         if caps.get(1).is_some() {
@@ -928,7 +941,7 @@ fn messaging(ex: &mut Extractor, idx: usize, start: usize) {
             ex.topic(arg, Role::Consume, line, text);
         }
     }
-    if !subscribed {
+    if !subscribed && text.contains("topics") {
         if let Some(caps) = re!(r"\btopics\s*[:=]\s*\[([^\]]+)\]").captures(text) {
             ex.dynamic_topic_list(&caps[1], line, text);
         }
@@ -938,6 +951,9 @@ fn messaging(ex: &mut Extractor, idx: usize, start: usize) {
 /// TypeORM, Drizzle, Knex, Sequelize
 fn tables(ex: &mut Extractor, idx: usize, start: usize, decls: &Decls) {
     let text = ex.lines[idx].trim();
+    if !has(text, &["@Entity", "Table", ".table"]) {
+        return;
+    }
     for caps in
         re!(r"(@Entity|\b(?:pg|mysql|sqlite)Table|\.createTable|\b([A-Za-z_$][\w$]*)\.table)\s*\(")
             .captures_iter(text)
@@ -977,7 +993,9 @@ fn tables(ex: &mut Extractor, idx: usize, start: usize, decls: &Decls) {
 fn env_reads(ex: &mut Extractor, idx: usize) {
     let text = ex.lines[idx].trim();
     let line = idx + 1;
-    if let Some(caps) = re!(r#"\btableName\s*:\s*['"]([^'"]+)['"]"#).captures(text) {
+    let named = has(text, &["tableName"])
+        .then(|| re!(r#"\btableName\s*:\s*['"]([^'"]+)['"]"#).captures(text));
+    if let Some(caps) = named.flatten() {
         ex.table_def(&caps[1], line);
     }
     if !text.contains("env") && !text.contains(".get") {

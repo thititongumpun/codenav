@@ -35,9 +35,9 @@ fn items<'a>(ex: &Extractor<'a>) -> Vec<Item<'a>> {
             pos = eol + 1;
             continue;
         }
-        let ann = re!(r"^@[A-Za-z_][\w.:]*").find(&code[pos..eol]);
+        let ann = (mask[pos] == b'@').then(|| re!(r"^@[A-Za-z_][\w.:]*").find(&code[pos..eol])).flatten();
         let end = match ann {
-            Some(m) if mask[pos] == b'@' && m.as_str() != "@interface" => {
+            Some(m) if m.as_str() != "@interface" => {
                 let mut end = pos + m.end();
                 let gap = code[end..eol].len() - code[end..eol].trim_start().len();
                 if mask.get(end + gap) == Some(&b'(') {
@@ -331,7 +331,8 @@ pub fn extract(ex: &mut Extractor) {
         ex.verbs.clear();
         let end = item.start + text.len();
         // `Lamps(@Value("${lamp.size}") int size)`: an annotation that does not start its line
-        for m in re!(r"@(?:[\w.]+[.:])?Value\s*\(").find_iter(text) {
+        let values = has(text, &["Value"]).then(|| re!(r"@(?:[\w.]+[.:])?Value\s*\(").find_iter(text));
+        for m in values.into_iter().flatten() {
             if !ex.lx.in_string(item.start + m.start()) {
                 value_annotation(ex, &text[m.start()..], line, text);
             }
@@ -358,8 +359,9 @@ pub fn extract(ex: &mut Extractor) {
         }
 
         if let Some(caps) =
-            re!(r"\b(?:String|val|var)\s+([A-Za-z_]\w*)(?:\s*:\s*String\??)?\s*(?:=\s*(.+))?")
-                .captures(text)
+            has(text, &["String", "val", "var"]).then(|| {
+                re!(r"\b(?:String|val|var)\s+([A-Za-z_]\w*)(?:\s*:\s*String\??)?\s*(?:=\s*(.+))?").captures(text)
+            }).flatten()
         {
             match pending_value.take() {
                 Some(v) => ex.vars.declare(&caps[1], v),
@@ -377,6 +379,8 @@ pub fn extract(ex: &mut Extractor) {
                     }
                 }
             }
+        } else if !text.contains('=') {
+            // no assignment of any kind
         } else if let Some(caps) =
             re!(r"^(?:this\.)?([A-Za-z_]\w*)\s*=([^=].*|$)").captures(text)
         {
@@ -386,8 +390,9 @@ pub fn extract(ex: &mut Extractor) {
             ex.other_assignment(text, item.start);
         }
 
-        if let Some(caps) = re_class
-            .captures(text)
+        if let Some(caps) = has(text, &["class", "interface", "object", "record"])
+            .then(|| re_class.captures(text))
+            .flatten()
             .filter(|c| !ex.lx.in_string(item.start + c.get(0).unwrap().start()))
         {
             while classes.last().is_some_and(|c| c.depth >= depth) {
@@ -648,13 +653,12 @@ fn ktor_routes(ex: &mut Extractor, item: &Item, depth: usize, prefixes: &mut Vec
 /// `public static final String X = "value"` / `const val X = "value"`
 fn constant(ex: &mut Extractor, item: &Item, class: Option<&Class>) {
     let (text, line) = (item.text, item.line);
-    let re_java = re!(r"\b(?:static\s+final|final\s+static)\s+String\s+([A-Za-z_]\w*)\s*=");
-    let re_kotlin = re!(r"\bconst\s+val\s+([A-Za-z_]\w*)(?:\s*:\s*String)?\s*=");
-    let Some(caps) = re_java.captures(text).or_else(|| {
-        re_kotlin
-            .captures(text)
-            .filter(|_| ex.sf.lang == Lang::Kotlin)
-    }) else {
+    let java = has(text, &["static"]).then(|| {
+        re!(r"\b(?:static\s+final|final\s+static)\s+String\s+([A-Za-z_]\w*)\s*=").captures(text)
+    });
+    let kotlin = || re!(r"\bconst\s+val\s+([A-Za-z_]\w*)(?:\s*:\s*String)?\s*=").captures(text);
+    let is_kotlin = ex.sf.lang == Lang::Kotlin && has(text, &["const"]);
+    let Some(caps) = java.flatten().or_else(|| is_kotlin.then(kotlin).flatten()) else {
         return;
     };
     let rhs = ex.rhs(item.start + caps[0].len() + caps.get(0).unwrap().start());
@@ -692,18 +696,20 @@ fn statement(
         return;
     }
 
-    for caps in
+    let env = has(text, &["getenv", "Property"]).then(|| {
         re!(r#"(?:System\.getenv|(?:env|environment)\.get(?:Required)?Property)\s*\(\s*"([^"]+)""#)
             .captures_iter(text)
-    {
+    });
+    for caps in env.into_iter().flatten() {
         ex.env_read(&caps[1], line);
     }
 
     // Kafka / Rabbit producers: `send(...)`, `convertAndSend(...)`, `new ProducerRecord<>(...)`
-    for caps in
+    let sends = has(text, &["send", "Send", "ProducerRecord"]).then(|| {
         re!(r"(?:([A-Za-z_]\w*)\.)?\b(send|convertAndSend)\s*\(|\bProducerRecord(?:<[^>]*>)?\s*\(")
             .captures_iter(text)
-    {
+    });
+    for caps in sends.into_iter().flatten() {
         let (args, _) = ex.args(start + caps.get(0).unwrap().end());
         let Some(arg) = args.first().filter(|a| !a.contains("ProducerRecord")) else {
             continue;
@@ -718,7 +724,10 @@ fn statement(
         );
     }
     // Spring AMQP: `new Queue(NAME, true)`, in Kotlin without `new`; `java.util.Queue` has no constructor
-    for m in re!(r"(?:\bnew|\breturn|=)\s+Queue\s*\(|\bQueueBuilder\s*\.\s*(?:durable|nonDurable)\s*\(").find_iter(text) {
+    let queues = has(text, &["Queue"]).then(|| {
+        re!(r"(?:\bnew|\breturn|=)\s+Queue\s*\(|\bQueueBuilder\s*\.\s*(?:durable|nonDurable)\s*\(").find_iter(text)
+    });
+    for m in queues.into_iter().flatten() {
         let (args, _) = ex.args(start + m.end());
         let Some(name) = args.first() else { continue };
         let is_known = || matches!(ex.resolve(name, false), ResolvedExpr::Exact { .. });
@@ -726,7 +735,10 @@ fn statement(
             ex.topic(name, Role::Declare, line, text);
         }
     }
-    for m in re!(r"(?i)\b\w*consumer\.subscribe\s*\(").find_iter(text) {
+    // no letter but `R` folds to `r`; the `s` in `subscribe` also stands for U+017F
+    let subscribes = has(text, &["r.", "R."])
+        .then(|| re!(r"(?i)\b\w*consumer\.subscribe\s*\(").find_iter(text));
+    for m in subscribes.into_iter().flatten() {
         let (args, _) = ex.args(start + m.end());
         let Some(arg) = args.first() else { continue };
         let list = re!(r"^(?:List\.of|Arrays\.asList|Collections\.singletonList|Collections\.singleton|Set\.of|listOf|setOf)\s*\(").find(arg);
@@ -740,7 +752,10 @@ fn statement(
     }
 
     // RestTemplate / WebClient / HttpClient / OkHttp / Ktor client / WebFlux functional routes
-    for caps in re!(r"(?:\b[A-Za-z_]\w*|^)\.(getForObject|getForEntity|postForObject|postForEntity|patchForObject|exchange|put|delete)\s*\(").captures_iter(text) {
+    let calls = has(text, &["ForObject", "ForEntity", ".exchange", ".put", ".delete"]).then(|| {
+        re!(r"(?:\b[A-Za-z_]\w*|^)\.(getForObject|getForEntity|postForObject|postForEntity|patchForObject|exchange|put|delete)\s*\(").captures_iter(text)
+    });
+    for caps in calls.into_iter().flatten() {
         let (args, _) = ex.args(start + caps.get(0).unwrap().end());
         // A `UriComponentsBuilder` is reported below, wherever it stands
         let Some(url) = args.first().filter(|a| uri_builder_sum(a).is_none()) else { continue };
@@ -756,7 +771,8 @@ fn statement(
             ex.http_call_if_url(url, line, text);
         }
     }
-    for m in re!(r"\.uri\s*\(").find_iter(text) {
+    let uris = has(text, &[".uri"]).then(|| re!(r"\.uri\s*\(").find_iter(text));
+    for m in uris.into_iter().flatten() {
         let (args, _) = ex.args(start + m.end());
         let Some(url) = args.first() else { continue };
         // WebClient: `client.get().uri("/lamps")`
@@ -785,7 +801,9 @@ fn statement(
         }
     }
     ex.verbs.clear();
-    for m in re!(r"\bUriComponentsBuilder\b").find_iter(text) {
+    let builders = has(text, &["UriComponentsBuilder"])
+        .then(|| re!(r"\bUriComponentsBuilder\b").find_iter(text));
+    for m in builders.into_iter().flatten() {
         let url = ex.rhs(start + m.start());
         // `fromUriString(redirect).build()` alone only parses a URL
         match uri_builder_sum(url) {
@@ -794,7 +812,10 @@ fn statement(
             None => {}
         }
     }
-    for m in re!(r"\bURI\.create\s*\(|\.url\s*\(|\bnew\s+(?:URL|Http(?:Get|Post|Put|Delete|Patch|Head))\s*\(").find_iter(text) {
+    let urls = has(text, &["URI.create", ".url", "URL", "Http"]).then(|| {
+        re!(r"\bURI\.create\s*\(|\.url\s*\(|\bnew\s+(?:URL|Http(?:Get|Post|Put|Delete|Patch|Head))\s*\(").find_iter(text)
+    });
+    for m in urls.into_iter().flatten() {
         let (args, _) = ex.args(start + m.end());
         if let Some(url) = args.first() {
             let name = m.as_str().trim_end_matches('(').trim_end();

@@ -570,3 +570,25 @@ fn a_java_constant_is_no_setting() {
     assert!(ws.trace("K.KITE_TOPIC", Env).contains("[CONFIG_DEF]  java   K.java:2"));
     assert!(ws.trace("kites.flown", Topic).contains("[CONFIG_DEF]  java   K.java:2"));
 }
+
+// ---- literal guards before a regex ------------------------------------------------
+
+#[test]
+fn a_guard_lets_every_spelling_its_regex_matches_through() {
+    // U+017F folds to `s` where the regex ignores case
+    let java = "class A {\n  void f() {\n    kiteConSumer.Subscribe(List.of(\"kites.flown\"));\n    KITECONſUMER.ſUBSCRIBE(List.of(\"kites.landed\"));\n    if (dry) return new Queue(\"kites.lost\");\n  }\n}\n";
+    let python = "def queue(): return KafkaConsumer(\"kites.py\")\nkites_producer.send(\"kites.sent\")\n";
+    let go = "package a\nfunc f() {\n  w := &kafka.Writer{Topic: \"kites.go\"}\n}\n";
+    let ws = mk(&[("A.java", java), ("a.py", python), ("a.go", go)]);
+    ws.check(
+        Topic,
+        &[
+            "CONSUME kites.flown A.java:3",
+            "CONSUME kites.landed A.java:4",
+            "DECLARE kites.lost A.java:5",
+            "CONSUME kites.py a.py:1",
+            "PRODUCE kites.sent a.py:2",
+            "PRODUCE kites.go a.go:3",
+        ],
+    );
+}

@@ -184,7 +184,9 @@ fn walk(ex: &mut Extractor, mut found: Option<&mut Mounts>) {
 
         let func = funcs.iter().rfind(|f| f.sig <= start && start < f.end);
         let assigned = bindings(ex, idx, start, func);
-        let line_role = if re!(PRODUCER_STRUCT).is_match(text) {
+        let line_role = if !text.contains('{') {
+            None
+        } else if re!(PRODUCER_STRUCT).is_match(text) {
             Some(Role::Produce)
         } else if re!(CONSUMER_STRUCT).is_match(text) {
             Some(Role::Consume)
@@ -194,7 +196,7 @@ fn walk(ex: &mut Extractor, mut found: Option<&mut Mounts>) {
         roles.extend(line_role.map(|r| (r, depth)));
 
         // chi: `r.Route("/lamps", func(r chi.Router) {` binds the parameter to a sub-router
-        let nested = re!(r#"(?:\b(\w+)|\))\.(?:Route|Group)\s*\(\s*(?:("[^"]*"|[^(),"]+)\s*,\s*)?func\s*\(\s*(\w+)\s+[\w.*]+\s*\)\s*\{"#).captures(text).map(|caps| {
+        let nested = has(text, &[".Route", ".Group"]).then(|| re!(r#"(?:\b(\w+)|\))\.(?:Route|Group)\s*\(\s*(?:("[^"]*"|[^(),"]+)\s*,\s*)?func\s*\(\s*(\w+)\s+[\w.*]+\s*\)\s*\{"#).captures(text)).flatten().map(|caps| {
             let path = caps.get(2).map_or(String::new(), |m| ex.prefix_path(m.as_str()).0);
             let (router, _, added) = match caps.get(1) {
                 Some(m) => Some((m.as_str(), 0, String::new())),
@@ -242,7 +244,8 @@ fn walk(ex: &mut Extractor, mut found: Option<&mut Mounts>) {
             has_nats,
         );
 
-        for caps in re!(r#"\b(?:os\.Getenv|os\.LookupEnv|viper\.Get\w*|v\.Get(?:String|Int|Bool|Duration|StringSlice|Float64))\s*\(\s*"([^"]+)"|\b(?:env|envconfig):"([A-Za-z_]\w*)"#).captures_iter(text) {
+        let env = has(text, &["Getenv", "LookupEnv", ".Get", "env:", "envconfig:"]).then(|| re!(r#"\b(?:os\.Getenv|os\.LookupEnv|viper\.Get\w*|v\.Get(?:String|Int|Bool|Duration|StringSlice|Float64))\s*\(\s*"([^"]+)"|\b(?:env|envconfig):"([A-Za-z_]\w*)"#).captures_iter(text));
+        for caps in env.into_iter().flatten() {
             let key = caps.get(1).or(caps.get(2)).map_or("", |m| m.as_str());
             ex.env_read(key, idx + 1);
         }
@@ -475,7 +478,12 @@ fn callee(ex: &Extractor, f: &Func, expr: &str, at: usize) -> Option<String> {
 /// Track strings, URLs, and router groups; returns the assigned name.
 fn bindings(ex: &mut Extractor, idx: usize, start: usize, func: Option<&Func>) -> Option<String> {
     let text = ex.lines[idx].trim();
-    if let Some(caps) = re!(r"^(?:if\s+|for\s+)?(\w+(?:\s*,\s*\w+)+)\s*:=").captures(text) {
+    if !text.contains('=') {
+        return None;
+    }
+    let several = has(text, &[","])
+        .then(|| re!(r"^(?:if\s+|for\s+)?(\w+(?:\s*,\s*\w+)+)\s*:=").captures(text));
+    if let Some(caps) = several.flatten() {
         for name in caps[1].split(',') {
             ex.vars.declare(name.trim(), LocalVar::Opaque);
         }
@@ -791,7 +799,9 @@ fn topics(
         ResolvedExpr::Exact { value, .. } => looks_like_contract_const_value(&value),
         ResolvedExpr::Dynamic { .. } => false,
     };
-    for caps in re!(r"\b(Topic|Topics|GroupTopics)\s*:\s*").captures_iter(text) {
+    let fields = has(text, &["Topic"])
+        .then(|| re!(r"\b(Topic|Topics|GroupTopics)\s*:\s*").captures_iter(text));
+    for caps in fields.into_iter().flatten() {
         let (args, _) = ex.args(start + caps.get(0).unwrap().end());
         let Some(arg) = args.first() else { continue };
         if &caps[1] == "Topic" {
@@ -812,9 +822,11 @@ fn topics(
             }
         }
     }
-    let consume =
-        re!(r"\.(SubscribeTopics|ConsumePartition|Consume|Subscribe|QueueSubscribe|Publish)\s*\(");
-    for caps in consume.captures_iter(text) {
+    let calls = has(text, &[".Subscribe", ".Consume", ".QueueSubscribe", ".Publish"]).then(|| {
+        re!(r"\.(SubscribeTopics|ConsumePartition|Consume|Subscribe|QueueSubscribe|Publish)\s*\(")
+            .captures_iter(text)
+    });
+    for caps in calls.into_iter().flatten() {
         let (args, _) = ex.args(start + caps.get(0).unwrap().end());
         let (position, role) = match &caps[1] {
             "SubscribeTopics" => (0, Role::Consume),

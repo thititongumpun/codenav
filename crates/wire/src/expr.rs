@@ -16,6 +16,11 @@ macro_rules! re {
 }
 pub(crate) use re;
 
+/// Is one of `words` in `text`? Asked before a regex that cannot match without one of them.
+pub fn has(text: &str, words: &[&str]) -> bool {
+    words.iter().any(|w| text.contains(w))
+}
+
 // ---------------------------------------------------------------------------
 // Splitting
 // ---------------------------------------------------------------------------

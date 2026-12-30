@@ -1,5 +1,5 @@
 use crate::expr::{
-    env_name, matching_brace, named_arg, object_prop, param_names, parse_template, re,
+    env_name, has, matching_brace, named_arg, object_prop, param_names, parse_template, re,
     split_array_or_single, split_commas, strip_outer_call_args, LocalVar, Piece, Scopes, Style,
 };
 use crate::format::{is_secret, mask_secret_value};
@@ -665,7 +665,7 @@ impl<'a> Extractor<'a> {
             self.vars.push(0, params);
         }
         let line = &mask[from..to];
-        if !minified && line.find([';', '{', '(', ')', ':', '>']).is_some_and(|p| line[p..].contains('=')) {
+        if !minified && line.contains('=') && line.find([';', '{', '(', ')', ':', '>']).is_some_and(|p| line[p..].contains('=')) {
             // `let u = "/a"; if (b) { u = "/b"; }`: either value may hold afterwards
             for (at, name) in assignments(line, self.sf.lang) {
                 let name = name.trim_start_matches("this.").trim_start_matches("self.");
@@ -782,6 +782,9 @@ impl<'a> Extractor<'a> {
         } else {
             start
         };
+        if !has(&mask[from..end], &["->", "=>"]) {
+            return false;
+        }
         let mut names = Vec::new();
         for caps in re!(r"(?:\(([^()]*)\)|([A-Za-z_$][\w$]*))\s*[=-]>\s*([^\s{]|$)")
             .captures_iter(&mask[from..end])
@@ -1749,6 +1752,9 @@ fn strip_reference_noise(expr: &str) -> &str {
     let mut e = expr.trim();
     for p in ["await ", "&mut ", "&", "this.", "self."] {
         e = e.strip_prefix(p).unwrap_or(e).trim_start();
+    }
+    if !e.ends_with(['!', ')']) && !e.contains("as") {
+        return e;
     }
     match re!(r"^([\w$.]+)(?:!|\s+as\s+\w+|\.toString\(\)|\.as_str\(\)|\.clone\(\))$").captures(e) {
         Some(c) => &e[..c.get(1).unwrap().end()],
