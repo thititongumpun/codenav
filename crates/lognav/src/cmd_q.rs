@@ -890,7 +890,7 @@ pub fn run_q(args: &QueryArgs, global: &GlobalOpts) -> Result<String, (i32, Stri
     let with_notes = |mut out: String| {
         for n in &notes {
             let line = format!("note: {n}\n");
-            if budget.map_or(true, |b| out.len() + line.len() <= b) {
+            if budget.is_none_or(|b| out.len() + line.len() <= b) {
                 out.push_str(&line);
             }
         }
@@ -904,7 +904,7 @@ pub fn run_q(args: &QueryArgs, global: &GlobalOpts) -> Result<String, (i32, Stri
             }
             _ => return out,
         };
-        let fits = budget.map_or(true, |b| grown.len() < b);
+        let fits = budget.is_none_or(|b| grown.len() < b);
         if fits {
             grown
         } else {
@@ -1214,7 +1214,7 @@ fn resolve_around_anchor(
                 if let Some(ts) = rec.ts.filter(|_| by_rows) {
                     let (a, b) = align_typed(ts, at);
                     let d = a.abs_diff(b);
-                    if nearest.as_ref().map_or(true, |n| d < n.0) {
+                    if nearest.as_ref().is_none_or(|n| d < n.0) {
                         nearest = Some((d, rec.stream, rec.sep, rec.index, ts));
                     }
                 }

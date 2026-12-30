@@ -101,7 +101,7 @@ impl<R: Read> Read for Utf16Reader<R> {
             let be = self.big_endian.unwrap_or(false);
             let mut units: Vec<u16> = self
                 .raw
-                .chunks_exact(2)
+                .as_chunks::<2>().0.iter()
                 .map(|p| {
                     if be {
                         u16::from_be_bytes([p[0], p[1]])
@@ -369,7 +369,7 @@ where
         // What was next to the list (`total`, `nextToken`) stays searchable
         if val
             .as_object()
-            .map_or(true, |o| rows.is_empty() || !o.is_empty())
+            .is_none_or(|o| rows.is_empty() || !o.is_empty())
         {
             rows.push(val);
         }

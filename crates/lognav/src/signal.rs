@@ -680,7 +680,7 @@ pub fn detect_text_signal(text: &str, known_level: Level) -> (Level, Option<Sign
             let sig = if level >= Level::Error
                 && multi_line
                 && !is_dotnet_header(first)
-                && match_failure_in_text(first).map_or(true, |(_, k, _)| k != kind)
+                && match_failure_in_text(first).is_none_or(|(_, k, _)| k != kind)
             {
                 truncate_clean(&format!("{}: {sig}", normalize_signature(first)), 200)
             } else {

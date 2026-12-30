@@ -326,7 +326,7 @@ fn router_tree(ex: &Extractor) -> (Mounts, Vec<Span>, Owners) {
         if let Some(name) = &named {
             children.push((whole.start(), name.clone(), path.clone(), via));
         }
-        if named.map_or(true, |_| child.contains(".route(")) {
+        if named.is_none_or(|_| child.contains(".route(")) {
             spans.push(Span {
                 start: from,
                 end: to,

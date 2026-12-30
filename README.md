@@ -52,7 +52,7 @@ Install codenav from https://github.com/thititongumpun/codenav:
 
 ### Option 3: Build from Source
 
-Requires Rust (`cargo`, MSRV 1.75+). Builds and installs `wire`, `twgrep`, `cw`, and `lognav` into `~/.local/bin`:
+Requires Rust (`cargo`, 1.88 or newer). Builds and installs `wire`, `twgrep`, `cw`, and `lognav` into `~/.local/bin`:
 
 ```bash
 git clone https://github.com/thititongumpun/codenav.git
@@ -68,7 +68,7 @@ cargo install --git https://github.com/thititongumpun/codenav wire twgrep classw
 
 ### Use with AI Coding Agents (0 MCP Schema Tax)
 
-Drop [`SKILL.md`](SKILL.md) (**976 bytes ≈ 244 tokens**, shared across all 4 binaries) into your agent's skills directory or `CLAUDE.md` / `AGENTS.md`. Unlike MCP servers whose tool schemas can add `2,560–30,830` tokens to system/tool context (before prompt caching or deferred loading), `codenav` runs as plain CLI commands on demand with `--budget-bytes 4096` output caps by default.
+Drop [`SKILL.md`](SKILL.md) (**1,190 bytes ≈ 298 tokens**, shared across all 4 binaries) into your agent's skills directory or `CLAUDE.md` / `AGENTS.md`. Unlike MCP servers whose tool schemas can add `2,560–30,830` tokens to system/tool context (before prompt caching or deferred loading), `codenav` runs as plain CLI commands on demand with `--budget-bytes 4096` output caps by default.
 
 ---
 
@@ -196,17 +196,17 @@ Reproducible single-shot CLI harness in [`benchmarks/`](benchmarks/) comparing *
 
 | Tool | Avg Out Tok | MCP Schema Tax | CLI Hint | Turn-1 Total Tok | Latency p50 | Peak RSS | Index Time / Disk | Binary / Runtime |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| **`cw`** *(codenav)* | **127** | 0 | 244* | 371 | **3.02 ms** | **6.67 MB** | 0 ms / 0 KB | **2.57 MB** |
+| **`cw`** *(codenav)* | **127** | 0 | 298* | 425 | **3.02 ms** | **6.67 MB** | 0 ms / 0 KB | **2.57 MB** |
 | **`ast-grep`** | 186 | 0 | 150 | **336** | 4.22 ms | 12.19 MB | 0 ms / 0 KB | 55.49 MB |
 | **`ripgrep`** | 364 | 0 | 0 | 364 | 4.49 ms | 6.94 MB | 0 ms / 0 KB | 4.98 MB |
-| **`wire`** *(codenav)* | 262 | 0 | 244* | 506 | 12.99 ms | 21.75 MB | 0 ms / 0 KB | **3.58 MB** |
-| **`twgrep`** *(codenav)* | 374 | 0 | 244* | 618 | 6.81 ms | 9.56 MB | 0 ms / 0 KB | **2.56 MB** |
+| **`wire`** *(codenav)* | 262 | 0 | 298* | 560 | 12.99 ms | 21.75 MB | 0 ms / 0 KB | **3.58 MB** |
+| **`twgrep`** *(codenav)* | 374 | 0 | 298* | 672 | 6.81 ms | 9.56 MB | 0 ms / 0 KB | **2.56 MB** |
 | **`tilth`** *(CLI mode)* | 446 | 0 | 150 | 596 | 7.70 ms | 19.84 MB | 0 ms / 0 KB | 40.00 MB |
 | **`probe`** | 1,704 | 0 | 150 | 1,854 | 61.38 ms | 28.39 MB | 0 ms / 0 KB | 55.78 MB |
 | **`tilth`** *(`--mcp` mode)* | 446 | 2,560 | 0 | 3,006 | 7.70 ms | 19.84 MB | 0 ms / 0 KB | 40.00 MB |
 | **`codegraph`** *(MCP)* | 1,328 | **3,151** | — | **4,479** | 129.38 ms | 86.07 MB | 589 ms / 768 KB | 188.62 MB |
 
-*\*`wire`, `twgrep`, and `cw` share a single measured `SKILL.md` (`976` B = `244` tok once for all three, not `244 × 3`).*
+*\*`wire`, `twgrep`, and `cw` share a single measured `SKILL.md` (`1,190` B = `298` tok once for all three, not `298 × 3`).*
 
 > **Profiled (Not Locally Executed) High-Star Ecosystems** (source-estimated in [`benchmarks/competitors.json`](benchmarks/competitors.json)):
 > - `Aider-AI/aider` (50,646★) — Tree-sitter PageRank Repo Map (`0` MCP tools).
@@ -258,7 +258,7 @@ codenav/
 ├── Cargo.toml                 # Cargo workspace
 ├── install.sh                 # Build & install all 4 binaries to ~/.local/bin
 ├── CHANGELOG.md               # What changed in each release
-├── SKILL.md                   # 976-byte (~244-token) agent skill prompt
+├── SKILL.md                   # 1,190-byte (~298-token) agent skill prompt
 ├── crates/
 │   ├── redact/                # Credential masking shared by the four tools
 │   ├── wire/                  # Cross-boundary polyglot contract tracer

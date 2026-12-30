@@ -4,6 +4,8 @@ All notable changes to `wire`, `twgrep`, `cw` and `lognav`. The four tools share
 
 ## [Unreleased]
 
+## [0.2.2] - 2026-12-30
+
 ### Security
 
 - All tools: a password in a URL whose scheme is not written (`"://user:password@" + host`,
@@ -91,6 +93,11 @@ All notable changes to `wire`, `twgrep`, `cw` and `lognav`. The four tools share
   level are warnings in `map`.
 - `lognav`: `map` names the largest fields of a shape in the same order on every run when their sizes
   are equal.
+
+### Changed
+
+- Building from source needs Rust 1.88 or newer. The README said 1.75, but the dependencies in
+  `Cargo.lock` did not build with it.
 
 ### Removed
 
@@ -289,7 +296,8 @@ Added
 - Installer with prebuilt, checksum-verified binaries for Linux x86_64 and macOS arm64 and x86_64.
 - A benchmark with 20 tasks against other code navigation tools.
 
-[Unreleased]: https://github.com/thititongumpun/codenav/compare/v0.2.1...main
+[Unreleased]: https://github.com/thititongumpun/codenav/compare/v0.2.2...main
+[0.2.2]: https://github.com/thititongumpun/codenav/compare/v0.2.1...v0.2.2
 [0.2.1]: https://github.com/thititongumpun/codenav/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/thititongumpun/codenav/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/thititongumpun/codenav/tree/v0.1.0

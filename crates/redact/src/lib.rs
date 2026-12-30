@@ -776,7 +776,7 @@ fn quoted_span(input: &str, from: usize) -> Option<(usize, usize, usize)> {
     if !matches!(quote, '"' | '\'' | '`') {
         return None;
     }
-    let triple: String = std::iter::repeat(quote).take(3).collect();
+    let triple: String = std::iter::repeat_n(quote, 3).collect();
     let opening = if slashes == 0 && body.starts_with(&triple) {
         3
     } else {
@@ -1019,7 +1019,7 @@ fn bare_len(rest: &str, key: &str) -> usize {
             escaped = c == '\\' && next.is_some_and(|n| !ends(n)) && !escaped;
             continue;
         }
-        let closes = next.map_or(true, |n| !n.is_ascii_alphanumeric());
+        let closes = next.is_none_or(|n| !n.is_ascii_alphanumeric());
         match c {
             _ if c.is_whitespace() => return i,
             '"' | '\'' | '`' | '\\' | '<' => return i,

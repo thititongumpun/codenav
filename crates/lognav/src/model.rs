@@ -221,7 +221,7 @@ impl Record {
         let visible = match (&self.body, &self.ts_field) {
             (RecordBody::Json { value, .. }, Some(f)) => {
                 value.get(f).is_some_and(Value::is_string)
-                    && shown_fields.map_or(true, |fields| fields.contains(f))
+                    && shown_fields.is_none_or(|fields| fields.contains(f))
             }
             _ => true,
         };

@@ -704,7 +704,7 @@ fn resolve_target_path(file_part: &str, roots: &[PathBuf]) -> Result<PathBuf, St
 pub fn run_ls(kind_filter: Option<ContractKind>, roots: &[PathBuf]) -> LsResult {
     let (files, skipped) = walk_roots(roots);
     let indirection = IndirectionIndex::build(&files);
-    let wants_env = kind_filter.map_or(true, |k| k == ContractKind::Env);
+    let wants_env = kind_filter.is_none_or(|k| k == ContractKind::Env);
     let dotted_keys: HashSet<String> = indirection
         .config_by_key
         .keys()
@@ -1020,7 +1020,7 @@ impl RouteIndex {
             index.all.entry(len).or_default().push(i);
             for p in 0..Self::POSITIONS {
                 let seg = match segs.get(p) {
-                    Some(s) if open.map_or(true, |o| p < o) && !s.contains('*') => s.as_str(),
+                    Some(s) if open.is_none_or(|o| p < o) && !s.contains('*') => s.as_str(),
                     None if open.is_none() => break,
                     _ => "*",
                 };

@@ -1687,7 +1687,7 @@ impl SqlText {
 
     fn hole(&mut self, expr: &str, len: usize) {
         self.holes.push((self.text.len(), expr.trim().to_string()));
-        self.text.extend(std::iter::repeat(HOLE).take(len));
+        self.text.extend(std::iter::repeat_n(HOLE, len));
     }
 
     /// Append a literal byte for byte, blanking escapes and marking interpolations.
@@ -1705,7 +1705,7 @@ impl SqlText {
                 let keep = matches!(rest.as_bytes().get(1), Some(b'"' | b'\'' | b'`'));
                 self.text.push_str(if keep { &rest[1..2] } else { " " });
                 // An escaped newline or `\n` separates words; keep offsets aligned.
-                self.text.extend(std::iter::repeat(' ').take(n));
+                self.text.extend(std::iter::repeat_n(' ', n));
                 i += 1 + n;
                 continue;
             }

@@ -157,7 +157,7 @@ fn clock_at(b: &[u8], i: usize) -> Option<(usize, i64)> {
 pub fn clock_end(s: &str) -> Option<usize> {
     let (end, _) = clock_at(s.as_bytes(), 0)?;
     let next = s.as_bytes().get(end);
-    next.map_or(true, |c| {
+    next.is_none_or(|c| {
         c.is_ascii_whitespace() || matches!(c, b']' | b'|')
     })
     .then_some(end)

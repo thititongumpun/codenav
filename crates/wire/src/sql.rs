@@ -216,7 +216,7 @@ fn string_end(b: &[u8], mut i: usize, mut escapes: bool) -> usize {
                 let word = rest[..quote].iter().rev().take_while(|c| is_word_byte(**c)).count();
                 let is_prefix = word == 1 && b"NEXBnexb".contains(&rest[quote - 1]);
                 let ends = (word == 0 || is_prefix)
-                    && after.first().map_or(true, |c| {
+                    && after.first().is_none_or(|c| {
                         b",);|:=".contains(c)
                             || rest[0] == b'\n'
                             || blanks > 0 && GOES_ON.iter().any(|w| after.starts_with(w))
@@ -278,7 +278,7 @@ fn tokenize_into(sql: &str, mut i: usize, backslash: bool, nesting: usize, out: 
                     .iter()
                     .rev()
                     .find(|c| !matches!(c, b' ' | b'\t'))
-                    .map_or(true, |c| *c == b'\n') =>
+                    .is_none_or(|c| *c == b'\n') =>
             {
                 i = until(i, b"\n");
                 continue;
@@ -409,7 +409,7 @@ fn tokenize_into(sql: &str, mut i: usize, backslash: bool, nesting: usize, out: 
             _ if is_word_byte(c) || template_hole(&sql[i..]).is_some() => {
                 i = word_end(sql, i);
                 let blank = |c: &&u8| !matches!(c, b' ' | b'\t' | b'\r');
-                let newline = |c: Option<&u8>| c.map_or(true, |c| *c == b'\n');
+                let newline = |c: Option<&u8>| c.is_none_or(|c| *c == b'\n');
                 if sql[start..i].eq_ignore_ascii_case("GO")
                     && newline(b[..start].iter().rev().find(blank))
                     && newline(b[i..].iter().find(blank))
@@ -912,7 +912,7 @@ impl<'a> Scanner<'a> {
                 return self.any(at, &["UNNEST", "TABLE"]);
             };
             let after = self.alias(next).1;
-            self.toks.get(after).map_or(true, |t| {
+            self.toks.get(after).is_none_or(|t| {
                 !matches!(t.kind, Kind::Word | Kind::Op(b':')) // `.. from database failed: %w`
                     || self.text(after).contains(HOLE)
                     || self.is_clause_word(after)
@@ -934,7 +934,7 @@ impl<'a> Scanner<'a> {
             };
             if self.is(i, "DROP") || self.is(i, "TRUNCATE") {
                 return !matches!(r.name.as_str(), "failed" | "error" | "name")
-                    && self.toks.get(next).map_or(true, |t| {
+                    && self.toks.get(next).is_none_or(|t| {
                         matches!(t.kind, Kind::Sep | Kind::Op(b','))
                             || self.any(next, &["CASCADE", "RESTRICT", "RESTART", "CONTINUE"])
                     });
