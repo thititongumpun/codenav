@@ -660,3 +660,28 @@ fn build_time() {
     }
     println!("per plain line {:?}", t.elapsed() / 100_000);
 }
+
+#[test]
+fn a_secret_after_a_shell_line_continuation_is_masked() {
+    let content = "run: |\n  lamp login --user bob --password \\\n    warm8Glow3x --host lamps.test\n  lamp login --password \\\n    --host lamps.test\n  lamp build \\\n    plainword\n";
+    let mask = FileMask::new("ship.yml", content);
+    let out: Vec<String> = content.lines().enumerate().map(|(i, l)| mask.line(i, l)).collect();
+    assert_eq!(out[2], format!("    {MASK} --host lamps.test"));
+    assert_eq!(out[4], "    --host lamps.test");
+    assert_eq!(out[6], "    plainword");
+}
+
+#[test]
+fn a_password_in_a_url_whose_scheme_is_not_written_is_masked() {
+    for (from, want) in [
+        ("get(scheme + \"://bob:warm8Glow3x@\" + host)", "get(scheme + \"://bob:<redacted>@\" + host)"),
+        ("get(f\"{scheme}://bob:warm8Glow3x@{host}/a\")", "get(f\"{scheme}://bob:<redacted>@{host}/a\")"),
+        ("get(proto + \"//bob:warm8Glow3x@\" + host)", "get(proto + \"//bob:<redacted>@\" + host)"),
+        ("get(`${proto}//bob:warm8Glow3x@${host}/a`)", "get(`${proto}//bob:<redacted>@${host}/a`)"),
+    ] {
+        assert_eq!(text(from, Style::Code), want);
+    }
+    for plain in ["see ://host:80/a@b", "f\"{scheme}://{user}:{password}@{host}\"", "a: //x:y", "\"//cdn.test:80/a@b\"", "// todo:bob@x"] {
+        assert_eq!(text(plain, Style::Code), plain);
+    }
+}

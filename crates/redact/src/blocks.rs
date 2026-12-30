@@ -327,7 +327,8 @@ fn continued(open: &mut Option<String>, line: &str, style: Style) -> Option<Stri
     // In a config file a `:` opens a mapping, which `Blocks` follows
     let goes_on = goes_on && !(style == Style::Config && t.ends_with([':', '|']));
     if (goes_on || flag) && whole.len() < 600 && names_a_secret(&whole) {
-        *open = Some(whole);
+        // `--password \` and its value on the next line
+        *open = Some(whole.trim_end_matches('\\').trim_end().to_string());
     }
     masked
 }

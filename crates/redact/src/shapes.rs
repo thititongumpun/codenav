@@ -62,10 +62,10 @@ pub(crate) static SHAPES: [Shape; 53] = [
         r#"(https?://)([^\s/:@"'<>]+)(:x-oauth-basic@)"#,
         Keep::Around,
     ),
-    // scheme://user:password@host
+    // scheme://user:password@host, "://user:password@" + host, "//user:password@" + host
     shape(
-        &["://"],
-        r#"([A-Za-z][A-Za-z0-9+.\-]*://[^\s/:@"'<>?#]*:)([^\s/"'<>?#]+)(@)"#,
+        &["://", "\"//", "'//", "`//", "}//"],
+        r#"((?:(?:[A-Za-z][A-Za-z0-9+.\-]*)?:|["'`}])//[^\s/:@"'<>?#]*:)([^\s/"'<>?#]+)(@)"#,
         Keep::Around,
     ),
     // The same with a `/` in the password; http is out, `http://host:80/a@b` is a path
