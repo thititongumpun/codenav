@@ -558,3 +558,20 @@ fn the_end_of_a_served_path_points_to_the_whole_path() {
     )]);
     assert!(!ws.trace("/kites/batch").contains("only the end"));
 }
+
+#[test]
+fn a_letter_outside_ascii_after_the_equals_sign_does_not_stop_the_run() {
+    let ws = mk(&[("src/a.rs", "use axum::Router;\nn=été;\nlet app = Router::new().route(\"/kites\", get(all));\n")]);
+    assert!(ws.trace("/kites").contains("[SERVE]"), "{}", ws.trace("/kites"));
+}
+
+#[test]
+fn keys_of_one_line_keep_one_order() {
+    let line = "    environment: { LAMP_URL: x, LAMP_MODE: y, LAMP_SIZE: z, LAMP_COLOR: q, LAMP_NAME: w }\n";
+    let ws = mk(&[("docker-compose.yml", &format!("services:\n  a:\n{line}"))]);
+    let first = ws.from("docker-compose.yml:3");
+    assert!(first.contains("LAMP_SIZE"), "{}", first);
+    for _ in 0..12 {
+        assert_eq!(ws.from("docker-compose.yml:3"), first);
+    }
+}

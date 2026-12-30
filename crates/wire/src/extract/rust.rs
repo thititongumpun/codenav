@@ -252,9 +252,9 @@ fn router_tree(ex: &Extractor) -> (Mounts, Vec<Span>, Owners) {
     let mut variables: Vec<(usize, String, usize, usize)> = Vec::new();
     let mut kept: Vec<(usize, String)> = Vec::new();
     for caps in
-        re!(r"(?m)^\s*(?:let\s+(?:mut\s+)?)?(\w+)\s*(?::[^=\n]+)?=[^=>]").captures_iter(&ex.lx.mask)
+        re!(r"(?m)^\s*(?:let\s+(?:mut\s+)?)?(\w+)\s*(?::[^=\n]+)?=([^=>])").captures_iter(&ex.lx.mask)
     {
-        let from = caps.get(0).unwrap().end() - 1;
+        let from = caps.get(2).unwrap().start();
         let (name, value) = (&caps[1], ex.rhs(from));
         owners.push((from, from + value.len(), name.to_string()));
         // `app.route(...)`, `with_docs(app)`, but not `Router::new().nest("/x", app)`

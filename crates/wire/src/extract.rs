@@ -2234,7 +2234,7 @@ fn extract_config_file(sf: &SourceFile, content: &str, out: &mut FileExtractions
     let mut local_idx = IndirectionIndex::default();
     local_idx.index_file(sf, content);
     let mut entries: Vec<_> = local_idx.config_by_key.values().flatten().collect();
-    entries.sort_by_key(|e| e.line);
+    entries.sort_by(|a, b| (a.line, &a.key).cmp(&(b.line, &b.key)));
 
     // (line, snippet, text that may contain `${VAR}`)
     let mut texts: Vec<(usize, String, String)> = Vec::new();

@@ -4,6 +4,12 @@ All notable changes to `wire`, `twgrep`, `cw` and `lognav`. The four tools share
 
 ## [Unreleased]
 
+### Fixed
+
+- `wire`: a Rust file with a letter outside ASCII right after `=` (`n=été;`) ended the run with no
+  output.
+- `wire from` on a line with several keys lists them in the same order on every run.
+
 ## [0.2.2] - 2026-12-30
 
 ### Security
