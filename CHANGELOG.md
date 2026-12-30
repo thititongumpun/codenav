@@ -4,7 +4,12 @@ All notable changes to `wire`, `twgrep`, `cw` and `lognav`. The four tools share
 
 ## [Unreleased]
 
-Removed
+### Fixed
+
+- A line with a secret name and brackets that hold a no-break space, an ideographic space or another
+  wide space (`password: [a　b]`) ended the run with no output. Such a space now counts as a space.
+
+### Removed
 
 - The prebuilt binaries of 0.1.0 and 0.2.0, which mask few credentials. Their tags stay.
 

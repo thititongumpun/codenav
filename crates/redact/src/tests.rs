@@ -586,6 +586,15 @@ fn values_bound_to_a_statement_on_the_line_above() {
 
 /// Pieces of every syntax in random order, mixed with other alphabets.
 #[test]
+fn wide_spaces_between_brackets_are_spaces() {
+    for space in [" ", "\u{85}", "\u{a0}", "\u{2028}", "\u{3000}"] {
+        let line = format!("password: [{space}violethorsestone{space}]");
+        let out = text(&line, Style::Log);
+        assert!(!out.contains("violet"), "{line:?} -> {out:?}");
+    }
+}
+
+#[test]
 fn no_text_makes_it_panic() {
     #[rustfmt::skip]
     const PIECES: &[&str] = &[
@@ -594,7 +603,7 @@ fn no_text_makes_it_panic() {
         "\\u00", "\\u0022", "&quot;", "&#", "$", "${", "$$", "::", "=>", "->", "INSERT INTO t (password) VALUES (",
         "UPDATE t SET password", "IDENTIFIED BY", "name: ", "value: ", "|", "\"\"\"", "'''", "kind: Secret", "data:",
         "Bearer ", "Basic ", "Authorization", "Cookie: ", "curl -u ", "-p", "--password", "export ", "eyJ", "sk-",
-        "q7Rz0fKe1WbX9z", "4111 1111 1111 1111", "0", "x", "<redacted>", "-----BEGIN ", "PRIVATE KEY-----", "N'", "''",
+        "q7Rz0fKe1WbX9z", "4111 1111 1111 1111", "0", "x", "\u{a0}", "\u{85}", "\u{3000}", "<redacted>", "-----BEGIN ", "PRIVATE KEY-----", "N'", "''",
     ];
     let mut seed = 7u64;
     let mut next = |n: usize| {

@@ -104,6 +104,7 @@ pub(crate) fn bracketed(input: &str, from: usize, key: &str) -> Ranges {
             }
             b',' | b';' | b'\n' => named = None,
             b if b.is_ascii_whitespace() || b == b'&' => {}
+            b if !b.is_ascii() && input[at..].starts_with(char::is_whitespace) => {}
             _ => {
                 let quoted = quoted_span(input, at).filter(|q| q.1 < q.2);
                 let (a, b, next) = quoted.unwrap_or_else(|| {
