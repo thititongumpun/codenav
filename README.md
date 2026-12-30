@@ -199,7 +199,7 @@ Reproducible single-shot CLI harness in [`benchmarks/`](benchmarks/) comparing *
 | **`cw`** *(codenav)* | **127** | 0 | 298* | 425 | **3.02 ms** | **6.67 MB** | 0 ms / 0 KB | **2.57 MB** |
 | **`ast-grep`** | 186 | 0 | 150 | **336** | 4.22 ms | 12.19 MB | 0 ms / 0 KB | 55.49 MB |
 | **`ripgrep`** | 364 | 0 | 0 | 364 | 4.49 ms | 6.94 MB | 0 ms / 0 KB | 4.98 MB |
-| **`wire`** *(codenav)* | 262 | 0 | 298* | 560 | 12.99 ms | 21.75 MB | 0 ms / 0 KB | **3.58 MB** |
+| **`wire`** *(codenav)* | 265 | 0 | 298* | 563 | 12.99 ms | 21.75 MB | 0 ms / 0 KB | **3.58 MB** |
 | **`twgrep`** *(codenav)* | 374 | 0 | 298* | 672 | 6.81 ms | 9.56 MB | 0 ms / 0 KB | **2.56 MB** |
 | **`tilth`** *(CLI mode)* | 446 | 0 | 150 | 596 | 7.70 ms | 19.84 MB | 0 ms / 0 KB | 40.00 MB |
 | **`probe`** | 1,704 | 0 | 150 | 1,854 | 61.38 ms | 28.39 MB | 0 ms / 0 KB | 55.78 MB |
