@@ -633,6 +633,46 @@ fn no_text_makes_it_panic() {
     }
 }
 
+/// A step is skipped by a look at the text before the first one masked it, so a mask must not bring
+/// in a word that the look goes by.
+#[test]
+fn the_mask_holds_no_word_of_a_later_step() {
+    let leads: Vec<&str> = PREFIXED.iter().map(|p| p.0).collect();
+    for word in leads.iter().chain(&sql::INSERT).chain(&sql::UPDATE) {
+        assert!(!MASK.contains(word), "{word}");
+        assert!(!word.contains(['<', '>']), "{word}");
+    }
+}
+
+#[test]
+fn letters_that_fold_to_ascii_count_as_a_hint() {
+    for word in [
+        "TOKEN",
+        "to\u{212a}en",
+        "pa\u{17f}\u{17f}word",
+        "\u{17f}ecret",
+        "密码",
+    ] {
+        assert!(hint().is_match(word), "{word}");
+    }
+    assert!(!hint().is_match("plain text, ünïcödé"));
+    let folds = Regex::new("(?i)[a-z]").unwrap();
+    let odd: String = ('\u{80}'..=char::MAX)
+        .filter(|c| folds.is_match(c.encode_utf8(&mut [0; 4])))
+        .collect();
+    assert_eq!(odd, "\u{17f}\u{212a}");
+}
+
+#[test]
+fn a_source_file_is_no_secret_file_unless_it_is_an_env_file() {
+    for path in ["a.java", "id_rsa.log", "secrets.TS", ".env/a.rs", "x\\a.go"] {
+        assert!(!is_secret_file(path), "{path}");
+    }
+    for path in [".env.ts", "a/.ENV.log", "x\\.env.java", "a.java/.env.sh"] {
+        assert!(is_secret_file(path), "{path}");
+    }
+}
+
 #[test]
 #[ignore = "timing, run by hand: cargo test --release -p redact -- --ignored --nocapture"]
 fn build_time() {

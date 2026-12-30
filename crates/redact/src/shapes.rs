@@ -2,7 +2,7 @@
 //! that take a secret at a fixed place.
 
 use crate::keys::{is_payment_like, odd_word, value_is_harmless};
-use crate::{files, has_digit, is_key_material, is_secret_key, learn, re, MASK};
+use crate::{files, has_digit, is_key_material, is_secret_key, learn, re, sql, MASK};
 use aho_corasick::{AhoCorasick, AhoCorasickKind};
 use regex::{Captures, Regex};
 use std::borrow::Cow;
@@ -50,7 +50,9 @@ const fn shape(needs: &'static [&'static str], pattern: &'static str, keep: Keep
     }
 }
 
-pub(crate) static SHAPES: [Shape; 53] = [
+const COUNT: usize = 53;
+
+pub(crate) static SHAPES: [Shape; COUNT] = [
     shape(
         &["PRIVATE KEY"],
         r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY[A-Z ]*-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY[A-Z ]*-----|$)",
@@ -429,37 +431,46 @@ pub(crate) static SHAPES: [Shape; 53] = [
 
 /// What one pass over a text says about the shapes it can hold: most lines hold none.
 pub(crate) struct Hints {
-    /// One bit for each of [`SHAPES`]
-    pub shapes: u64,
+    /// One bit for each of [`SHAPES`], and above them the other steps that can have work
+    pub bits: u64,
     pub digits: usize,
 }
 
+pub(crate) const INSERT: u64 = 1 << COUNT;
+pub(crate) const UPDATE: u64 = INSERT << 1;
+pub(crate) const CODED: u64 = INSERT << 2;
+pub(crate) const PREFIX: u64 = INSERT << 3;
+
 impl Hints {
     pub fn of(input: &str) -> Self {
-        static WORDS: OnceLock<(AhoCorasick, Vec<u64>)> = OnceLock::new();
-        let (words, bits) = WORDS.get_or_init(|| {
-            let needs = SHAPES.iter().enumerate();
-            let needs = needs.flat_map(|(i, s)| s.needs.iter().map(move |n| (*n, 1u64 << i)));
+        static WORDS: OnceLock<(AhoCorasick, Vec<u64>, [u64; 256])> = OnceLock::new();
+        let (words, bits, single) = WORDS.get_or_init(|| {
+            let leads: Vec<&str> = crate::PREFIXED.iter().map(|p| p.0).collect();
+            let others = [&sql::INSERT[..], &sql::UPDATE, &["%", "\\", "&"], &leads];
+            let needs = SHAPES.iter().map(|s| s.needs).chain(others).enumerate();
+            let needs = needs.flat_map(|(i, n)| n.iter().map(move |n| (*n, 1u64 << i)));
+            let mut single = [0; 256];
+            for (n, bit) in needs.clone().filter(|(n, _)| n.len() == 1) {
+                single[usize::from(n.as_bytes()[0])] |= bit;
+            }
             let (words, bits): (Vec<&str>, _) = needs.filter(|(n, _)| n.len() > 1).unzip();
             let kind = Some(AhoCorasickKind::DFA);
             let search = AhoCorasick::builder().kind(kind).build(words);
-            (search.expect("a few short words"), bits)
+            (search.expect("a few short words"), bits, single)
         });
-        let mut has = [false; 256];
+        let mut found = 0;
         let mut digits = 0;
         for b in input.bytes() {
-            has[usize::from(b)] = true;
+            found |= single[usize::from(b)];
             digits += usize::from(b.is_ascii_digit());
         }
-        let mut shapes = 0u64;
         for m in words.find_overlapping_iter(input) {
-            shapes |= bits[m.pattern().as_usize()];
+            found |= bits[m.pattern().as_usize()];
         }
-        for (i, shape) in SHAPES.iter().enumerate() {
-            let single = |n: &&str| n.len() == 1 && has[usize::from(n.as_bytes()[0])];
-            shapes |= u64::from(shape.needs.iter().any(single)) << i;
+        Self {
+            bits: found,
+            digits,
         }
-        Self { shapes, digits }
     }
 }
 

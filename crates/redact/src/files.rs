@@ -3,9 +3,25 @@
 use regex::Regex;
 use std::sync::OnceLock;
 
+/// Endings that no pattern of [`is_secret_file`] has, apart from `.env.<anything>`.
+#[rustfmt::skip]
+const SOURCE: &[&str] = &[
+    "java", "kt", "kts", "py", "ts", "tsx", "js", "jsx", "mts", "cts", "mjs", "cjs", "vue", "svelte", "go", "rs",
+    "rb", "php", "cs", "swift", "scala", "dart", "c", "cc", "cpp", "h", "hpp", "sql", "sh", "log", "jsonl",
+];
+
 /// Is this a credential file by its name: `.env`, `id_rsa`, `*.pem`, `credentials.json`?
 /// Templates such as `.env.example` are not.
 pub fn is_secret_file(path: &str) -> bool {
+    // Most files are no candidates: answer without building the patterns
+    let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
+    let env = name
+        .get(..5)
+        .is_some_and(|n| n.eq_ignore_ascii_case(".env."));
+    let end = name.rsplit_once('.').map_or("", |(_, e)| e);
+    if !env && SOURCE.iter().any(|s| end.eq_ignore_ascii_case(s)) {
+        return false;
+    }
     static RE: OnceLock<(Regex, Regex)> = OnceLock::new();
     let (secret, template) = RE.get_or_init(|| {
         (

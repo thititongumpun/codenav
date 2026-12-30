@@ -18,7 +18,7 @@ pub use loose::describes;
 use aho_corasick::{AhoCorasick, MatchKind};
 use keys::value_is_harmless;
 use regex::Regex;
-use shapes::{Hints, SHAPES};
+use shapes::{Hints, CODED, INSERT, PREFIX, SHAPES, UPDATE};
 use std::borrow::Cow;
 use std::sync::OnceLock;
 
@@ -78,16 +78,22 @@ pub fn text_learning<'a>(input: &'a str, style: Style, learned: &mut Vec<String>
             out = Cow::Owned(s);
         }
     }
-    if let Some(s) = mask_prefixed(&out, learned) {
-        out = Cow::Owned(s);
-    }
-    if let Some(s) = sql::mask_insert(&out, learned) {
-        out = Cow::Owned(s);
-    }
-    sql::learn_update(input, learned);
     let hints = Hints::of(input);
+    if hints.bits & PREFIX != 0 {
+        if let Some(s) = mask_prefixed(&out, learned) {
+            out = Cow::Owned(s);
+        }
+    }
+    if hints.bits & INSERT != 0 {
+        if let Some(s) = sql::mask_insert(&out, learned) {
+            out = Cow::Owned(s);
+        }
+    }
+    if hints.bits & UPDATE != 0 {
+        sql::learn_update(input, learned);
+    }
     for (i, shape) in SHAPES.iter().enumerate() {
-        if hints.shapes & 1 << i != 0 {
+        if hints.bits & 1 << i != 0 {
             if let Cow::Owned(s) = shape.mask(&out, hints.digits, learned) {
                 out = Cow::Owned(s);
             }
@@ -101,7 +107,8 @@ pub fn text_learning<'a>(input: &'a str, style: Style, learned: &mut Vec<String>
         out = Cow::Owned(out.lines().map(mask).collect::<Vec<_>>().join("\n"));
     }
     // {\u0022password\u0022:\u0022x\u0022}, ?next=%2Fcb%3Ftoken%3Dx, https:\/\/user:x@host
-    if let Some(plain) = loose::decoded(input) {
+    let coded = hints.bits & CODED != 0;
+    if let Some(plain) = coded.then(|| loose::decoded(input)).flatten() {
         let from = learned.len();
         text_learning(&plain, style, learned);
         let coded: Vec<String> = learned[from..].iter().map(|v| loose::percent(v)).collect();
@@ -199,12 +206,22 @@ impl Known {
 }
 
 /// Cheap test for text that can hold a named secret at all.
-fn hint() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| {
-        re(
-            r"(?i)pass|pwd|secret|token|key|cred|auth|cookie|otp|cv[vc]|sess|jwt|card|ssn|citizen|national|identified|salt|pin|pw|psw|psk|pword|pepper|tkn|phrase|mnemonic|code|assertion|saml|bearer|sid|dpop|sonar|signature|answer|contrase|clave|senha|mdp|kennwort|密码|密碼|パスワード|รหัสผ่าน",
-        )
+fn hint() -> &'static AhoCorasick {
+    static WORDS: OnceLock<AhoCorasick> = OnceLock::new();
+    WORDS.get_or_init(|| {
+        #[rustfmt::skip]
+        let words = [
+            "pass", "pwd", "secret", "token", "key", "cred", "auth", "cookie", "otp", "cvv", "cvc", "sess", "jwt",
+            "card", "ssn", "citizen", "national", "identified", "salt", "pin", "pw", "psw", "psk", "pword", "pepper",
+            "tkn", "phrase", "mnemonic", "code", "assertion", "saml", "bearer", "sid", "dpop", "sonar", "signature",
+            "answer", "contrase", "clave", "senha", "mdp", "kennwort", "密码", "密碼", "パスワード", "รหัสผ่าน",
+            // The only other letters that fold to an ASCII one, `s` and `k`
+            "\u{17f}", "\u{212a}",
+        ];
+        let search = AhoCorasick::builder()
+            .ascii_case_insensitive(true)
+            .build(words);
+        search.expect("a few short words")
     })
 }
 
@@ -359,70 +376,84 @@ impl Name<'_> {
     }
 }
 
+/// A pattern that is built when it is first used: a short run needs only a few of them.
+struct Lazy(&'static str, OnceLock<Regex>);
+
+const fn lazy(pattern: &'static str) -> Lazy {
+    Lazy(pattern, OnceLock::new())
+}
+
+impl std::ops::Deref for Lazy {
+    type Target = Regex;
+    fn deref(&self) -> &Regex {
+        self.1.get_or_init(|| re(self.0))
+    }
+}
+
 struct Links {
     /// Between a name and its value: `=`, `:`, `":`, `"] =`, `: String =`, `, `, `(`
-    op: Regex,
-    typed: Regex,
-    pair: Regex,
-    argument: Regex,
-    otherwise: Regex,
-    call: Regex,
-    quoted_only: Regex,
-    entry: Regex,
-    spaced: Regex,
+    op: Lazy,
+    typed: Lazy,
+    pair: Lazy,
+    argument: Lazy,
+    otherwise: Lazy,
+    call: Lazy,
+    quoted_only: Lazy,
+    entry: Lazy,
+    spaced: Lazy,
     /// Inside a value: `Some(`, `process.env.X ||`, `+`, `os.getenv("X",`, `{"value":`
-    wrapper: Regex,
-    fallback: Regex,
-    branch: Regex,
-    joined: Regex,
-    lookup: Regex,
-    member: Regex,
-    element: Regex,
-    after_name: Regex,
+    wrapper: Lazy,
+    fallback: Lazy,
+    branch: Lazy,
+    joined: Lazy,
+    lookup: Lazy,
+    member: Lazy,
+    element: Lazy,
+    after_name: Lazy,
 }
 
 fn links() -> &'static Links {
-    static RE: OnceLock<Links> = OnceLock::new();
-    RE.get_or_init(|| Links {
-        op: re(
+    static RE: Links = Links {
+        op: lazy(
             r#"^\\*["'`]?\)?\]?(?:\s*\{\s*get;[^{}]*\})?\s*(?:by\s+lazy\s*\{|=>|:=|%3[DdAa]|\?\?=|\|\|=|[=!]==?|[=:]|：|->|→|⇒)\s*"#,
         ),
-        typed: re(r#"^\??\s*:?\s*[&\w<>\[\]()' |?.*]{1,60}?\s*=\s*"#),
+        typed: lazy(r#"^\??\s*:?\s*[&\w<>\[\]()' |?.*]{1,60}?\s*=\s*"#),
         // {"name": "DB_PASSWORD", "value": "…"}, <add key="Password" value="…"/>
-        pair: re(
+        pair: lazy(
             r#"^\\*["'`]?(?:,\w+)*\\*["'`]?\s*[,;]?\s*(?:-\s+)?(?:\\*["']?\w+\\*["']?\s*[:=]\s*\\*["']?[\w./\-]*\\*["']?\s*[,;]?\s+){0,3}\\*["']?(?i:(?:\w*_?)?value|values|val|input|example|(?:env[_\-]?)?default(?:_?value)?|content)\\*["']?\s*[:=]\s*"#,
         ),
-        argument: re(r#"^\\*["'`]\s*(?:,|a\d+=)\s*"#),
+        argument: lazy(r#"^\\*["'`]\s*(?:,|a\d+=)\s*"#),
         // env.TOKEN || "x", getenv("TOKEN") or "x"
-        otherwise: re(r#"^\\*["'`]?[\])]*\s*(?:\|\||\?\?|\?:|\{|(?i:or|to|like)\b|(?i:in)\s*\()\s*"#),
-        call: re(r"^(?:\.equals)?\(\s*"),
+        otherwise: lazy(
+            r#"^\\*["'`]?[\])]*\s*(?:\|\||\?\?|\?:|\{|(?i:or|to|like)\b|(?i:in)\s*\()\s*"#,
+        ),
+        call: lazy(r"^(?:\.equals)?\(\s*"),
         // PASSWORD 'x', IDENTIFIED BY 'x', --password x
-        quoted_only: re(r"^\s+(?i:with\s+\w+\s+)?(?i:by\s+)?(?i:(?:values|password)\s+)?"),
+        quoted_only: lazy(r"^\s+(?i:with\s+\w+\s+)?(?i:by\s+)?(?i:(?:values|password)\s+)?"),
         // <entry key="db.password">x</entry>
-        entry: re(r#"^\\*["'][^<>]*>\s*(?:<value>\s*)?([^<>]+)</"#),
+        entry: lazy(r#"^\\*["'][^<>]*>\s*(?:<value>\s*)?([^<>]+)</"#),
         // db.password x
-        spaced: re(r"^[ \t]+([^\s=:#][^\r\n]*)"),
-        wrapper: re(
+        spaced: lazy(r"^[ \t]+([^\s=:#][^\r\n]*)"),
+        wrapper: lazy(
             r"^(?:(?:await\s+|new\s+|[&*])*(?:(?i:string|secret(?:str|string)?(?:::\w+)?|some|ok|optional\.of|(?:arc|box|rc|cstring|cow)::\w+|(?:std::)?string::from|(?:\w+(?:::|\.|->))*(?:md5|sha\d*|hash\w*|digest|encode\w*|decode\w*|encrypt\w*|decrypt\w*|make|quote\w*|str|getbytes|generate_password_hash|set|setof|listof|of|field|option|column|optional)|\[\]\w+|\(\)\s*[-=]>|buffer\.from|\[\]byte|bytes|bytearray|crypt|atob|btoa|(?:base64\.)?\w*b64\w*|textencoder\(\)\.encode))?\s*[({]\s*)+",
         ),
-        fallback: re(r#"^(?:[^"'`\n;,]|"[^"\n]*"|'[^'\n]*')*?(?:\|\||\?\?)\s*"#),
-        branch: re(
+        fallback: lazy(r#"^(?:[^"'`\n;,]|"[^"\n]*"|'[^'\n]*')*?(?:\|\||\?\?)\s*"#),
+        branch: lazy(
             r#"^(?:[^"'`\n;,]|"[^"\n]*"|'[^'\n]*')*?(?:\|\||\?\?|\?:|\bor\b|\belse\b|\s\?\s|\s:\s)\s*"#,
         ),
-        joined: re(
+        joined: lazy(
             r"^\)*\s*(?:(\+|\.|\|\||\?\?|\bor\b|->|=>|→|\bto\b)\s*(?:[A-Za-z_][\w.]*(?:\(\))?\s*\+\s*)?)?",
         ),
-        lookup: re(
+        lookup: lazy(
             r#"^[\w.:]*(?i:env|environ|property|default|config|setting)\w*(?:\.get)?\(\s*(?:"[^"\n]*"|'[^'\n]*')\s*,\s*"#,
         ),
-        element: re(r"^(?:\s[^<>]*)?>(?:<(?:Value|value)>)?(?:<!\[CDATA\[)?"),
-        after_name: re(
+        element: lazy(r"^(?:\s[^<>]*)?>(?:<(?:Value|value)>)?(?:<!\[CDATA\[)?"),
+        after_name: lazy(
             r#"^(?:</(?:name|key)>\s*<(?:value|string)>(?:<string>)?|::|\]|\\*"(?:;[^\r\n\\]*)?(?:(?:\\r)?\\n|\r?\n){2})"#,
         ),
-        member: re(
-            r#"^\{[^{}]*?\\*["']?\b(?i:value|val|default|plaintext)\\*["']?\s*[:=]\s*"#,
-        ),
-    })
+        member: lazy(r#"^\{[^{}]*?\\*["']?\b(?i:value|val|default|plaintext)\\*["']?\s*[:=]\s*"#),
+    };
+    &RE
 }
 
 /// The byte ranges of the values that belong to a secret name. `open` is the quote of the literal
@@ -1187,16 +1218,18 @@ const PREFIXED: &[(&str, &str, usize)] = &[
 ];
 
 fn mask_prefixed(input: &str, learned: &mut Vec<String>) -> Option<String> {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    let leads = RE.get_or_init(|| {
-        let all: Vec<String> = PREFIXED.iter().map(|p| regex::escape(p.0)).collect();
-        Regex::new(&all.join("|")).unwrap()
+    static LEADS: OnceLock<AhoCorasick> = OnceLock::new();
+    let leads = LEADS.get_or_init(|| {
+        let search = AhoCorasick::builder()
+            .match_kind(MatchKind::LeftmostFirst)
+            .build(PREFIXED.iter().map(|p| p.0));
+        search.expect("a few short words")
     });
     let bytes = input.as_bytes();
     let mut out = String::new();
     let mut copied = 0;
     let mut at = 0;
-    while let Some(m) = leads.find_at(input, at) {
+    while let Some(m) = leads.find(aho_corasick::Input::new(input).range(at..)) {
         at = m.start() + 1;
         if m.start() > 0 && (bytes[m.start() - 1].is_ascii_alphanumeric()) {
             continue;
@@ -1214,7 +1247,7 @@ fn mask_prefixed(input: &str, learned: &mut Vec<String>) -> Option<String> {
         };
         let hit = PREFIXED
             .iter()
-            .filter(|p| p.0 == m.as_str())
+            .filter(|p| *p.0 == input[m.range()])
             .find_map(|&(_, set, min)| {
                 let len = run(set);
                 let end = m.end() + len;

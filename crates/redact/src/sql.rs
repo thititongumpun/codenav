@@ -5,11 +5,13 @@ use crate::{is_secret_key, learn, quoted_span, re, MASK};
 use regex::Regex;
 use std::sync::OnceLock;
 
+pub(crate) const INSERT: [&str; 5] = ["nsert", "NSERT", "eplace", "EPLACE", "Key ("];
+pub(crate) const UPDATE: [&str; 2] = ["pdate ", "PDATE "];
+
 pub(crate) fn mask_insert(input: &str, learned: &mut Vec<String>) -> Option<String> {
     static RE: OnceLock<Regex> = OnceLock::new();
     static LIST: OnceLock<Regex> = OnceLock::new();
-    let words = ["nsert", "NSERT", "eplace", "EPLACE", "Key ("];
-    if !words.iter().any(|w| input.contains(w)) {
+    if !INSERT.iter().any(|w| input.contains(w)) {
         return None;
     }
     // INSERT … (a, b) VALUES (…), REPLACE …, INSERT … (a, b) SELECT …, Key (a, b)=(…)
@@ -153,7 +155,7 @@ pub(crate) fn mask_insert(input: &str, learned: &mut Vec<String>) -> Option<Stri
 /// columns.
 pub(crate) fn learn_update(input: &str, learned: &mut Vec<String>) {
     static RE: OnceLock<(Regex, Regex)> = OnceLock::new();
-    if !input.contains("pdate ") && !input.contains("PDATE ") {
+    if !UPDATE.iter().any(|w| input.contains(w)) {
         return;
     }
     let (bound, item) = RE.get_or_init(|| {
