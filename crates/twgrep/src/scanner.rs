@@ -420,6 +420,28 @@ fn keywords_for_ext(ext: &str) -> &'static [&'static str] {
     }
 }
 
+/// Reserved words that a name of two or three letters (`New`, `Add` in SQL) can collide with. They
+/// are no part of `keywords_for_ext`, whose words may stand before a leading keyword: `def import`.
+fn short_keywords_for_ext(ext: &str) -> &'static [&'static str] {
+    match ext {
+        _ if is_js(ext) => &["as", "do", "for", "if", "in", "let", "new", "of", "try", "var"],
+        "kt" | "kts" => &["as", "do", "for", "fun", "if", "in", "is", "try", "val", "var"],
+        "py" => &["and", "as", "def", "del", "for", "if", "in", "is", "not", "or", "try"],
+        "go" => &["for", "go", "if", "map", "var"],
+        "rs" => &["as", "dyn", "fn", "for", "if", "in", "let", "mod", "mut", "pub", "ref", "use"],
+        "sh" => &["do", "for", "if", "in"],
+        "sql" => &[
+            "add", "all", "and", "any", "as", "asc", "by", "end", "for", "if", "in", "is", "key", "not",
+            "on", "or", "set", "top",
+        ],
+        "rb" | "ex" | "exs" => &["and", "def", "do", "end", "for", "if", "in", "not", "or"],
+        "java" | "php" | "cs" | "swift" | "scala" | "dart" | "c" | "cc" | "cpp" | "h" | "hpp" => {
+            &["as", "do", "for", "if", "int", "new", "try", "use", "var"]
+        }
+        _ => &[],
+    }
+}
+
 /// Keywords that start a statement or an expression, so a plain word never stands before them:
 /// `app export --all`, `<li>Start a return</li>` and `fun import()` use the word as a name.
 const LEADING_KEYWORDS: &[&str] = &[
@@ -439,7 +461,7 @@ fn is_keyword_use(line: &[u8], start: usize, end: usize, ext: &str) -> bool {
     let is_js = is_js(ext);
     let text = &line[start..end];
     let keywords = keywords_for_ext(ext);
-    let Some(word) = keywords.iter().find(|k| {
+    let Some(word) = keywords.iter().chain(short_keywords_for_ext(ext)).find(|k| {
         k.as_bytes() == text || (ext == "sql" && k.as_bytes().eq_ignore_ascii_case(text))
     }) else {
         return false;
@@ -475,7 +497,7 @@ fn is_keyword_use(line: &[u8], start: usize, end: usize, ext: &str) -> bool {
         Some(b'<') if is_js && ["delete", "export", "default", "import"].contains(word) => false,
         Some(b'_' | b',') => false,
         Some(b'-') => !line.get(end + 1).is_some_and(u8::is_ascii_alphabetic),
-        Some(b':') => ["default", "else", "finally"].contains(word),
+        Some(b':') => ["default", "else", "finally", "try"].contains(word),
         Some(b'?') if is_js => false,
         Some(b'(') if is_js => match *word {
             "delete" | "export" | "default" => false,

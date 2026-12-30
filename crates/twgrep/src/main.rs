@@ -215,7 +215,7 @@ fn validate_and_collect_patterns(
         let vars = expand_feature(r);
         if vars.is_empty() {
             return Err(AppError::usage(format!(
-                "reference feature `{r}` produced 0 searchable variants (needs >=4 ASCII alphanumeric characters)"
+                "reference feature `{r}` produced 0 searchable variants (needs >=2 ASCII alphanumeric characters)"
             )));
         }
         all.extend(vars);
@@ -239,7 +239,7 @@ fn validate_and_collect_patterns(
     let target_vars = expand_feature(target);
     if target_vars.is_empty() {
         return Err(AppError::usage(format!(
-            "target feature `{target}` produced 0 searchable variants (needs >=4 ASCII alphanumeric characters)"
+            "target feature `{target}` produced 0 searchable variants (needs >=2 ASCII alphanumeric characters)"
         )));
     }
     all.extend(target_vars);
@@ -272,6 +272,13 @@ fn collect_patterns(refs: &[String], target: &str) -> Vec<VariantPattern> {
     });
     all.dedup_by(|a, b| a.pattern == b.pattern && a.feature == b.feature);
     all
+}
+
+/// The short ID reads as `service/file`. Elsewhere it would look like a file that does not exist
+/// (`src/a.ts` for `src/ui/a.ts`), so show the whole path; `show` takes both.
+fn shown_id(slot: &Slot) -> &str {
+    let in_service = ["services/", "apps/", "packages/"].iter().any(|d| slot.normalized_path.starts_with(d));
+    if in_service { &slot.id } else { &slot.normalized_path }
 }
 
 fn format_cell(slot: &Slot, feature: &str, is_target: bool) -> String {
@@ -414,7 +421,7 @@ fn format_compare_markdown(out: &CompareOutput, budget_bytes: usize, full: bool)
 
     let mut body_lines: Vec<String> = Vec::new();
     for slot in &out.consensus_slots {
-        let mut row = vec![format!("`{}`", slot.id), slot.layer.clone()];
+        let mut row = vec![format!("`{}`", shown_id(slot)), slot.layer.clone()];
         for r in &out.refs {
             row.push(format_cell(slot, r, false));
         }
@@ -450,7 +457,7 @@ fn format_compare_markdown(out: &CompareOutput, budget_bytes: usize, full: bool)
             });
             body_lines.push(format!(
                 "- `?` **`{}`** [{}]: seen in {}/{} refs — inspect {}{}",
-                slot.id,
+                shown_id(slot),
                 slot.layer,
                 slot.ref_count,
                 out.refs.len(),

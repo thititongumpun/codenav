@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use serde::Serialize;
 
-use crate::variants::{split_words, Match, Matcher, VariantPattern};
+use crate::variants::{expand_feature, split_words, Match, Matcher, VariantPattern, SHORT_NAME};
 
 #[derive(Debug, Clone, Serialize)]
 pub struct Hit {
@@ -67,6 +67,9 @@ pub fn feature_path<'m>(rel_path: &str, matcher: &'m Matcher) -> (String, Vec<Ma
 
     // Longest names first, so `orders.refunded` is replaced before `refund`.
     let mut matches = matcher.matches(bytes);
+    // `.ts` is the type of the file, not a feature called TS.
+    let ext = normalized.rfind('.').unwrap_or(bytes.len());
+    matches.retain(|m| m.start < ext || m.end - m.start >= SHORT_NAME);
     matches.sort_by_key(|m| (std::cmp::Reverse(m.end - m.start), m.start));
     let mut spans: Vec<(usize, usize)> = Vec::new();
     for m in &matches {
@@ -217,6 +220,14 @@ pub fn infer_layer(rel_path: &str) -> &'static str {
     {
         return "web";
     }
+    // Only the file's own folder: `services/tiles/main.go` is a service root, not a layer.
+    match lower.rsplit('/').nth(1).unwrap_or("") {
+        "model" | "models" | "entity" | "entities" | "repository" | "repositories" | "repo" | "repos" | "dao" => return "data",
+        "service" | "services" | "usecase" | "usecases" => return "service",
+        "controller" | "controllers" | "route" | "routes" | "router" | "routers" | "handler" | "handlers"
+        | "endpoint" | "endpoints" | "resolver" | "resolvers" => return "api",
+        _ => {}
+    }
     if lower.ends_with(".go") {
         return "go-svc";
     }
@@ -247,6 +258,25 @@ pub fn make_slot_id(normalized_path: &str) -> String {
     }
 }
 
+/// Matcher for the names without the words that all of them start with: `FetchTile` and
+/// `FetchBrush` often live in `tile.py` and `brush.py`.
+fn noun_matcher(refs: &[String], target: &str) -> Option<Matcher> {
+    let names: Vec<&str> = refs.iter().map(String::as_str).chain([target]).collect();
+    let words: Vec<Vec<String>> = names.iter().map(|n| split_words(n)).collect();
+    let shortest = words.iter().map(Vec::len).min()?;
+    let shared = (0..shortest).take_while(|&i| words.iter().all(|w| w[i] == words[0][i])).count();
+    if shared == 0 || shared == shortest {
+        return None;
+    }
+    let mut patterns = Vec::new();
+    for (name, words) in names.iter().zip(&words) {
+        for noun in expand_feature(&words[shared..].join("_")) {
+            patterns.push(VariantPattern { feature: name.to_string(), ..noun });
+        }
+    }
+    Matcher::new(&patterns).ok()
+}
+
 /// Build the Parity Matrix slots from collected raw hits. Where each feature has its own file,
 /// a mention of another feature inside that file is left out: it does not show that the other
 /// feature has a file of its own.
@@ -261,14 +291,39 @@ pub fn build_slots(
     let mut paths: HashMap<String, (String, Vec<Match>)> = HashMap::new();
     let mut slot_owners: HashMap<String, BTreeSet<&str>> = HashMap::new();
     let mut mixed_files: BTreeSet<String> = BTreeSet::new();
+    let nouns = noun_matcher(refs, target);
+    let mut features_in: HashMap<&str, BTreeSet<&str>> = HashMap::new();
+    if nouns.is_some() {
+        for hit in &hits {
+            features_in.entry(&hit.file).or_default().insert(&hit.feature);
+        }
+    }
+    let mut noun_files: BTreeSet<&str> = BTreeSet::new();
     for hit in &hits {
-        let (slot, owners) = paths
-            .entry(hit.file.clone())
-            .or_insert_with(|| feature_path(&hit.file, &matcher));
+        let (slot, owners) = paths.entry(hit.file.clone()).or_insert_with(|| {
+            let by_name = feature_path(&hit.file, &matcher);
+            // A noun in the path counts only where the file uses that one feature by its full name.
+            let Some(nouns) = nouns.as_ref().filter(|_| by_name.1.is_empty() && features_in[hit.file.as_str()].len() == 1) else {
+                return by_name;
+            };
+            let by_noun = feature_path(&hit.file, nouns);
+            if !owned_by(&by_noun.1, &hit.feature) {
+                return by_name;
+            }
+            noun_files.insert(&hit.file);
+            by_noun
+        });
         let slot_owners = slot_owners.entry(slot.clone()).or_default();
         slot_owners.extend(owners.iter().map(|m| m.variant.feature.as_str()));
         if !owners.is_empty() && !owned_by(owners, &hit.feature) {
             mixed_files.insert(hit.file.clone());
+        }
+    }
+
+    // Without a sibling the noun says nothing, so the file keeps its real path.
+    for file in noun_files {
+        if slot_owners[&paths[file].0].len() == 1 {
+            paths.insert(file.to_string(), (file.to_string(), Vec::new()));
         }
     }
 
@@ -278,9 +333,10 @@ pub fn build_slots(
         let (slot, owners) = &paths[&hit.file];
         let norm_path = if !mixed_files.contains(&hit.file) {
             slot
-        } else if slot_owners[slot].len() == 1 {
+        } else if slot_owners[slot].len() == 1 && !named_after_one_feature(&hit.file, &matcher) {
             // `order/permissions.ts` with no sibling is a shared file that happens to sit in
-            // one feature's folder, so compare its content under its real path.
+            // one feature's folder, so compare its content under its real path. A file that is
+            // itself named after the feature (`order/OrderDialog.ts`) is not shared.
             &hit.file
         } else if owned_by(owners, &hit.feature) {
             slot
@@ -380,12 +436,23 @@ pub fn build_slots(
         };
         rank(a)
             .cmp(&rank(b))
+            // A file each feature has its own copy of is stronger evidence than a shared file.
+            .then_with(|| b.normalized_path.contains("<FEATURE>").cmp(&a.normalized_path.contains("<FEATURE>")))
             .then_with(|| b.ref_count.cmp(&a.ref_count))
             .then_with(|| a.layer.cmp(&b.layer))
             .then_with(|| a.normalized_path.cmp(&b.normalized_path))
     });
 
     slots
+}
+
+/// `CartOrderJoin.ts` is shared by both. The extension does not count: `formats.json` is no file
+/// of a feature called Json.
+fn named_after_one_feature(file: &str, matcher: &Matcher) -> bool {
+    let name = file.rsplit('/').next().unwrap_or(file);
+    let stem = name.rsplit_once('.').map_or(name, |(stem, _)| stem);
+    let features: BTreeSet<&str> = matcher.matches(stem.as_bytes()).iter().map(|m| m.variant.feature.as_str()).collect();
+    features.len() == 1
 }
 
 fn owned_by(owners: &[Match], feature: &str) -> bool {
@@ -395,7 +462,6 @@ fn owned_by(owners: &[Match], feature: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::variants::expand_feature;
 
     #[test]
     fn normalizes_feature_paths_and_migrations() {
@@ -468,6 +534,22 @@ mod tests {
             ("src/conftest.py", "test"),
             ("src/test/java/Order.java", "test"),
             ("apps/web-ts/src/main.go", "web"),
+            // The folder of the file decides when its name says nothing.
+            ("app/models/tile.py", "data"),
+            ("app/services/tile.py", "service"),
+            ("internal/repository/tile.go", "data"),
+            ("app/routers/tile.py", "api"),
+            ("internal/handler/tile.go", "api"),
+            ("internal/usecase/tile.go", "service"),
+            ("app/routes/tile.py", "api"),
+            ("internal/repo/tile.go", "data"),
+            ("src/controllers/tile.ts", "web"),
+            ("app/services/tile_test.py", "test"),
+            ("app/services/tile_model.py", "data"),
+            ("app/helpers/tile.py", "py-svc"),
+            ("services/tiles/main.py", "py-svc"),
+            ("order-service/main.go", "go-svc"),
+            ("app/remodels/tile.py", "py-svc"),
         ] {
             assert_eq!(infer_layer(path), layer, "{path}");
         }

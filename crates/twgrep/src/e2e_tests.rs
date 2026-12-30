@@ -299,11 +299,158 @@ fn plural_and_singular_files_match_for_any_noun() {
 #[test]
 fn names_too_short_to_search_are_rejected() {
     let repo = Repo::new(&[("src/billing.ts", "refund();\ncancel();\npay();\n")]);
-    for short in ["Pay", "Job"] {
+    for short in ["P", "_x_"] {
         let err = repo.run(&["compare", "Refund", "Cancel", "--target", short]).unwrap_err();
         assert_eq!(err.code, 2);
-        assert!(err.message.contains(">=4"), "{}", err.message);
+        assert!(err.message.contains(">=2"), "{}", err.message);
     }
+}
+
+#[test]
+fn two_and_three_letter_names_match_whole_words_only() {
+    let files = Repo::new(&[
+        ("src/GemHandler.ts", "export function handleGem() {}\n"),
+        ("src/OreHandler.ts", "export function handleOre() {}\n"),
+        ("src/VatHandler.ts", "export function handleVat() {}\n"),
+        ("src/gem/index.ts", "export {};\n"),
+        ("src/ore/index.ts", "export {};\n"),
+    ]);
+    assert_eq!(
+        files.slots(["Gem", "Ore"], "Vat"),
+        [slot("src/<FEATURE>/index.ts", false), slot("src/<FEATURE>Handler.ts", true)].concat()
+    );
+    assert_eq!(files.slots(["GEM", "ore"], "Fig").len(), 2);
+
+    for (target, text, present) in [
+        ("Tax", "class TaxHandler {}", true),
+        ("Tax", "tax_rate = 1;", true),
+        ("Tax", "getTax();", true),
+        ("Tax", "TAX_RATE;", true),
+        ("Tax", "sumTaxes();", true),
+        ("Tax", "Syntax; syntax(); SYNTAX; synTaxi; taxi; Taxonomy; TAXI; ataxia", false),
+        ("AI", "new AIPanel();", true),
+        ("AI", "aiClient.send();", true),
+        ("AI", "new AiPanel();", true),
+        ("AI", "'x-ai-model';", true),
+        ("AI", "Email; email; EMAIL; Air; AIR; maiN; Aide; said; aI", false),
+        ("PDF", "renderPDFs(); html2PDF();", true),
+        ("AD", "new ADPanel();", true),
+        // Hex constants are not names
+        ("AD", "mask = 0xAD; tint = '#9AD'; id = '0C9AD';", false),
+        ("AD", "a = '\\u00AD'; b = '\\xAD'; c = 0XAD;", false),
+        ("AD", "print('\\nAD');", true),
+        ("IdP", "const url = IdP.url;", true),
+        ("IdP", "idp_url;", true),
+        ("a_b", "tab; AB;", false),
+        ("a_b", "run(a_b);", true),
+        // Stems of longer words stay out, and so do keywords
+        ("Pay", "paid();", false),
+        ("Pay", "pay();", true),
+        ("New", "const x = new Thing();", false),
+        ("New", "createNew();", true),
+        ("Try", "try { a(); } catch { b(); }", false),
+    ] {
+        let repo = Repo::new(&[("src/a.ts", &format!("invoice();\nshipment();\n{text}\n"))]);
+        assert_eq!(repo.slots(["Invoice", "Shipment"], target), slot("src/a.ts", present), "{target}: {text}");
+    }
+    for (file, line, target) in [
+        ("src/a.py", "try:", "Try"),
+        ("src/a.sql", "ALTER TABLE t ADD c int;", "Add"),
+    ] {
+        let repo = Repo::new(&[(file, &format!("invoice\nshipment\n{line}\n"))]);
+        assert_eq!(repo.slots(["Invoice", "Shipment"], target), slot(file, false), "{line}");
+    }
+
+    // A file extension is no feature: `TS` does not own every `.ts` file.
+    let ext = Repo::new(&[("src/a.ts", "invoice();\nshipment();\n")]);
+    assert_eq!(ext.slots(["Invoice", "Shipment"], "TS"), slot("src/a.ts", false));
+}
+
+#[test]
+fn feature_named_file_without_a_sibling_is_not_a_shared_file() {
+    let page = |f: &str| (format!("src/component/{f}/{f}Page.tsx"), format!("export const open{f} = 1;\n"));
+    let drawer = "src/component/Quilt/__tests__/QuiltDrawer.test.tsx";
+    let mut files = ["Ribbon", "Quilt", "Thimble"].map(page).to_vec();
+    files.push((drawer.to_string(), "openQuilt(); expect(state).toBe('ribbon_done');\n".to_string()));
+    let own: Vec<(&str, &str)> = files.iter().map(|(p, c)| (p.as_str(), c.as_str())).collect();
+    let refs = ["Ribbon", "Quilt"];
+    let repo = Repo::new(&own);
+    assert_eq!(repo.slots(refs, "Thimble"), slot("src/component/<FEATURE>/<FEATURE>Page.tsx", true));
+    let others = &repo.json(refs, "Thimble")["other_slots"];
+    assert_eq!(others[0]["id"], "src/component/<FEATURE>/__tests__/<FEATURE>Drawer.test.tsx");
+
+    // Neighbour: a file that no feature names is shared, also inside one feature's folder.
+    let mut shared = own.clone();
+    let states = "src/component/Quilt/__tests__/states.test.tsx";
+    shared.push((states, "openQuilt(); openRibbon();\n"));
+    let repo = Repo::new(&shared);
+    assert!(repo.slots(refs, "Thimble").contains(&(states.to_string(), false)));
+    // So is a file named after two of them, whichever comes last.
+    for both in ["src/QuiltRibbonJoin.ts", "src/ribbon_to_quilt.ts"] {
+        let repo = Repo::new(&[(both, "join(quilt, ribbon);\n")]);
+        assert_eq!(repo.slots(refs, "Thimble"), slot(both, false));
+    }
+    // The extension does not make `formats.json` a file of a feature called Json.
+    let formats = Repo::new(&[("conf/formats.json", "[\"json\", \"yaml\"]\n")]);
+    assert_eq!(formats.slots(["Json", "Yaml"], "Avro"), slot("conf/formats.json", false));
+    // `src/states.test.tsx` would read as a file that does not exist.
+    let md = repo.md(refs, "Thimble");
+    assert!(md.contains(&format!("| `{states}` |")) && md.contains(&format!("**`{states}`**")), "{md}");
+}
+
+#[test]
+fn files_named_after_the_features_come_before_shared_files() {
+    let repo = Repo::new(&[
+        ("src/aliases.ts", "export const names = [quilt, ribbon]"),
+        ("src/__tests__/all.test.ts", "check(quilt, ribbon)"),
+        ("src/quilt/page.ts", "quilt()"),
+        ("src/ribbon/page.ts", "ribbon()"),
+    ]);
+    let slots = repo.slots(["Quilt", "Ribbon"], "Thimble");
+    let order: Vec<&str> = slots.iter().map(|(id, _)| id.as_str()).collect();
+    assert_eq!(order[0], "src/<FEATURE>/page.ts", "{order:?}");
+    assert_eq!(order.len(), 3);
+}
+
+#[test]
+fn names_with_a_shared_verb_pair_files_named_after_the_noun() {
+    let files = [
+        ("app/services/tile.py", "def fetch_tile(): pass\n"),
+        ("app/services/brush.py", "def fetch_brush(): pass\n"),
+        ("app/services/canvas.py", "def fetch_canvas(): pass\n"),
+    ];
+    let refs = ["FetchTile", "FetchBrush"];
+    let target = "FetchCanvas";
+    assert_eq!(Repo::new(&files).slots(refs, target), slot("app/services/<FEATURE>.py", true));
+    assert_eq!(Repo::new(&files[..2]).slots(refs, target), slot("app/services/<FEATURE>.py", false));
+
+    // The file name alone is no evidence of the function.
+    let mut other_body = files;
+    other_body[2].1 = "def store_canvas(): pass\n";
+    assert_eq!(Repo::new(&other_body).slots(refs, target), slot("app/services/<FEATURE>.py", false));
+
+    // Neighbours: a lone noun file and a file shared by all features keep their real path.
+    let shared = Repo::new(&[("app/tile.py", "fetch_tile()\nfetch_brush()\nfetch_canvas()\n"), files[1]]);
+    assert_eq!(shared.slots(refs, target), slot("app/tile.py", true));
+    let lone = Repo::new(&files[..1]).json(refs, target);
+    assert_eq!(lone["other_slots"][0]["normalized_path"], "app/services/tile.py");
+    // Without a common first word there is no noun to look for.
+    let mixed = Repo::new(&[files[0], ("app/services/brush.py", "def store_brush(): pass\n")]);
+    assert!(mixed.slots(["FetchTile", "StoreBrush"], target).is_empty());
+}
+
+#[test]
+fn model_and_service_folders_give_the_layer() {
+    let mut files = Vec::new();
+    for f in ["tile", "brush", "canvas"] {
+        for dir in ["models", "services"] {
+            files.push((format!("app/{dir}/{f}.py"), format!("class {f}: pass\n")));
+        }
+    }
+    let files: Vec<(&str, &str)> = files.iter().map(|(p, c)| (p.as_str(), c.as_str())).collect();
+    let md = Repo::new(&files).md(["Tile", "Brush"], "Canvas");
+    assert!(md.contains("| `app/models/<FEATURE>.py` | data |"), "{md}");
+    assert!(md.contains("| `app/services/<FEATURE>.py` | service |"), "{md}");
 }
 
 #[test]
@@ -481,5 +628,26 @@ fn secrets_in_snippets_are_masked() {
         let out = repo.run(&[&args[..], extra].concat()).unwrap();
         assert!(!out.contains(&secret[..6]), "{out}");
         assert!(out.contains("<redacted>") && out.contains("port: 8080"), "{out}");
+    }
+}
+
+#[test]
+fn secrets_in_rows_of_short_and_noun_names_are_masked() {
+    let secret = "q7Rz0fKe1WbX9z";
+    let call = |f: &str| format!("{f}(password=\"{secret}\", port=8080)\n");
+    let repo = Repo::new(&[
+        ("app/tile.py", &call("fetch_tile")),
+        ("app/brush.py", &call("fetch_brush")),
+        ("lib/a.py", &(call("ai_call") + &call("tax_call"))),
+    ]);
+    for args in [
+        ["show", "app/<FEATURE>.py", "--refs", "FetchTile,FetchBrush", "--target", "FetchCanvas"],
+        ["show", "lib/a.py", "--refs", "AI,Tax", "--target", "Vat"],
+    ] {
+        for extra in [&[][..], &["--json"]] {
+            let out = repo.run(&[&args[..], extra].concat()).unwrap();
+            assert!(!out.contains(&secret[..6]), "{out}");
+            assert!(out.contains("<redacted>") && out.contains("port=8080"), "{out}");
+        }
     }
 }

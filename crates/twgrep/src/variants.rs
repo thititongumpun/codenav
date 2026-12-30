@@ -15,6 +15,9 @@ pub enum PatternKind {
     Delimited,
 }
 
+/// Names with fewer letters are common inside other text, so they match by stricter rules.
+pub const SHORT_NAME: usize = 4;
+
 /// Split a feature name from PascalCase, camelCase, snake_case, kebab-case,
 /// SCREAMING_SNAKE, or dot-case into lowercase words.
 pub fn split_words(input: &str) -> Vec<String> {
@@ -234,9 +237,20 @@ pub fn expand_feature(feature: &str) -> Vec<VariantPattern> {
     let words = split_words(feature);
     let mut set = BTreeSet::new();
 
-    // Shorter names would be searched only through longer forms (`Pay` as `paid`).
-    if words.iter().map(String::len).sum::<usize>() < 4 {
+    let letters: usize = words.iter().map(String::len).sum();
+    if letters < 2 {
         return Vec::new();
+    }
+    // Stems of a name this short are other words (`Pay` as `paid`): the name and its plural only.
+    if letters < SHORT_NAME {
+        let (word, plural) = match &words[..] {
+            [word] => (word.clone(), pluralize_simple(word)),
+            _ => (feature.to_ascii_lowercase(), None),
+        };
+        for pattern in [Some(feature.to_string()), Some(word), plural].into_iter().flatten() {
+            set.insert((pattern, PatternKind::PascalOrCamel));
+        }
+        return to_patterns(set, feature);
     }
 
     // Original exact token
@@ -258,6 +272,10 @@ pub fn expand_feature(feature: &str) -> Vec<VariantPattern> {
         expand_words(&merged, feature, &mut set);
     }
 
+    to_patterns(set, feature)
+}
+
+fn to_patterns(set: BTreeSet<(String, PatternKind)>, feature: &str) -> Vec<VariantPattern> {
     let mut out: Vec<VariantPattern> = set
         .into_iter()
         .map(|(pattern, kind)| VariantPattern {
@@ -357,6 +375,7 @@ impl Matcher {
             for variant in &self.groups[m.pattern().as_usize()] {
                 if case_fits(&variant.pattern, &text[m.start()..m.end()])
                     && valid_boundaries(text, m.start(), m.end(), variant.kind)
+                    && !(m.end() - m.start() < SHORT_NAME && in_hex_number(text, m.start(), m.end()))
                 {
                     found.push(Match { start: m.start(), end: m.end(), variant });
                 }
@@ -395,6 +414,20 @@ fn case_fits(pattern: &str, text: &[u8]) -> bool {
             !text[i].is_ascii_uppercase() || i == 0 || !text[i - 1].is_ascii_lowercase()
         }
     })
+}
+
+/// `0xAD`, `9AD` and the escape `\u00AD` are numbers and no use of a feature called AD.
+fn in_hex_number(text: &[u8], start: usize, end: usize) -> bool {
+    // 64 digits on one side are enough to tell, and keep a long hex blob from being read once per match.
+    let (from, to) = (start.saturating_sub(64), text.len().min(end + 64));
+    let left = text[from..start].iter().rposition(|b| !b.is_ascii_alphanumeric()).map_or(from, |i| from + i + 1);
+    let right = text[end..to].iter().position(|b| !b.is_ascii_alphanumeric()).map_or(to, |i| end + i);
+    let token = &text[left..right];
+    let escape = text[..left].ends_with(b"\\") && matches!(token[0], b'x' | b'u');
+    let digits = if escape { &token[1..] } else { token.strip_prefix(b"0x").unwrap_or(token) };
+    token.len() > end - start
+        && digits.iter().all(u8::is_ascii_hexdigit)
+        && (escape || token.iter().any(u8::is_ascii_digit))
 }
 
 /// Check word boundaries so substrings like `CreateOrder` don't misfire on `CreateOrders`
@@ -481,6 +514,24 @@ mod tests {
             .collect();
         assert!(cancel_vars.contains("orders.cancelled"));
         assert!(cancel_vars.contains("orders.canceled"));
+    }
+
+    #[test]
+    fn long_names_get_no_short_stems() {
+        for name in ["Speed", "Jobs", "Used"] {
+            assert!(expand_feature(name).iter().all(|v| v.pattern.len() >= 4), "{name}");
+        }
+        let short: Vec<String> = expand_feature("Tax").into_iter().map(|v| v.pattern).collect();
+        assert_eq!(short, ["taxes", "Tax", "tax"]);
+    }
+
+    #[test]
+    fn short_names_in_one_long_hex_token_stay_fast() {
+        let matcher = Matcher::new(&expand_feature("AD")).unwrap();
+        let text = "aADBb1".repeat(100_000);
+        let start = std::time::Instant::now();
+        assert!(matcher.matches(text.as_bytes()).is_empty());
+        assert!(start.elapsed().as_secs() < 5, "{:?}", start.elapsed());
     }
 
     #[test]
