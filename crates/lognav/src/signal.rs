@@ -654,6 +654,10 @@ fn next_attr(line: &str, mut at: usize) -> Option<(Range<usize>, Range<usize>)> 
             .take_while(|c| !c.is_ascii_alphabetic() && **c != b'_')
             .count();
         at = eq + 1;
+        // Before the value: reading it again for each `=` of `=====` takes quadratic time
+        if key == eq {
+            continue;
+        }
         let end = if b.get(at) == Some(&b'"') {
             let mut end = at + 1;
             loop {
@@ -668,7 +672,7 @@ fn next_attr(line: &str, mut at: usize) -> Option<(Range<usize>, Range<usize>)> 
             let in_value = |c: &&u8| !matches!(c, b'\t'..=b'\r' | b' ' | b'"');
             at + b[at..].iter().take_while(in_value).count()
         };
-        if key < eq && at < end {
+        if at < end {
             return Some((key..eq, at..end));
         }
     }
@@ -1790,6 +1794,14 @@ mod tests {
             let first = next_attr(&line, 0);
             let found = std::iter::successors(first, |(_, value)| next_attr(&line, value.end));
             assert_eq!(found.collect::<Vec<_>>(), want, "{line:?}");
+        }
+    }
+
+    #[test]
+    fn next_attr_is_linear_without_keys() {
+        // Hours if each `=` reads to the end of the line
+        for piece in ["=", "1=", "x!=", "a&=", "=\""] {
+            assert_eq!(next_attr(&piece.repeat(2_000_000), 0), None, "{piece}");
         }
     }
 
