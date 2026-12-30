@@ -864,7 +864,7 @@ fn render_map_text(
             .iter()
             .map(|(k, (tot, cnt))| (k, *tot / (*cnt).max(1)))
             .collect();
-        fats.sort_by_key(|b| std::cmp::Reverse(b.1));
+        fats.sort_by_key(|b| (std::cmp::Reverse(b.1), b.0));
         fats.truncate(3);
         let fat_str = if fats.is_empty() {
             String::new()
@@ -1089,7 +1089,7 @@ fn render_map_json(
                 .iter()
                 .map(|(k, (tot, cnt))| (k, *tot / (*cnt).max(1)))
                 .collect();
-            fats.sort_by_key(|b| std::cmp::Reverse(b.1));
+            fats.sort_by_key(|b| (std::cmp::Reverse(b.1), b.0));
             fats.truncate(3);
             let fat_map: serde_json::Map<String, Value> = fats
                 .into_iter()

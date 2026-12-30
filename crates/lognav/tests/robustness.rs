@@ -885,3 +885,15 @@ fn error_counters_without_a_level_are_warnings() {
     let map = on(healthy, &["map"]);
     assert!(map.contains("SIGNALS clusters=0 "), "{map}");
 }
+
+#[test]
+fn fat_fields_of_one_size_keep_one_order() {
+    let blob = "x y ".repeat(300);
+    let line = serde_json::json!({"mango": blob, "apple": blob, "peach": blob, "grape": blob, "melon": blob});
+    let log = with_log(&format!("{line}\n{line}\n"));
+    let first = run(log.path(), &["map", "a.log"]);
+    assert!(first.contains("apple~"), "{first}");
+    for _ in 0..12 {
+        assert_eq!(run(log.path(), &["map", "a.log"]), first);
+    }
+}

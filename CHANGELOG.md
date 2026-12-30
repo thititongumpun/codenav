@@ -47,6 +47,8 @@ All notable changes to `wire`, `twgrep`, `cw` and `lognav`. The four tools share
   than three is shown as `===`, so banners of any width stay one shape.
 - `lognav`: non-zero `5xx=` / `http5xx=` counters and `state: "error", count: N` on lines without a
   level are warnings in `map`.
+- `lognav`: `map` names the largest fields of a shape in the same order on every run when their sizes
+  are equal.
 
 ### Removed
 
