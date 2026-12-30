@@ -633,14 +633,14 @@ fn no_text_makes_it_panic() {
     }
 }
 
-/// A step is skipped by a look at the text before the first one masked it, so a mask must not bring
-/// in a word that the look goes by.
+/// [`Hints`] looks for the prefixes before names are masked, so a mask must not bring one in.
 #[test]
-fn the_mask_holds_no_word_of_a_later_step() {
-    let leads: Vec<&str> = PREFIXED.iter().map(|p| p.0).collect();
-    for word in leads.iter().chain(&sql::INSERT).chain(&sql::UPDATE) {
-        assert!(!MASK.contains(word), "{word}");
-        assert!(!word.contains(['<', '>']), "{word}");
+fn the_mask_holds_no_token_prefix() {
+    for (lead, ..) in PREFIXED {
+        assert!(!MASK.contains(lead), "{lead}");
+        assert!(!lead.contains(['<', '>']), "{lead}");
+        // Every one of them opens the step
+        assert!(Hints::of(lead).bits & PREFIX != 0, "{lead}");
     }
 }
 

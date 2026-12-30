@@ -2,7 +2,7 @@
 //! that take a secret at a fixed place.
 
 use crate::keys::{is_payment_like, odd_word, value_is_harmless};
-use crate::{files, has_digit, is_key_material, is_secret_key, learn, re, sql, MASK};
+use crate::{files, has_digit, is_key_material, is_secret_key, learn, re, MASK};
 use aho_corasick::{AhoCorasick, AhoCorasickKind};
 use regex::{Captures, Regex};
 use std::borrow::Cow;
@@ -431,23 +431,23 @@ pub(crate) static SHAPES: [Shape; COUNT] = [
 
 /// What one pass over a text says about the shapes it can hold: most lines hold none.
 pub(crate) struct Hints {
-    /// One bit for each of [`SHAPES`], and above them the other steps that can have work
+    /// One bit for each of [`SHAPES`], and [`PREFIX`]
     pub bits: u64,
     pub digits: usize,
 }
 
-pub(crate) const INSERT: u64 = 1 << COUNT;
-pub(crate) const UPDATE: u64 = INSERT << 1;
-pub(crate) const CODED: u64 = INSERT << 2;
-pub(crate) const PREFIX: u64 = INSERT << 3;
+pub(crate) const PREFIX: u64 = 1 << COUNT;
 
 impl Hints {
     pub fn of(input: &str) -> Self {
         static WORDS: OnceLock<(AhoCorasick, Vec<u64>, [u64; 256])> = OnceLock::new();
         let (words, bits, single) = WORDS.get_or_init(|| {
             let leads: Vec<&str> = crate::PREFIXED.iter().map(|p| p.0).collect();
-            let others = [&sql::INSERT[..], &sql::UPDATE, &["%", "\\", "&"], &leads];
-            let needs = SHAPES.iter().map(|s| s.needs).chain(others).enumerate();
+            let needs = SHAPES
+                .iter()
+                .map(|s| s.needs)
+                .chain([&leads[..]])
+                .enumerate();
             let needs = needs.flat_map(|(i, n)| n.iter().map(move |n| (*n, 1u64 << i)));
             let mut single = [0; 256];
             for (n, bit) in needs.clone().filter(|(n, _)| n.len() == 1) {

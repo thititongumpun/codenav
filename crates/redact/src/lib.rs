@@ -18,7 +18,7 @@ pub use loose::describes;
 use aho_corasick::{AhoCorasick, MatchKind};
 use keys::value_is_harmless;
 use regex::Regex;
-use shapes::{Hints, CODED, INSERT, PREFIX, SHAPES, UPDATE};
+use shapes::{Hints, PREFIX, SHAPES};
 use std::borrow::Cow;
 use std::sync::OnceLock;
 
@@ -84,14 +84,10 @@ pub fn text_learning<'a>(input: &'a str, style: Style, learned: &mut Vec<String>
             out = Cow::Owned(s);
         }
     }
-    if hints.bits & INSERT != 0 {
-        if let Some(s) = sql::mask_insert(&out, learned) {
-            out = Cow::Owned(s);
-        }
+    if let Some(s) = sql::mask_insert(&out, learned) {
+        out = Cow::Owned(s);
     }
-    if hints.bits & UPDATE != 0 {
-        sql::learn_update(input, learned);
-    }
+    sql::learn_update(input, learned);
     for (i, shape) in SHAPES.iter().enumerate() {
         if hints.bits & 1 << i != 0 {
             if let Cow::Owned(s) = shape.mask(&out, hints.digits, learned) {
@@ -107,8 +103,7 @@ pub fn text_learning<'a>(input: &'a str, style: Style, learned: &mut Vec<String>
         out = Cow::Owned(out.lines().map(mask).collect::<Vec<_>>().join("\n"));
     }
     // {\u0022password\u0022:\u0022x\u0022}, ?next=%2Fcb%3Ftoken%3Dx, https:\/\/user:x@host
-    let coded = hints.bits & CODED != 0;
-    if let Some(plain) = coded.then(|| loose::decoded(input)).flatten() {
+    if let Some(plain) = loose::decoded(input) {
         let from = learned.len();
         text_learning(&plain, style, learned);
         let coded: Vec<String> = learned[from..].iter().map(|v| loose::percent(v)).collect();
