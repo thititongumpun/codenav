@@ -24,7 +24,11 @@ pub fn format_trace_text(res: &TraceResult, budget_bytes: usize, full: bool) -> 
         res.unresolved.len()
     );
 
-    let header = header + &skipped_line(&res.skipped);
+    let other_verbs = match res.other_verbs {
+        0 => String::new(),
+        n => format!("left out: {} with another verb (trace the path alone to see all)\n", n),
+    };
+    let header = header + &other_verbs + &skipped_line(&res.skipped);
 
     if res.hits.is_empty() && res.unresolved.is_empty() {
         return format!("{}\n(no matches)\n", header);
@@ -109,9 +113,15 @@ pub fn format_ls_text(res: &LsResult, budget_bytes: usize, full: bool) -> String
         res.unresolved.len()
     );
 
-    let header = header + &skipped_line(&res.skipped);
+    let unread_line = match (res.unread.len(), full) {
+        (0, _) => String::new(),
+        (n, true) => format!("listed last: {} that nothing reads\n", dotted_keys(n)),
+        (n, false) => format!("left out: {} that nothing reads (--full lists them)\n", dotted_keys(n)),
+    };
+    let header = header + &unread_line + &skipped_line(&res.skipped);
+    let unread = if full { res.unread.as_slice() } else { &[] };
 
-    if res.contracts.is_empty() && res.unresolved.is_empty() {
+    if res.contracts.is_empty() && res.unresolved.is_empty() && unread.is_empty() {
         return format!("{}\n(no contracts found)\n", header);
     }
 
@@ -120,6 +130,7 @@ pub fn format_ls_text(res: &LsResult, budget_bytes: usize, full: bool) -> String
     let contract_lines: Vec<String> = orphans
         .into_iter()
         .chain(others)
+        .chain(unread)
         .map(format_contract_line)
         .collect();
     assemble(
@@ -129,6 +140,10 @@ pub fn format_ls_text(res: &LsResult, budget_bytes: usize, full: bool) -> String
         budget_bytes,
         full,
     )
+}
+
+fn dotted_keys(n: usize) -> String {
+    format!("{} dotted config key{}", n, if n == 1 { "" } else { "s" })
 }
 
 /// Files that were not read: a missing contract may be in there.
@@ -166,12 +181,19 @@ fn format_contract_line(c: &ContractSummary) -> String {
         (_, true) => "  [EXTERNAL]",
         _ => "",
     };
+    // Next.js `[...path]`: one segment or more, `*/**` inside
+    let anchor = match c.anchor.strip_suffix("/*/**") {
+        Some(a) if c.hits.iter().any(|h| h.raw_anchor.ends_with("]") && h.raw_anchor.contains("/[...")) => format!("{}/**", a),
+        _ => c.anchor.clone(),
+    };
+    let hint = c.hint.as_deref().map_or(String::new(), |h| format!("  ({})", h));
     format!(
-        "{:<6} {:<36} {}{}",
+        "{:<6} {:<36} {}{}{}",
         c.kind.as_str(),
-        c.anchor,
+        anchor,
         roles.join(" "),
-        tag
+        tag,
+        hint
     )
 }
 

@@ -92,6 +92,11 @@ wire ls --kind route --root benchmarks/fixtures/polyglot-commerce
 
 - Resolves **route prefixes, also across files** (`@RequestMapping` + `@GetMapping`, FastAPI `include_router`, Flask blueprints, Django `include`, Express/Koa/Hono/Fastify routers, chi/gin/echo groups, axum `.nest`, NestJS) and **config indirections** (Kotlin `\${app.topics.*}` → `application.yml`, imported constants). The `via` note says where a prefix comes from.
 - `wire ls` separates `[ORPHAN]` contracts from `[EXTERNAL]` ones, whose other side cannot be in the repository: public hosts, system tables, variables set by a build tool.
+- `wire trace 'DELETE /orders/{id}'` shows only the sites that use, or may use, that verb. A `left out:` line counts the rest.
+- `[CALL] ... [via base X]`: the path is known, but the host, and maybe a prefix, is only known at run time. `[SERVE?]`, `(maybe called at ...)` and `(maybe served as ...)` are hints, not matches: check them before you call a route dead.
+- `[DECLARE]`: a queue is declared or bound here. `[via env K (default)]`: the name is the default in the code; the environment can change it.
+- Follows calls through your own Python client classes (methods that pass their path to requests, httpx, aiohttp or urlopen), also across imports.
+- `wire ls` counts dotted config keys that nothing reads instead of listing them (`--full` does). Left out does not mean dead: a framework may read `spring.*` by itself.
 - `wire --help` lists the web frameworks it reads. `wire ls --json` is not capped: send it to a file.
 - **Best-effort `unresolved:` reporting** for dynamic/interpolated URLs & topics (e.g., template-literal `const endpoint = \`${getApiBase()}/orders/${action}\`; fetch(endpoint)`).
 

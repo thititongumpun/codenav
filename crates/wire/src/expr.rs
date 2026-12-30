@@ -3,6 +3,7 @@
 use crate::lex::{Lexed, Lit};
 use crate::model::Lang;
 use crate::mounts::Prefix;
+use crate::pyclients::PyClass;
 use std::collections::HashMap;
 
 /// Compile a regex once per call site.
@@ -448,7 +449,18 @@ pub enum LocalVar {
     DynamicRoute {
         partial_route: Option<String>,
         reason: String,
+        /// The known part of the text and why the rest is not known, for uses that are no URL.
+        topic: Option<(String, String)>,
     },
+    /// `os.getenv("QUEUE", "lamps")` without a setting in the repo: good for a queue name, not for a base URL.
+    Default {
+        value: String,
+        via: String,
+    },
+    /// Loop variable over literals: `for p in ("/a", "/b"):`
+    OneOf(Vec<LocalVar>),
+    /// Instance of a Python class that sends requests: `(file, class)`, see [`crate::pyclients`].
+    PyClient(PyClass),
     /// Router or route group with its full prefixes (Go).
     Router(Vec<Prefix>),
     /// Bound here, value unknown (parameter, call result): it hides outer names.
@@ -460,6 +472,8 @@ pub enum LocalVar {
 pub struct Scopes {
     root: HashMap<String, LocalVar>,
     stack: Vec<Scope>,
+    /// Some name was ever a `OneOf`
+    has_lists: bool,
     /// Blocks below `MAX_DEPTH`: they share the scope of the last one that has its own.
     deeper: usize,
 }
@@ -496,7 +510,19 @@ impl Scopes {
         self.stack.iter().any(|s| s.names.contains_key(name))
     }
 
+    /// The first name in `expr` that stands for each of several values.
+    pub fn list_in(&self, expr: &str) -> Option<(String, Vec<LocalVar>)> {
+        if !self.has_lists {
+            return None;
+        }
+        re!(r"[A-Za-z_]\w*").find_iter(expr).find_map(|m| match self.get(m.as_str()) {
+            Some(LocalVar::OneOf(values)) => Some((m.as_str().to_string(), values.clone())),
+            _ => None,
+        })
+    }
+
     pub fn declare(&mut self, name: &str, v: LocalVar) {
+        self.has_lists |= matches!(v, LocalVar::OneOf(_));
         let names = match self.stack.last_mut() {
             Some(s) => {
                 if s.soft && !s.names.contains_key(name) {
@@ -568,6 +594,8 @@ impl Scopes {
                     a == b
                 }
                 (LocalVar::Router(_), _) => true,
+                (LocalVar::PyClient(a), Some(LocalVar::PyClient(b))) => a == b,
+                (LocalVar::OneOf(_), _) => false, // after the loop only the last one is left
                 (_, None) => scope.soft,
                 _ => false,
             };

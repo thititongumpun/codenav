@@ -4,10 +4,52 @@ All notable changes to `wire`, `twgrep`, `cw` and `lognav`. The four tools share
 
 ## [Unreleased]
 
+### Security
+
+- All tools: a password in a URL whose scheme is not written (`"://user:password@" + host`,
+  `//user:password@host`) is masked. 0.2.1 shows it.
+- All tools: the value on the line after `--password \` is masked.
+
 ### Fixed
 
 - A line with a secret name and brackets that hold a no-break space, an ideographic space or another
   wide space (`password: [a　b]`) ended the run with no output. Such a space now counts as a space.
+- `wire`: a call through a client such as `axiosInstance.post(url, filter)` is a `[CALL]`, no longer
+  a `[SERVE]`.
+- `wire`: a call below a base URL that is only known at run time (`${API_BASE}/kites`, `cfg.base +
+  "/kites"`) is a `[CALL]` with `[via base ...]` in every language; before, only in Go. With more
+  than one unknown part before the path it stays `[CALL?]`.
+- `wire`: where such a base may hold a prefix, a server route that ends with the called path is
+  shown as a possible match: `[SERVE?]` in `trace`, `(maybe called at ...)` or `(maybe served as
+  ...)` in `ls`.
+- `wire`: `trace` with only the end of a path (`/kites/batch`) names the routes that end with it
+  (`[SERVE?]` with the whole path) instead of `(no matches)`.
+- `wire`: `trace 'DELETE /x'` uses the verb. Sites known to use another verb are left out and
+  counted in a note; sites whose verb is not known stay. `wire from` on a handler follows the verb
+  of that handler.
+- `wire`: `trace` lists an unresolved call only when its known part ends like the query, on whole
+  segments.
+- `wire`: Next.js `basePath` from `next.config.{js,mjs,ts}` is part of every file route, and
+  `[...path]` prints as `/**`.
+- `wire`: Python client classes are followed: a method that passes its path to requests, httpx,
+  aiohttp or urlopen makes its callers `[CALL]` rows, also through base classes, `super()`, factory
+  functions and imports.
+- `wire`: a Python loop or comprehension over literal paths or topics gives one row per literal.
+- `wire`: new role `[DECLARE]` for queue declarations and bindings (pika, aio-pika, Spring `new
+  Queue(..)` and `QueueBuilder`). It counts as neither producer nor consumer. pika `basic_get` and
+  aio-pika `consume` are `[CONSUME]`.
+- `wire`: Python queue and topic names are read from constants and from environment defaults
+  (`os.getenv(K, "name")`), marked `[via env K (default)]`. An f-string topic keeps its known part,
+  and a different suffix no longer matches.
+- `wire`: `CREATE INDEX .. ON t`, Spring Data `@Document`, and `@Value("${key}")` inside a parameter
+  list are read.
+- `wire`: `ls` leaves out dotted config keys that nothing reads, such as `jobs.build.runs-on`. A
+  line says how many; `--full` lists them last, and `trace KEY` still finds them. Java and Kotlin
+  constants are no longer listed as environment keys.
+- `wire`: `${X}` and `${{ env.X }}` in the script of a CI `run:` step are `[CONFIG_READ]` rows, and
+  a step that starts with `- run: |` no longer hides the keys beside it.
+- `wire`: JSON has new optional fields: `verbs`, `other_verbs`, `hint` and, in `ls`, `unread` with
+  the config keys left out of `contracts`.
 - `twgrep`: a file that is named after only one feature and has no sibling file is no longer
   compared as a shared file, so a passing mention of another feature in it is not reported as a gap.
 - `twgrep`: files that each feature has its own copy of come before shared files in the table.

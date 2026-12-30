@@ -42,6 +42,8 @@ pub struct Mounts {
     /// Go functions that return a router, `Routes`, or take one as parameter 0, `Handler.Register#0`
     pub functions: Vec<String>,
     pub nest: NestFacts,
+    /// `basePath` of a `next.config.js`, and its `file:line`
+    pub next_base: Option<(String, String)>,
     children: HashSet<String>,
     /// Names declared more than once -> `(declared at, end of the block)`; `usize::MAX` ends a module-level one
     repeated: HashMap<String, Vec<(usize, usize)>>,
@@ -210,6 +212,8 @@ pub struct MountTable {
     /// Unit -> router -> every way it is mounted
     ways: HashMap<String, HashMap<String, Vec<Way>>>,
     nest_apps: Vec<NestApp>,
+    /// Directory of each `next.config.js` -> its `basePath` and where that is written; empty when none has one
+    next_apps: HashMap<String, Option<(String, String)>>,
     /// Directories that hold a `package.json`
     packages: Vec<String>,
 }
@@ -232,7 +236,7 @@ pub fn has_mounts(content: &str, lang: Lang) -> bool {
                 ".route(",
                 ".mount(",
                 ".register(",
-                ".basePath(",
+                "basePath",
                 ".group(",
                 "setGlobalPrefix",
                 "NestFactory",
@@ -287,6 +291,7 @@ impl MountTable {
         });
         let mut table = Self::default();
         table.add_nest_apps(files, &facts);
+        table.add_next_apps(files, &facts);
         if receivers.is_empty() && facts.iter().all(|(_, _, m)| m.list.is_empty()) {
             return table;
         }
@@ -450,6 +455,27 @@ impl MountTable {
         }) || self
             .global_prefix(sf)
             .is_some_and(|g| needles.is_match(&g.path))
+            || (sf.display_path.contains("/route.") || sf.display_path.contains("pages/api/"))
+                && self.next_base(sf).is_some_and(|(path, _)| needles.is_match(path))
+    }
+
+    /// `basePath` of the Next.js app around `sf`, and where it is written.
+    pub fn next_base(&self, sf: &SourceFile) -> Option<&(String, String)> {
+        let around = self.next_apps.iter().filter(|(dir, _)| is_under(&sf.display_path, dir));
+        around.max_by_key(|(dir, _)| dir.len())?.1.as_ref()
+    }
+
+    fn add_next_apps(&mut self, files: &[SourceFile], facts: &[(String, Lang, Mounts)]) {
+        let bases: HashMap<&str, &(String, String)> = facts
+            .iter()
+            .filter_map(|(file, _, m)| Some((file.as_str(), m.next_base.as_ref()?)))
+            .collect();
+        if bases.is_empty() {
+            return;
+        }
+        for file in files.iter().map(|f| f.display_path.as_str()).filter(|f| is_next_config(f)) {
+            self.next_apps.insert(parent_dir(file).to_string(), bases.get(file).map(|b| (*b).clone()));
+        }
     }
 
     /// NestJS `setGlobalPrefix` of the app that `sf` belongs to.
@@ -535,6 +561,11 @@ impl MountTable {
             }
         }
     }
+}
+
+pub fn is_next_config(file: &str) -> bool {
+    let name = file.rsplit('/').next().unwrap_or(file);
+    name.strip_prefix("next.config.").is_some_and(|ext| !ext.contains('.'))
 }
 
 fn is_under(file: &str, dir: &str) -> bool {

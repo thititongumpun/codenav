@@ -37,7 +37,25 @@ impl Decls {
 }
 
 pub fn mounts(ex: &Extractor) -> Mounts {
-    declarations(ex).mounts
+    let mut mounts = declarations(ex).mounts;
+    mounts.next_base = next_base(ex);
+    mounts
+}
+
+/// `basePath: "/harbor"` of a `next.config.js`
+fn next_base(ex: &Extractor) -> Option<(String, String)> {
+    if !crate::mounts::is_next_config(&ex.sf.display_path) {
+        return None;
+    }
+    re!(r"\bbasePath\s*([:=])\s*").captures_iter(&ex.lx.mask).find_map(|c| {
+        let at = c.get(0).unwrap();
+        let value = match &c[1] {
+            ":" => ex.args(at.end()).0.into_iter().next()?,
+            _ => ex.rhs(at.end()).trim().trim_end_matches(';').to_string(),
+        };
+        let (path, _) = ex.known_path(&value).filter(|(p, _)| p.starts_with('/'))?;
+        Some((path, format!("{}:{}", ex.sf.display_path, ex.lx.line_of(at.start()))))
+    })
 }
 
 pub fn extract(ex: &mut Extractor) {
@@ -134,11 +152,14 @@ fn file_routes(ex: &mut Extractor) {
         .split('/')
         .filter(|s| !s.is_empty() && !s.starts_with('(') && !s.starts_with('@'))
         .collect();
-    let route = format!("/{}", segments.join("/"));
+    let mut route = format!("/{}", segments.join("/"));
     let framework = if stem.ends_with("/+server") {
-        "SvelteKit file route"
+        "SvelteKit file route".to_string()
+    } else if let Some((base, site)) = ex.ix.mounts.next_base(ex.sf) {
+        route = join_route_paths(base, &route);
+        format!("{}{} ({})", crate::engine::NEXT_BASE, base, site)
     } else {
-        "Next.js file route"
+        "Next.js file route".to_string()
     };
 
     static RE_EXPORT: OnceLock<Regex> = OnceLock::new();
@@ -166,7 +187,9 @@ fn file_routes(ex: &mut Extractor) {
         );
         h.raw_anchor = route.clone();
         h.symbol = caps.get(1).or(caps.get(2)).map(|m| m.as_str().to_string());
-        h.via = Some(framework.to_string());
+        // `export { a as GET, b as POST }`
+        h.verbs = re!(r"\w+").find_iter(&caps[0]).flat_map(|w| verbs_of(w.as_str())).collect();
+        h.via = Some(framework.clone());
     }
 }
 
@@ -586,6 +609,7 @@ fn nest(ex: &mut Extractor, idx: usize, start: usize, prefixes: &mut Vec<String>
         }
         return;
     }
+    ex.verbs = verbs_of(&caps[1]);
     let snippet = ex.snippet(idx, close);
     let sym = find_next_method_name(&ex.lines, ex.lx.line_of(close), ex.sf.lang);
     for path in paths {
@@ -634,6 +658,7 @@ fn nest(ex: &mut Extractor, idx: usize, start: usize, prefixes: &mut Vec<String>
             }
         }
     }
+    ex.verbs.clear();
 }
 
 enum Side {
@@ -656,12 +681,18 @@ fn side_of(ex: &Extractor, receiver: &str, verb: &str, args: &[String]) -> Side 
     let url = args
         .first()
         .map_or("", |a| a.trim_start_matches(['"', '\'', '`']));
-    if name.ends_with("api") && has_handler {
+    let is_server_name = ["fastify", "express", "server", "router", "app"].iter().any(|s| name.contains(s))
+        || name == "instance" && ex.lx.code.contains("astify");
+    // `axiosInstance.post(url, filter)`
+    if name.contains("axios") {
+        return Side::Client;
+    }
+    if (name.ends_with("api") || name.ends_with("instance")) && has_handler {
         return Side::Server;
     }
     if matches!(
         name.as_str(),
-        "axios" | "api" | "client" | "http" | "httpclient" | "ky" | "got" | "superagent" | "needle"
+        "api" | "client" | "http" | "httpclient" | "ky" | "got" | "superagent" | "needle"
     ) {
         return Side::Client;
     }
@@ -671,8 +702,7 @@ fn side_of(ex: &Extractor, receiver: &str, verb: &str, args: &[String]) -> Side 
     // `request.post("/lamps", data)` through the project's own wrapper around axios or fetch
     let is_wrapper = match name.as_str() {
         "request" | "service" | "fetcher" => is_own_module(ex, receiver) || name == "request",
-        "instance" => !ex.lx.code.contains("astify"),
-        _ => false,
+        _ => name.ends_with("instance") && !is_server_name,
     };
     if is_wrapper && !has_handler && !url.contains("/:") {
         return Side::MaybeClient;
@@ -710,6 +740,13 @@ fn routes_and_clients(ex: &mut Extractor, idx: usize, start: usize, decls: &Decl
         };
         let (args, close) = ex.args(open);
         let Some(url) = args.first() else { continue };
+        ex.verbs = match verb {
+            "getJSON" => verbs_of("GET"),
+            "route" if !url.starts_with('{') => ex.chained_verbs(close + 1),
+            "route" => method_option(url).unwrap_or_default(),
+            "request" | "ajax" => method_option(url).unwrap_or_else(|| verbs_of("GET")),
+            _ => verbs_of(verb),
+        };
         let snippet = ex.snippet(idx, close);
         let dot = start + caps.get(2).unwrap().start() - 1;
         let receiver = match caps.get(1).map(|m| m.as_str()).or_else(|| ex.receiver_before(dot)) {
@@ -794,6 +831,7 @@ fn routes_and_clients(ex: &mut Extractor, idx: usize, start: usize, decls: &Decl
             _ => {}
         }
     }
+    ex.verbs.clear();
 }
 
 /// `fetch(url)`, `axios({ url })`, `ky(url)`, `useSWR(url, f)` ...
@@ -811,6 +849,11 @@ fn fetch_calls(ex: &mut Extractor, idx: usize, start: usize, clients: &[Client])
         };
         if let Some(url) = url {
             let snippet = ex.snippet(idx, close);
+            ex.verbs = match &caps[1] {
+                ".open" => verbs_of(&args[0]),
+                "sendBeacon" => verbs_of("POST"),
+                _ => verbs_of("GET"),
+            };
             ex.http_call_if_url(url, line, &snippet);
         }
     }
@@ -840,6 +883,15 @@ fn fetch_calls(ex: &mut Extractor, idx: usize, start: usize, clients: &[Client])
         };
         let snippet = ex.snippet(idx, close);
         let is_global_fetch = name == "fetch" && matches!(owner, None | Some("window" | "globalThis" | "self"));
+        // Without a method it is GET; a bare name may hold a whole `Request`
+        let is_get = (is_global_fetch || matches!(name, "$fetch" | "ofetch" | "axios" | "ky" | "got"))
+            && url.contains(['"', '\'', '`']);
+        let options = if arg.starts_with('{') { Some(arg) } else { args.get(1) };
+        ex.verbs = match options.and_then(|o| method_option(o)) {
+            Some(verbs) => verbs,
+            None if is_get => verbs_of("GET"),
+            None => Vec::new(),
+        };
         if is_global_fetch || url.contains(['/', '"', '\'', '`']) {
             let base = base_url(ex, clients, name, start);
             ex.http_call(&url, line, &snippet, base.as_deref());
@@ -847,6 +899,7 @@ fn fetch_calls(ex: &mut Extractor, idx: usize, start: usize, clients: &[Client])
             ex.http_call_if_url(&url, line, &snippet);
         }
     }
+    ex.verbs.clear();
 }
 
 // --- messaging, tables, env, DI ----------------------------------------------

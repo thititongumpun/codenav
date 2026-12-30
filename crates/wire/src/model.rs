@@ -9,6 +9,8 @@ pub enum Role {
     Call,
     Produce,
     Consume,
+    /// Creates or binds a queue; neither side of a topic.
+    Declare,
     TableDef,
     Query,
     Cdc,
@@ -24,6 +26,7 @@ impl Role {
             Role::Call => "CALL",
             Role::Produce => "PRODUCE",
             Role::Consume => "CONSUME",
+            Role::Declare => "DECLARE",
             Role::TableDef => "TABLE_DEF",
             Role::Query => "QUERY",
             Role::Cdc => "CDC",
@@ -135,6 +138,9 @@ pub struct Hit {
     /// `host[:port]` of a `CALL` whose URL is absolute once constants and config are resolved.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host: Option<String>,
+    /// `GET`, `POST` ... of a route; empty when any verb is possible or it is not known.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub verbs: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -148,6 +154,9 @@ pub struct UnresolvedHit {
     pub line: usize,
     pub reason: String,
     pub snippet: String,
+    /// See [`Hit::verbs`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub verbs: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -157,9 +166,16 @@ pub struct TraceResult {
     pub kind: Option<ContractKind>,
     pub hits: Vec<Hit>,
     pub unresolved: Vec<UnresolvedHit>,
+    /// Sites of the same path left out because they use another HTTP verb than the query.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub other_verbs: usize,
     /// Source files over the size limit, not read.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub skipped: Vec<String>,
+}
+
+fn is_zero(n: &usize) -> bool {
+    *n == 0
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -196,12 +212,18 @@ pub struct ContractSummary {
     /// The other side belongs to a third party, the OS/CI runtime, or a system catalog.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub external: bool,
+    /// Where the other side of an orphan may be, below a base URL that is only known at run time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hint: Option<String>,
     pub hits: Vec<Hit>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LsResult {
     pub contracts: Vec<ContractSummary>,
+    /// Settings such as `jobs.build.runs-on` that nothing in the roots reads; not in `contracts`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unread: Vec<ContractSummary>,
     pub unresolved: Vec<UnresolvedHit>,
     /// Source files over the size limit, not read.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

@@ -751,14 +751,11 @@ export async function emitTs(action: string) {
     let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
     assert!(!parsed["unresolved"].as_array().unwrap().is_empty());
 
-    // 2. Also overlaps when anchor has extra trailing segments or longer non-domain segment
+    // 2. A call that ends elsewhere is another route; a parameter still stands for any one segment
     let cancel_res = run_trace("/api/v1/orders/{id}/cancel", std::slice::from_ref(&ws.root));
     assert!(
-        cancel_res
-            .unresolved
-            .iter()
-            .any(|u| u.file == "web/client.ts" && u.partial_anchor.as_deref() == Some("/orders/*")),
-        "expected /orders/* overlap for /api/v1/orders/{{id}}/cancel, got: {:?}",
+        cancel_res.unresolved.is_empty(),
+        "/orders/* does not end like /api/v1/orders/{{id}}/cancel, got: {:?}",
         cancel_res.unresolved
     );
     let confirm_res = run_trace(
@@ -2106,10 +2103,13 @@ fn w1_env_orphans_are_reads_without_definition_and_unread_env_definitions() {
     assert_eq!(of("LAMP_UNREAD"), "ORPHAN");
     assert_eq!(of("LAMP_COMPOSE"), "ORPHAN");
     assert_eq!(of("LAMP_DOCKER"), "ORPHAN");
-    assert_eq!(of("logging.level"), "ok");
-    assert_eq!(of("tool.width"), "ok");
-    assert_eq!(of("services.a.image"), "ok");
-    assert_eq!(of("K.TOPIC_NAME"), "ok");
+    // Settings that nothing reads are no orphans, and are left out of the list
+    let unread: Vec<_> = ls(&ws, Env).unread.into_iter().map(|c| (c.anchor, c.orphan)).collect();
+    let paths = ["logging.level", "services.a.image", "tool.width"];
+    assert_eq!(unread, paths.map(|p| (p.to_string(), false)));
+    assert!(!got.iter().any(|(a, _)| paths.contains(&a.as_str())), "{:?}", got);
+    // A constant in code is no setting
+    assert!(!got.iter().any(|(a, _)| a == "K.TOPIC_NAME"), "{:?}", got);
 }
 
 #[test]
@@ -2514,6 +2514,7 @@ fn js_interpolation_never_reads_unrelated_yaml_keys() {
         &[
             "SERVE /api/*/count s.py:1",
             "CALL /api/*/count c.ts:1",
+            "CALL /api/kites c.ts:2",
             "CALL /v2/lamps d.ts:1",
         ],
     );
@@ -3170,9 +3171,9 @@ fn chained_routes_with_arrow_handlers_and_kotlin_client_with_unknown_base() {
         &[("s.ts", "const app = new Hono();\napp.get(\"/a\", (c) => c.json({ ok: 1 > 0 })).post(\"/b\", async (c) => c.text(\"\")).put(\"/c\", h);\n")],
         &["SERVE /a s.ts:2", "SERVE /b s.ts:2", "SERVE /c s.ts:2"],
     );
-    let open = unresolved(&[("C.kt", "suspend fun f(id: String) {\n    httpClient.get(\"$base/lamps/${id}\")\n    redisClient.get(\"$ns/lamps\")\n}\n")], Route);
-    assert_eq!(open.len(), 1, "{open:?}");
-    assert!(open[0].contains("/lamps/*"), "{open:?}");
+    let files = [("C.kt", "suspend fun f(id: String) {\n    httpClient.get(\"$base/lamps/${id}\")\n    redisClient.get(\"$ns/lamps\")\n}\n")];
+    check(Route, &files, &["CALL /lamps/* C.kt:2"]);
+    assert!(unresolved(&files, Route).is_empty());
 }
 
 #[test]

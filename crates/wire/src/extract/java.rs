@@ -85,8 +85,6 @@ fn annotation_values(args: &[String], names: &[&str]) -> Vec<String> {
     }
 }
 
-const BARE_VERBS: &[&str] = &["GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS"];
-
 pub fn extract(ex: &mut Extractor) {
     let items = items(ex);
     let texts: Vec<&str> = items.iter().map(|i| i.text).collect();
@@ -115,7 +113,7 @@ pub fn extract(ex: &mut Extractor) {
     only_base.sort();
     only_base.dedup();
     if only_base.len() > 1 {
-        only_base = vec![HOLE.to_string()]; // which one a variable of unknown origin has is not known
+        only_base = vec![SEVERAL_BASES.to_string()]; // which one a variable of unknown origin has is not known
     }
 
     let webflux_routes =
@@ -140,17 +138,18 @@ pub fn extract(ex: &mut Extractor) {
             if parens > 0 && matches!(name, "Path" | "Query") {
                 continue;
             }
+            let first = i - (0..i).rev().take(64).take_while(|&j| is_annotation(j)).count();
+            ex.verbs = match name {
+                "RequestMapping" | "HttpExchange" => named_arg(&args, "method").map_or(Vec::new(), verbs_of),
+                // JAX-RS: `@GET` stands beside `@Path`
+                "Path" => texts[first..next.min(texts.len())].iter().flat_map(|t| verbs_of(annotation_name(t))).collect(),
+                _ => verbs_of(name.trim_end_matches("Mapping").trim_end_matches("Exchange")),
+            };
             match name {
                 "Value" => {
-                    if let Some(caps) =
-                        re!(r#"^@[\w.:]*\(\s*(?:value\s*=\s*)?"\\?\$\{([^}]+)\}"#).captures(text)
-                    {
-                        let inner = caps[1].trim().to_string();
-                        let key = inner.split(':').next().unwrap_or("").trim().to_string();
-                        let h = ex.hit(Role::ConfigRead, ContractKind::Env, &key, line, text);
-                        h.raw_anchor = format!("${{{}}}", inner);
+                    if let Some(placeholder) = value_annotation(ex, text, line, text) {
                         pending_value = Some(
-                            match ex.ix.resolve_placeholder(&format!("${{{}}}", inner), &ex.sf.display_path) {
+                            match ex.ix.resolve_placeholder(&placeholder, &ex.sf.display_path) {
                                 Some((value, via)) => LocalVar::Exact {
                                     value,
                                     via: Some(via),
@@ -192,6 +191,22 @@ pub fn extract(ex: &mut Extractor) {
                             text,
                         ),
                         (None, _) => {}
+                    }
+                }
+                // Spring Data MongoDB; the one for Elasticsearch has `indexName`
+                "Document" => {
+                    let Some(name) = annotation_values(&args, &["collection", "value"]).into_iter().next() else {
+                        continue;
+                    };
+                    match ex.resolve(&name, false) {
+                        ResolvedExpr::Exact { value, .. } if !value.contains("#{") => {
+                            let table = normalize_table(&value);
+                            ex.hit(Role::TableDef, ContractKind::Table, &table, line, text).raw_anchor = value;
+                        }
+                        _ => {
+                            let reason = format!("unresolved collection name `{}`", name);
+                            ex.unresolved(Role::TableDef, ContractKind::Table, None, line, reason, text);
+                        }
                     }
                 }
                 "FeignClient" | "RegisterRestClient" | "HttpExchange" | "Client" => {
@@ -260,9 +275,8 @@ pub fn extract(ex: &mut Extractor) {
                 | "PatchExchange" => {
                     mapping(ex, &args, text, line, Role::Call, classes.last(), None);
                 }
-                verb if BARE_VERBS.contains(&verb) => {
+                verb if HTTP_VERBS.contains(&verb) => {
                     let class = classes.last();
-                    let first = i - (0..i).rev().take(64).take_while(|&j| is_annotation(j)).count();
                     let has_path = texts[first..next]
                         .iter()
                         .any(|t| annotation_name(t) == "Path");
@@ -314,7 +328,14 @@ pub fn extract(ex: &mut Extractor) {
             continue;
         }
 
+        ex.verbs.clear();
         let end = item.start + text.len();
+        // `Lamps(@Value("${lamp.size}") int size)`: an annotation that does not start its line
+        for m in re!(r"@(?:[\w.]+[.:])?Value\s*\(").find_iter(text) {
+            if !ex.lx.in_string(item.start + m.start()) {
+                value_annotation(ex, &text[m.start()..], line, text);
+            }
+        }
         for c in ex.lx.mask[item.start..end].bytes() {
             match c {
                 b'(' => parens += 1,
@@ -402,6 +423,17 @@ pub fn extract(ex: &mut Extractor) {
             classes.pop();
         }
     }
+}
+
+/// The setting read by the `@Value("${key:default}")` at the start of `annotation`; returns its placeholder.
+fn value_annotation(ex: &mut Extractor, annotation: &str, line: usize, snippet: &str) -> Option<String> {
+    let caps = re!(r#"^@[\w.:]*\s*\(\s*(?:value\s*=\s*)?"\\?\$\{([^}]+)\}"#).captures(annotation)?;
+    let inner = caps[1].trim();
+    let key = inner.split(':').next().unwrap_or("").trim();
+    let placeholder = format!("${{{}}}", inner);
+    let h = ex.hit(Role::ConfigRead, ContractKind::Env, key, line, snippet);
+    h.raw_anchor = placeholder.clone();
+    Some(placeholder)
 }
 
 /// Method-level route annotation, joined with the class prefix.
@@ -591,18 +623,21 @@ fn ktor_routes(ex: &mut Extractor, item: &Item, depth: usize, prefixes: &mut Vec
         }
     }
     // `route("/lamps") { get { ... } }`
-    if re!(r"^(?:get|post|put|delete|patch)(?:<[^{}()]*>)?\s*\{").is_match(text) && !prefixes.is_empty() {
+    let bare = re!(r"^(get|post|put|delete|patch)(?:<[^{}()]*>)?\s*\{").captures(text);
+    if let Some(caps) = bare.filter(|_| !prefixes.is_empty()) {
+        ex.verbs = verbs_of(&caps[1]);
         let prefix = prefixes.iter().fold(String::new(), |acc, (p, _)| join_prefix(&acc, p));
         ex.serve("\"\"", &[prefix.into()], line, text, None);
     }
     if let Some(caps) =
-        re!(r#"(\.?)\b(?:get|post|put|delete|patch)\s*\(\s*"([^"]+)"\s*\)"#).captures(text)
+        re!(r#"(\.?)\b(get|post|put|delete|patch)\s*\(\s*"([^"]+)"\s*\)"#).captures(text)
     {
         if caps[1].is_empty() {
             let prefix = prefixes
                 .iter()
                 .fold(String::new(), |acc, (p, _)| join_prefix(&acc, p));
-            let sub = &caps[2];
+            let sub = &caps[3];
+            ex.verbs = verbs_of(&caps[2]);
             if is_valid_server_route_arg(sub, !prefix.is_empty()) {
                 ex.serve(&format!("\"{}\"", sub), &[prefix.into()], line, text, None);
             }
@@ -682,6 +717,15 @@ fn statement(
             text,
         );
     }
+    // Spring AMQP: `new Queue(NAME, true)`, in Kotlin without `new`; `java.util.Queue` has no constructor
+    for m in re!(r"(?:\bnew|\breturn|=)\s+Queue\s*\(|\bQueueBuilder\s*\.\s*(?:durable|nonDurable)\s*\(").find_iter(text) {
+        let (args, _) = ex.args(start + m.end());
+        let Some(name) = args.first() else { continue };
+        let is_known = || matches!(ex.resolve(name, false), ResolvedExpr::Exact { .. });
+        if ex.lx.code.contains("springframework.amqp") || !ex.ix.declared_types.contains("Queue") && is_known() {
+            ex.topic(name, Role::Declare, line, text);
+        }
+    }
     for m in re!(r"(?i)\b\w*consumer\.subscribe\s*\(").find_iter(text) {
         let (args, _) = ex.args(start + m.end());
         let Some(arg) = args.first() else { continue };
@@ -702,6 +746,10 @@ fn statement(
         let Some(url) = args.first().filter(|a| uri_builder_sum(a).is_none()) else { continue };
         let dot = start + caps.get(1).unwrap().start() - 1;
         let recv = ex.receiver_before(dot).unwrap_or("").to_ascii_lowercase();
+        ex.verbs = match &caps[1] {
+            "exchange" => args.get(1).map_or(Vec::new(), |m| verbs_of(m)),
+            name => verbs_of(name.split("For").next().unwrap_or("")),
+        };
         if caps[1].contains("For") || recv.contains("resttemplate") {
             ex.http_call(url, line, text, None);
         } else if &caps[1] == "exchange" && is_absolute_url(url.trim_matches('"')) {
@@ -711,6 +759,11 @@ fn statement(
     for m in re!(r"\.uri\s*\(").find_iter(text) {
         let (args, _) = ex.args(start + m.end());
         let Some(url) = args.first() else { continue };
+        // WebClient: `client.get().uri("/lamps")`
+        let before = ex.lx.mask[..start + m.start()].trim_end();
+        let before = before.strip_suffix(')').map_or("", |b| b.trim_end());
+        let verb = before.strip_suffix('(').and_then(|b| b.rsplit(|c: char| !c.is_ascii_alphanumeric()).next());
+        ex.verbs = verb.map_or(Vec::new(), verbs_of);
         let base = ex
             .chain_base(start + m.start())
             .and_then(|(v, _)| bases.get(v))
@@ -731,6 +784,7 @@ fn statement(
             None => ex.http_call(url, line, text, base.map(|s| s.as_str())),
         }
     }
+    ex.verbs.clear();
     for m in re!(r"\bUriComponentsBuilder\b").find_iter(text) {
         let url = ex.rhs(start + m.start());
         // `fromUriString(redirect).build()` alone only parses a URL
@@ -743,6 +797,8 @@ fn statement(
     for m in re!(r"\bURI\.create\s*\(|\.url\s*\(|\bnew\s+(?:URL|Http(?:Get|Post|Put|Delete|Patch|Head))\s*\(").find_iter(text) {
         let (args, _) = ex.args(start + m.end());
         if let Some(url) = args.first() {
+            let name = m.as_str().trim_end_matches('(').trim_end();
+            ex.verbs = verbs_of(name.rsplit("Http").next().unwrap_or("")); // `new HttpGet(url)`
             ex.http_call_if_url(url, line, text);
         }
     }
@@ -757,6 +813,7 @@ fn statement(
             };
             let dot = start + caps.get(1).unwrap().start() - 1;
             let recv = ex.receiver_before(dot).unwrap_or("").to_ascii_lowercase();
+            ex.verbs = verbs_of(&caps[1]);
             if matches!(recv.as_str(), "client" | "httpclient" | "http") && url.contains('/') {
                 ex.http_call(url, line, text, None);
             } else if recv.ends_with("client") || recv.ends_with("http") {
@@ -768,10 +825,12 @@ fn statement(
         for m in re!(r"\b(?:GET|POST|PUT|DELETE|PATCH)\s*\(").find_iter(text) {
             let (args, _) = ex.args(start + m.end());
             if let Some(path) = args.first() {
+                ex.verbs = verbs_of(m.as_str().trim_end_matches('(').trim_end());
                 ex.serve(path, &[Prefix::default()], line, text, None);
             }
         }
     }
+    ex.verbs.clear();
 }
 
 fn producer_send(

@@ -854,6 +854,12 @@ impl<'a> Scanner<'a> {
                     }
                 }
             }
+            // Part of the schema, like `ALTER TABLE`: an index does not make a table a used one.
+            "INDEX" => {
+                if let Some(at) = self.indexed_table(i) {
+                    one(at, Role::TableDef, Use::Plain);
+                }
+            }
             "TRUNCATE"
                 if !self.op(i + 1, b'(')
                     && !self.is(i + 1, "PARTITION") // of the table in `ALTER TABLE`
@@ -863,6 +869,23 @@ impl<'a> Scanner<'a> {
             }
             _ => {}
         }
+    }
+
+    /// Token of the table in `CREATE [UNIQUE ..] INDEX [name] ON lamps (..)`, for the `INDEX` at `i`.
+    fn indexed_table(&self, i: usize) -> Option<usize> {
+        let mut v = i;
+        while v > 0 && !self.is(v, "CREATE") {
+            // a word of the kind of index: `UNIQUE`, `NONCLUSTERED`, `FULLTEXT`
+            if i - v > 4 || self.toks[v].kind != Kind::Word {
+                return None;
+            }
+            v -= 1;
+        }
+        let name = self.skip(i + 1, &["CONCURRENTLY", "IF", "NOT", "EXISTS"]);
+        let on = self.name(name).map_or(name, |(_, next)| next);
+        let table = self.skip(on + 1, &["ONLY"]);
+        let (_, next) = self.name(table).filter(|_| self.is(v, "CREATE") && self.is(on, "ON"))?;
+        (self.op(next, b'(') || self.is(next, "USING")).then_some(table)
     }
 
     /// Does a string literal hold SQL? Prose such as "select a file from disk" must fail.
@@ -1009,6 +1032,10 @@ impl<'a> Scanner<'a> {
                     .is_some_and(|f| f <= i + 2 && table_ends_well(f + 1) && !prose(f))
             }
             "CREATE" | "ALTER" | "DROP" | "TRUNCATE" => {
+                let is_index = |j: usize| self.is(j, "INDEX") && self.indexed_table(j).is_some();
+                if (i..i + 6).any(is_index) {
+                    return true;
+                }
                 let target = (i..i + 6).find(|&j| self.any(j, &["TABLE", "VIEW"]));
                 target.is_some_and(|t| {
                     !self.any(t + 1, ARTICLES)

@@ -2,13 +2,13 @@ use crate::extract::{extract_file, BUILT_IN_ENV};
 use crate::format::{is_secret, mask_secret_value};
 use crate::indirection::IndirectionIndex;
 use crate::model::{
-    ContractKind, ContractSummary, ExtractedAnchor, FromResult, Hit, LsResult, Role, TraceResult,
+    ContractKind, ContractSummary, ExtractedAnchor, FromResult, Hit, Lang, LsResult, Role, TraceResult,
     UnresolvedHit,
 };
 use crate::normalize::{
-    anchors_match, extract_prefilter_needles, normalize_query, normalize_route, normalize_table,
-    partial_route_matches, relaxed_config_key, routes_match, segment_matches, table_base_name,
-    tables_match,
+    anchors_match, extract_prefilter_needles, mentions_segment, normalize_query, normalize_route,
+    normalize_table, partial_route_matches, relaxed_config_key, routes_match, segment_matches,
+    split_http_verb, table_base_name, tables_match,
 };
 use crate::walker::{
     detect_lang, is_config_lang, read_text_file, walk_roots, NeedleMatcher, SourceFile,
@@ -53,6 +53,19 @@ pub fn trace_with_index_kind(
     files: &[SourceFile],
     indirection: &IndirectionIndex,
 ) -> TraceResult {
+    let verb = split_http_verb(query).0.map(str::to_ascii_uppercase);
+    let verbs: Vec<String> = verb.into_iter().collect();
+    trace_verbs(query, explicit_kind, &verbs, files, indirection)
+}
+
+/// Traces `query`; routes known to use none of `verbs` are left out and counted. No verbs: every route counts.
+fn trace_verbs(
+    query: &str,
+    explicit_kind: Option<ContractKind>,
+    verbs: &[String],
+    files: &[SourceFile],
+    indirection: &IndirectionIndex,
+) -> TraceResult {
     let trimmed = query.trim();
     if let Some(kind) = explicit_kind {
         let normalized = match kind {
@@ -66,17 +79,17 @@ pub fn trace_with_index_kind(
                 .to_string(),
             ContractKind::Topic | ContractKind::Di => trimmed.to_string(),
         };
-        return trace_single_pass(query, &normalized, Some(kind), files, indirection);
+        return trace_single_pass(query, &normalized, Some(kind), verbs, files, indirection);
     }
 
     let (normalized, inferred_kind) = normalize_query(query);
-    let res = trace_single_pass(query, &normalized, inferred_kind, files, indirection);
+    let res = trace_single_pass(query, &normalized, inferred_kind, verbs, files, indirection);
 
     // If auto-inferred `Env` for an ALL_CAPS identifier yields 0 hits, retry with `kind = None`
     // so ALL_CAPS topics/tables like `ORDER_EVENTS` or `USER_ACCOUNTS` still match!
     if inferred_kind == Some(ContractKind::Env) && !trimmed.starts_with("${") && res.hits.is_empty()
     {
-        let retry = trace_single_pass(query, trimmed, None, files, indirection);
+        let retry = trace_single_pass(query, trimmed, None, verbs, files, indirection);
         if !retry.hits.is_empty() || !retry.unresolved.is_empty() {
             return retry;
         }
@@ -89,6 +102,7 @@ fn trace_single_pass(
     query: &str,
     normalized: &str,
     query_kind: Option<ContractKind>,
+    verbs: &[String],
     files: &[SourceFile],
     indirection: &IndirectionIndex,
 ) -> TraceResult {
@@ -155,8 +169,8 @@ fn trace_single_pass(
                     || check_bound_prefixes && binds_key(&hit, &relaxed_query)
                 {
                     hits.push(hit);
-                } else if query_kind == Some(ContractKind::Route) && hit.role == Role::Serve {
-                    unresolved.extend(served_without_prefix(normalized, hit));
+                } else if query_kind == Some(ContractKind::Route) {
+                    unresolved.extend(other_prefix(normalized, hit));
                 }
             }
 
@@ -193,8 +207,23 @@ fn trace_single_pass(
         })
     };
 
-    if matched_hits.iter().any(|h| h.role == Role::Serve) {
-        matched_unresolved.retain(|u| !u.reason.starts_with(MOUNT_REASON));
+    let mut other_verbs = 0;
+    if !verbs.is_empty() {
+        dedup_and_sort_hits(&mut matched_hits);
+        let all = matched_hits.len();
+        matched_hits.retain(|h| verbs_agree(verbs, &h.verbs));
+        other_verbs = all - matched_hits.len();
+    }
+    let is_served = matched_hits.iter().any(|h| h.role == Role::Serve);
+    let has_open_base = matched_hits.iter().any(|h| run_time_base(h).is_some());
+    matched_unresolved.retain(|u| {
+        !(is_served && u.reason.starts_with(MOUNT_REASON)
+            || !(has_open_base && !is_served || matched_hits.is_empty()) && u.reason.starts_with(BASE_REASON))
+    });
+    if matched_hits.is_empty() {
+        for u in matched_unresolved.iter_mut().filter(|u| u.reason.starts_with(BASE_REASON)) {
+            u.reason = "the query is only the end of this path".to_string();
+        }
     }
 
     // Surface `[CONFIG_DEF]` entries whose *value* defines the traced anchor (e.g. YAML `app.topics.payment-settled: payments.settled.v1`)
@@ -227,6 +256,7 @@ fn trace_single_pass(
                     snippet: format!("{} = {}", entry.key, display_val),
                     via: Some(format!("defines {}", normalized)),
                     host: None,
+                    verbs: Vec::new(),
                 });
             }
         }
@@ -285,6 +315,7 @@ fn trace_single_pass(
                     snippet: format!("{} = \"{}\"", anchor, display_val),
                     via: Some(format!("defines {}", normalized)),
                     host: None,
+                    verbs: Vec::new(),
                 });
             }
         }
@@ -309,6 +340,11 @@ fn trace_single_pass(
 
     dedup_and_sort_hits(&mut matched_hits);
     dedup_and_sort_unresolved(&mut matched_unresolved);
+    if !verbs.is_empty() {
+        let all = matched_unresolved.len();
+        matched_unresolved.retain(|u| verbs_agree(verbs, &u.verbs));
+        other_verbs += all - matched_unresolved.len();
+    }
 
     TraceResult {
         query: query.to_string(),
@@ -316,6 +352,7 @@ fn trace_single_pass(
         kind: effective_kind,
         hits: matched_hits,
         unresolved: matched_unresolved,
+        other_verbs,
         skipped: Vec::new(),
     }
 }
@@ -328,7 +365,64 @@ fn binds_key(hit: &Hit, relaxed_key: &str) -> bool {
             .is_some_and(|rest| rest.starts_with('_'))
 }
 
+/// Could a site with the verbs `site` belong to a query for `wanted`? None listed: not known, or any.
+fn verbs_agree(wanted: &[String], site: &[String]) -> bool {
+    let is_wanted = |v: &String| wanted.contains(v) || v == "GET" && wanted.iter().any(|w| w == "HEAD");
+    wanted.is_empty() || site.is_empty() || site.iter().any(is_wanted)
+}
+
+/// Start of [`Hit::via`] of a Next.js file route below a `basePath`
+pub const NEXT_BASE: &str = "Next.js file route, basePath ";
 const MOUNT_REASON: &str = "no known mount prefix";
+const BASE_REASON: &str = "the caller's run-time base may hold";
+
+/// What is known of the base URL of a call below one that only exists at run time: "base `API_URL`".
+fn run_time_base(hit: &Hit) -> Option<&str> {
+    let via = hit.via.as_deref().filter(|_| hit.role == Role::Call)?;
+    let via = via.strip_prefix("format ").unwrap_or(via);
+    via.starts_with("base ").then_some(via)
+}
+
+/// A site that is not the queried route, but may be: one of the two may have a prefix that is not known.
+fn other_prefix(query: &str, hit: Hit) -> Option<UnresolvedHit> {
+    if let Some(site) = below_next_base(query, &hit) {
+        let reason = format!("served below basePath {}", site);
+        return Some(unresolved_from(hit, reason));
+    }
+    let reason = match (hit.role, run_time_base(&hit)) {
+        (Role::Call, Some(base)) if partial_route_matches(query, &hit.anchor) => {
+            format!("{}, which may hold the prefix", base)
+        }
+        // The other way round, for a query that is the path below such a base
+        (Role::Serve, _) if partial_route_matches(&hit.anchor, query) => {
+            format!("{} the prefix of this route", BASE_REASON)
+        }
+        (Role::Serve, _) => return served_without_prefix(query, hit),
+        _ => return None,
+    };
+    Some(unresolved_from(hit, reason))
+}
+
+/// The `basePath` and its site, when `query` is the path of this Next.js file route without it.
+fn below_next_base<'a>(query: &str, hit: &'a Hit) -> Option<&'a str> {
+    let site = hit.via.as_deref()?.strip_prefix(NEXT_BASE)?;
+    let path = hit.anchor.strip_prefix(site.split(' ').next()?)?;
+    routes_match(query, path).then_some(site)
+}
+
+fn unresolved_from(hit: Hit, reason: String) -> UnresolvedHit {
+    UnresolvedHit {
+        role_hint: hit.role,
+        kind: hit.kind,
+        partial_anchor: Some(hit.anchor),
+        lang: hit.lang,
+        file: hit.file,
+        line: hit.line,
+        reason,
+        snippet: hit.snippet,
+        verbs: hit.verbs,
+    }
+}
 
 /// A handler whose path is the tail of the query: its router is probably mounted in another file.
 /// Known mounts are already part of the path; this is the hint for the ones that could not be followed.
@@ -339,16 +433,8 @@ fn served_without_prefix(query: &str, hit: Hit) -> Option<UnresolvedHit> {
         return None;
     }
     let (prefix, tail) = segs.split_at(segs.len() - n);
-    routes_match(&format!("/{}", tail.join("/")), &hit.anchor).then(|| UnresolvedHit {
-        role_hint: Role::Serve,
-        kind: ContractKind::Route,
-        reason: format!("{} `/{}` for this handler", MOUNT_REASON, prefix.join("/")),
-        partial_anchor: Some(hit.anchor),
-        lang: hit.lang,
-        file: hit.file,
-        line: hit.line,
-        snippet: hit.snippet,
-    })
+    let reason = format!("{} `/{}` for this handler", MOUNT_REASON, prefix.join("/"));
+    routes_match(&format!("/{}", tail.join("/")), &hit.anchor).then(|| unresolved_from(hit, reason))
 }
 
 fn has_dynamic_topic_marker(content: &str) -> bool {
@@ -408,12 +494,7 @@ fn unresolved_matches_query(
             };
             match &unres.partial_anchor {
                 Some(part) => partial_route_matches(&q_route, part),
-                None => {
-                    // Check if snippet mentions a meaningful segment of the route
-                    let segs = crate::normalize::route_domain_segments(&q_route);
-                    let snip_lower = unres.snippet.to_ascii_lowercase();
-                    segs.iter().any(|seg| snip_lower.contains(seg.as_str()))
-                }
+                None => mentions_segment(&unres.snippet, &q_route),
             }
         }
         ContractKind::Topic => {
@@ -432,6 +513,9 @@ fn unresolved_matches_query(
                 }
                 if pattern.eq_ignore_ascii_case(query_norm) {
                     return true;
+                }
+                if pattern.contains('*') {
+                    return topic_pattern_matches(pattern, query_norm);
                 }
                 let pat_segs = topic_domain_segments(pattern);
                 let q_segs = topic_domain_segments(query_norm);
@@ -455,6 +539,21 @@ fn unresolved_matches_query(
         }
         _ => false,
     }
+}
+
+/// Can `*_lamp_ready` be `east_lamp_ready`? The unknown part at either end may be left out of the query.
+fn topic_pattern_matches(pattern: &str, query: &str) -> bool {
+    let outer = ['*', '.', '-', '_', '/', ':'];
+    let start = pattern.starts_with('*').then(|| pattern.trim_start_matches(outer));
+    let end = |p: &str| p.ends_with('*').then(|| p.trim_end_matches(outer).to_string());
+    let shorter = [start.map(str::to_string), end(pattern), start.and_then(end)];
+    let is_match = |p: &str| {
+        let parts: Vec<String> = p.split('*').map(regex::escape).collect();
+        !p.is_empty()
+            && compile_bounded_regex(&format!("(?i)^{}$", parts.join(".*")))
+                .is_some_and(|re| re.is_match(query))
+    };
+    is_match(pattern) || shorter.iter().flatten().any(|p| is_match(p))
 }
 
 /// `public.log_*` against `log_2024` or `public.log_2024`; the shorter name decides how many parts count.
@@ -529,7 +628,7 @@ pub fn run_from(file_and_line: &str, roots: &[PathBuf]) -> Result<FromResult, St
     let mut seen_anchors: HashSet<(ContractKind, String)> = HashSet::new();
     let mut traces = Vec::new();
 
-    for hit in picked {
+    for hit in &picked {
         // If pointing at a `[CONFIG_DEF]` whose value is a topic/route (e.g. `app.topics.payment-settled = payments.settled.v1`),
         // trace both the config key AND its value if the value looks like a contract identifier!
         let key = (hit.kind, hit.anchor.clone());
@@ -542,7 +641,10 @@ pub fn run_from(file_and_line: &str, roots: &[PathBuf]) -> Result<FromResult, St
                 via: hit.via.clone(),
                 line: (hit.line != target_line).then_some(hit.line),
             });
-            traces.push(trace_with_index(&hit.anchor, &files, &indirection));
+            let same = picked.iter().filter(|h| h.kind == hit.kind && h.anchor == hit.anchor);
+            let verbs: Vec<&[String]> = same.map(|h| h.verbs.as_slice()).collect();
+            let verbs = if verbs.contains(&&[][..]) { Vec::new() } else { verbs.concat() };
+            traces.push(trace_verbs(&hit.anchor, None, &verbs, &files, &indirection));
         }
 
         if hit.role == Role::ConfigDef {
@@ -602,22 +704,33 @@ fn resolve_target_path(file_part: &str, roots: &[PathBuf]) -> Result<PathBuf, St
 pub fn run_ls(kind_filter: Option<ContractKind>, roots: &[PathBuf]) -> LsResult {
     let (files, skipped) = walk_roots(roots);
     let indirection = IndirectionIndex::build(&files);
+    let wants_env = kind_filter.map_or(true, |k| k == ContractKind::Env);
+    let dotted_keys: HashSet<String> = indirection
+        .config_by_key
+        .keys()
+        .filter(|k| wants_env && k.contains('.'))
+        .map(|k| flat_key(k))
+        .collect();
 
-    let scan_chunk = |chunk: &[SourceFile]| -> (Vec<Hit>, Vec<UnresolvedHit>) {
+    let scan_chunk = |chunk: &[SourceFile]| {
         let mut hits = Vec::new();
         let mut unresolved = Vec::new();
+        let mut named = HashSet::new();
         for sf in chunk {
             let Some(content) = read_text_file(&sf.abs_path) else {
                 continue;
             };
+            if !dotted_keys.is_empty() && !is_config_lang(sf.lang) {
+                named.extend(dotted_names(&content).filter(|k| dotted_keys.contains(k)));
+            }
             let ext = extract_file(sf, &content, &indirection);
             hits.extend(ext.hits);
             unresolved.extend(ext.unresolved);
         }
-        (hits, unresolved)
+        (hits, unresolved, named)
     };
 
-    let (mut all_hits, mut all_unresolved) = if files.len() <= 32 {
+    let (mut all_hits, mut all_unresolved, named) = if files.len() <= 32 {
         scan_chunk(&files)
     } else {
         let threads = std::thread::available_parallelism()
@@ -631,19 +744,23 @@ pub fn run_ls(kind_filter: Option<ContractKind>, roots: &[PathBuf]) -> LsResult 
                 .collect();
             let mut hits = Vec::new();
             let mut unres = Vec::new();
+            let mut named = HashSet::new();
             for h in handles {
-                if let Ok((ch_hits, ch_unres)) = h.join() {
+                if let Ok((ch_hits, ch_unres, ch_named)) = h.join() {
                     hits.extend(ch_hits);
                     unres.extend(ch_unres);
+                    named.extend(ch_named);
                 }
             }
-            (hits, unres)
+            (hits, unres, named)
         })
     };
 
     dedup_and_sort_hits(&mut all_hits);
     dedup_and_sort_unresolved(&mut all_unresolved);
 
+    // `static final String TOPIC`: a trace shows where a value is defined, but the constant is no setting
+    all_hits.retain(|h| h.role != Role::ConfigDef || !matches!(h.lang, Lang::Java | Lang::Kotlin));
     if let Some(kf) = kind_filter {
         all_hits.retain(|h| h.kind == kf);
         all_unresolved.retain(|u| u.kind == kf);
@@ -664,6 +781,7 @@ pub fn run_ls(kind_filter: Option<ContractKind>, roots: &[PathBuf]) -> LsResult 
     let pairs = Pairs::new(&groups, &indirection);
 
     let mut contracts = Vec::new();
+    let mut unread = Vec::new();
     for ((kind, group_key), mut hits) in groups.iter().map(|(k, v)| (k, v.clone())) {
         // Choose best display anchor (prefer schema-qualified table or original casing)
         let display_anchor = choose_display_anchor(*kind, &hits);
@@ -679,22 +797,96 @@ pub fn run_ls(kind_filter: Option<ContractKind>, roots: &[PathBuf]) -> LsResult 
         let external = !paired && is_external(*kind, &hits, &indirection);
         dedup_and_sort_hits(&mut hits);
 
-        contracts.push(ContractSummary {
+        let is_unread = *kind == ContractKind::Env
+            && !named.contains(&flat_key(group_key))
+            && pairs.is_unread_path(group_key, &hits);
+        let list = if is_unread { &mut unread } else { &mut contracts };
+        list.push(ContractSummary {
             kind: *kind,
             anchor: display_anchor,
             roles,
             orphan: !paired && !external,
             external,
+            hint: None,
             hits,
         });
     }
+    add_hints(&mut contracts, &all_unresolved);
 
-    contracts.sort_by(|a, b| a.kind.cmp(&b.kind).then_with(|| a.anchor.cmp(&b.anchor)));
+    for list in [&mut contracts, &mut unread] {
+        list.sort_by(|a, b| a.kind.cmp(&b.kind).then_with(|| a.anchor.cmp(&b.anchor)));
+    }
 
     LsResult {
         contracts,
+        unread,
         unresolved: all_unresolved,
         skipped,
+    }
+}
+
+/// `app.dimAfter` and `app.dim-after` are one setting to Spring.
+fn flat_key(key: &str) -> String {
+    let kept = key.chars().filter(|c| !matches!(c, '.' | '-' | '_'));
+    kept.map(|c| c.to_ascii_uppercase()).collect()
+}
+
+/// Keys, as [`flat_key`] writes them, that code names in full: `"app.lamp.url"`, `${app.lamp.url:none}`.
+fn dotted_names(content: &str) -> impl Iterator<Item = String> + '_ {
+    static NAME: OnceLock<Regex> = OnceLock::new();
+    NAME.get_or_init(|| redact::re(r#"["'`{][A-Za-z_][A-Za-z0-9_-]*(?:\.[A-Za-z0-9_-]+)+["'`:}]"#))
+        .find_iter(content)
+        .map(|m| flat_key(&m.as_str()[1..m.len() - 1]))
+}
+
+/// Names the possible other side of each orphan route that ends like a call below an unknown base URL.
+fn add_hints(contracts: &mut [ContractSummary], unresolved: &[UnresolvedHit]) {
+    let last = |route: &str| route.rsplit('/').next().unwrap_or("").to_string();
+    // (path, last segment, site, in a test, index of the contract)
+    let mut calls: Vec<(String, String, String, bool, Option<usize>)> = Vec::new();
+    for (i, c) in contracts.iter().enumerate().filter(|(_, c)| c.kind == ContractKind::Route) {
+        let open: Vec<&Hit> = c.hits.iter().filter(|h| run_time_base(h).is_some()).collect();
+        if let Some(h) = open.iter().find(|h| !is_test_path(&h.file)).or(open.first()) {
+            let site = format!("{}:{}", h.file, h.line);
+            calls.push((c.anchor.clone(), last(&c.anchor), site, is_test_path(&h.file), Some(i)));
+        }
+    }
+    for u in unresolved.iter().filter(|u| u.kind == ContractKind::Route && u.role_hint == Role::Call) {
+        if let Some(path) = &u.partial_anchor {
+            let site = format!("{}:{}", u.file, u.line);
+            calls.push((path.clone(), last(path), site, is_test_path(&u.file), None));
+        }
+    }
+    for i in (0..contracts.len()).filter(|_| !calls.is_empty()) {
+        let c = &contracts[i];
+        let mut serves = c.hits.iter().filter(|h| h.role == Role::Serve).peekable();
+        if c.kind != ContractKind::Route || !c.orphan || serves.peek().is_none() {
+            continue;
+        }
+        let in_tests = serves.all(|h| is_test_path(&h.file));
+        let end = last(&c.anchor);
+        // `/orders/{id}` is hardly the call of `/metrics/orders/summary`
+        let is_param = |s: &str| s.starts_with('*');
+        let is_same = |call: &&(String, String, String, bool, Option<usize>)| {
+            (in_tests || !call.3)
+                && (end == "**" || is_param(&end) == is_param(&call.1))
+                && segment_matches(&end, &call.1)
+                && partial_route_matches(&c.anchor, &call.0)
+        };
+        let found: Vec<_> = calls.iter().filter(is_same).collect();
+        let Some(first) = found.first() else { continue };
+        let more = match found.len() {
+            1 => String::new(),
+            n => format!(" and {} more", n - 1),
+        };
+        let served = format!("maybe served as {}", c.anchor);
+        let hint = format!("maybe called at {}{}, below a run-time base", first.2, more);
+        for call in found.iter().filter_map(|call| call.4) {
+            if contracts[call].orphan && contracts[call].hint.is_none() {
+                contracts[call].hint = Some(served.clone());
+            }
+        }
+        contracts[i].hint = Some(hint);
     }
 }
 
@@ -911,6 +1103,24 @@ impl<'a> Pairs<'a> {
         p
     }
 
+    fn sets_env(&self, h: &Hit) -> bool {
+        let entries = self.indirection.config_by_key.get(&h.anchor);
+        entries
+            .into_iter()
+            .flatten()
+            .any(|e| e.sets_env && e.file == h.file && e.line == h.line)
+    }
+
+    fn is_bound(&self, key: &str) -> bool {
+        self.bindings.iter().any(|b| binds_key(b, key))
+    }
+
+    /// `jobs.build.runs-on`: the path of a setting, not a variable, and no hit reads it.
+    fn is_unread_path(&self, key: &str, hits: &[Hit]) -> bool {
+        let is_path = |h: &Hit| h.role == Role::ConfigDef && h.anchor.contains('.') && !self.sets_env(h);
+        hits.iter().all(is_path) && !self.is_bound(key)
+    }
+
     /// True when this repo owns both sides, or when a missing side is nothing to worry about.
     fn is_paired(&self, kind: ContractKind, key: &str, hits: &[Hit]) -> bool {
         match kind {
@@ -939,15 +1149,7 @@ impl<'a> Pairs<'a> {
                     hits.iter().partition(|h| h.role == Role::ConfigDef);
                 if reads.is_empty() {
                     // Unread settings are ordinary; an unread environment variable is suspicious.
-                    let sets_env = |h: &&Hit| {
-                        let entries = self.indirection.config_by_key.get(&h.anchor);
-                        entries
-                            .into_iter()
-                            .flatten()
-                            .any(|e| e.sets_env && e.file == h.file && e.line == h.line)
-                    };
-                    return !defs.iter().any(sets_env)
-                        || self.bindings.iter().any(|b| binds_key(b, key));
+                    return !defs.iter().any(|h| self.sets_env(h)) || self.is_bound(key);
                 }
                 // `LAMP_URL: ${LAMP_URL}` on one line defines nothing new
                 let pairs = defs
@@ -1027,6 +1229,11 @@ fn is_well_known_env(key: &str) -> bool {
         "COLUMNS",
         "LINES",
         "HOSTNAME",
+        "RANDOM",
+        "SECONDS",
+        "LINENO",
+        "OSTYPE",
+        "BASH_SOURCE",
         "EDITOR",
         "VISUAL",
         "PAGER",
@@ -1205,11 +1412,15 @@ fn dedup_and_sort_hits(hits: &mut Vec<Hit>) {
             .then_with(|| a.anchor.cmp(&b.anchor))
     });
     hits.dedup_by(|a, b| {
-        a.role == b.role
+        let same = a.role == b.role
             && a.kind == b.kind
             && a.anchor == b.anchor
             && a.file == b.file
-            && a.line == b.line
+            && a.line == b.line;
+        if same {
+            merge_verbs(&mut b.verbs, &a.verbs);
+        }
+        same
     });
 }
 
@@ -1221,9 +1432,22 @@ fn dedup_and_sort_unresolved(unresolved: &mut Vec<UnresolvedHit>) {
             .then_with(|| a.reason.cmp(&b.reason))
     });
     unresolved.dedup_by(|a, b| {
-        a.file == b.file
+        let same = a.file == b.file
             && a.line == b.line
             && a.role_hint == b.role_hint
-            && a.partial_anchor == b.partial_anchor
+            && a.partial_anchor == b.partial_anchor;
+        if same {
+            merge_verbs(&mut b.verbs, &a.verbs);
+        }
+        same
     });
+}
+
+/// Two sites become one row: it answers the verbs of both, or any when one of them may.
+fn merge_verbs(kept: &mut Vec<String>, other: &[String]) {
+    if other.is_empty() {
+        kept.clear();
+    } else if !kept.is_empty() {
+        kept.extend(other.iter().filter(|v| !kept.contains(v)).cloned().collect::<Vec<_>>());
+    }
 }

@@ -74,13 +74,14 @@ pub fn extract(ex: &mut Extractor) {
 
         // Actix / Rocket `#[get("/x")]`
         if let Some(caps) =
-            re!(r#"^#\[\s*(?:\w+::)*(?:get|post|put|delete|patch|head|options)\s*\(\s*("[^"]*")"#)
+            re!(r#"^#\[\s*(?:\w+::)*(get|post|put|delete|patch|head|options)\s*\(\s*("[^"]*")"#)
                 .captures(text)
         {
             let sym = find_next_method_name(&ex.lines, idx + 1, Lang::Rust);
             let handler = format!("{}{}", module_at(&modules, start), sym.as_deref().unwrap_or(""));
             let at = ex.prefixes(&handler, "");
-            ex.serve(&caps[1], &at, line, text, sym);
+            ex.verbs = verbs_of(&caps[1]);
+            ex.serve(&caps[2], &at, line, text, sym);
         }
         if text.contains('(') {
             // Axum / Actix routers
@@ -94,9 +95,13 @@ pub fn extract(ex: &mut Extractor) {
                 {
                     let snippet = ex.snippet(idx, close);
                     let at = prefixes(ex, start + whole.start());
+                    // `get(list).post(add)`
+                    let handler = ex.arg_spans(start + whole.end()).0.get(1).map(|s| s.0);
+                    ex.verbs = handler.map_or(Vec::new(), |at| ex.chained_verbs(at));
                     ex.serve(path, &at, line, &snippet, None);
                 }
             }
+            ex.verbs.clear();
             http_calls(ex, idx, start);
             // rdkafka
             for m in re!(r"\b(?:FutureRecord|BaseRecord)(?:::<[^()]*>)?::to\s*\(").find_iter(text) {
@@ -445,6 +450,7 @@ fn http_calls(ex: &mut Extractor, idx: usize, start: usize) {
         let (args, close) = ex.args(start + whole.end());
         let position = if caps.get(3).is_some_and(|m| m.as_str() == "request") { 1 } else { 0 };
         let Some(url) = args.get(position) else { continue };
+        ex.verbs = verbs_of(if position == 1 { &args[0] } else { caps.get(1).or(caps.get(3)).map_or("", |m| m.as_str()) });
         let snippet = ex.snippet(idx, close);
         if caps.get(1).is_some() {
             ex.http_call(url, line, &snippet, None);
@@ -461,4 +467,5 @@ fn http_calls(ex: &mut Extractor, idx: usize, start: usize) {
             ex.http_call_if_url(url, line, &snippet);
         }
     }
+    ex.verbs.clear();
 }

@@ -541,6 +541,8 @@ fn routes(ex: &mut Extractor, idx: usize, start: usize, facts: &Facts) -> Vec<us
             if let (Some(path), Some(router)) = (args.first(), ex.receiver(start + m.start())) {
                 let added = router_before(ex, start + m.start()).map_or(String::new(), |r| r.2);
                 let prefixes = then(prefixes_of(ex, router), &added);
+                let methods = re!(r"\.Methods\s*\(([^()]*)\)").captures(text);
+                ex.verbs = methods.map_or(Vec::new(), |c| verbs_of(&format!("[{}]", &c[1])));
                 ex.serve(path, &prefixes, idx + 1, text, None);
             }
         }
@@ -551,10 +553,16 @@ fn routes(ex: &mut Extractor, idx: usize, start: usize, facts: &Facts) -> Vec<us
     for caps in call.captures_iter(text) {
         let method = &caps[2];
         let at = caps.get(0).unwrap().start();
-        let (mut args, _) = ex.args(start + caps.get(0).unwrap().end());
+        let (mut args, close) = ex.args(start + caps.get(0).unwrap().end());
         // gin: `r.Handle(http.MethodGet, "/lamps", list)`
-        if method == "Handle" && args.len() > 2 {
-            args.remove(0);
+        ex.verbs = if method == "Handle" && args.len() > 2 {
+            verbs_of(&args.remove(0))
+        } else {
+            verbs_of(method)
+        };
+        // gorilla/mux: `r.HandleFunc("/lamps", list).Methods("GET")`
+        if let Some(c) = re!(r"^\)\s*\.\s*Methods\s*\(([^()]*)\)").captures(ex.lx.code.get(close..).unwrap_or("")) {
+            ex.verbs = verbs_of(&format!("[{}]", &c[1]));
         }
         // `r.With(auth).Get("/lamps", list)`
         let (receiver, name_at, added) = match caps.get(1) {
@@ -647,6 +655,7 @@ fn routes(ex: &mut Extractor, idx: usize, start: usize, facts: &Facts) -> Vec<us
             }
         }
     }
+    ex.verbs.clear();
     handled
 }
 
@@ -692,6 +701,7 @@ fn http_calls(ex: &mut Extractor, idx: usize, start: usize, handled: &[usize]) -
             continue;
         }
         let (args, _) = ex.args(start + whole.end());
+        ex.verbs = verbs_of(method.trim_end_matches("Form"));
         if method == "Do" {
             if !text.contains("http.NewRequest") {
                 for a in args
@@ -699,7 +709,7 @@ fn http_calls(ex: &mut Extractor, idx: usize, start: usize, handled: &[usize]) -
                     .filter(|a| is_url_literal(a) || is_url_concat(a))
                 {
                     called = true;
-                    ex.http_call_impl(a, line, text, None, true, false);
+                    ex.http_call(a, line, text, None);
                 }
             }
             continue;
@@ -717,7 +727,7 @@ fn http_calls(ex: &mut Extractor, idx: usize, start: usize, handled: &[usize]) -
             || url.starts_with("fmt.Sprintf(")
         {
             called = true;
-            ex.http_call_impl(url, line, text, None, true, false);
+            ex.http_call(url, line, text, None);
         }
     }
     for caps in re!(r"\bhttp\.NewRequest(WithContext)?\s*\(").captures_iter(text) {
@@ -725,9 +735,11 @@ fn http_calls(ex: &mut Extractor, idx: usize, start: usize, handled: &[usize]) -
         let position = if caps.get(1).is_some() { 2 } else { 1 };
         if let Some(url) = args.get(position) {
             called = true;
-            ex.http_call_impl(url, line, text, None, true, false);
+            ex.verbs = verbs_of(&args[position - 1]);
+            ex.http_call(url, line, text, None);
         }
     }
+    ex.verbs.clear();
     called
 }
 
@@ -755,7 +767,8 @@ fn sprintf_urls(ex: &mut Extractor, idx: usize, start: usize, assigned: Option<&
             continue;
         }
         let call = &ex.lx.code[start + m.start()..(close + 1).min(ex.lx.code.len())];
-        ex.http_call(call, line, text, None);
+        // The URL is only built here
+        ex.http_call_impl(call, line, text, None, false, false);
     }
 }
 

@@ -1,6 +1,7 @@
 //! Python
 
 use super::*;
+use crate::pyclients::PyClass;
 
 pub fn extract(ex: &mut Extractor) {
     let mounts = mounts(ex);
@@ -10,6 +11,10 @@ pub fn extract(ex: &mut Extractor) {
         re!(r"^@([\w.]+)\.(get|post|put|delete|patch|head|options|route|api_route|websocket)\s*\(");
     let mut parens = 0i32;
     let mut settings: Option<(usize, String)> = None; // (class indent, env prefix) inside `class X(BaseSettings)`
+    let uses = |names: &[&str]| names.iter().any(|n| ex.lx.code.contains(n));
+    let mut queues: Option<Queues> =
+        uses(&["queue_declare", "queue_bind", "declare_queue", "basic_get"]).then(HashMap::new);
+    let mut own = ex.ix.uses_py_clients(&ex.sf.display_path).then(OwnClass::default);
 
     for idx in 0..ex.lines.len() {
         let raw = ex.lines[idx];
@@ -38,10 +43,19 @@ pub fn extract(ex: &mut Extractor) {
                 let (params, _) = ex.args(at + m.end());
                 let names = param_names(&params.join(","), Lang::Python);
                 ex.vars.push(indent, names);
+                if own.is_some() {
+                    let typed: Vec<_> = params.iter().filter_map(|p| annotated_client(ex, p)).collect();
+                    for (name, class) in typed {
+                        ex.vars.declare(&name, LocalVar::PyClient(class));
+                    }
+                }
             } else if text.starts_with("class ") {
                 ex.vars.push(indent, Vec::new());
             } else {
                 open_block(ex, at, logical_line_end(ex, at, start + raw.len()), indent);
+            }
+            if let Some(own) = &mut own {
+                own.statement(ex, at, indent, logical_line_end(ex, at, start + raw.len()));
             }
             if let Some(caps) = re!(r"^([A-Za-z_]\w*)\s*(?::[^=]+)?=([^=].*)$").captures(text) {
                 // Take the whole right side when it spans lines inside brackets.
@@ -55,6 +69,9 @@ pub fn extract(ex: &mut Extractor) {
                 };
                 let rhs = ex.lx.code[eq..end.min(ex.lx.code.len())].to_string();
                 ex.bind(&caps[1], &rhs, true);
+                if let Some(class) = own.as_ref().and_then(|own| own.class_of(ex, &rhs)) {
+                    ex.vars.declare(&caps[1], LocalVar::PyClient(class));
+                }
             } else if let Some(caps) =
                 re!(r"^\(?\s*(\*?[A-Za-z_]\w*(?:\s*,\s*\*?[A-Za-z_]\w*)*)\s*,?\s*\)?\s*=([^=].*)$")
                     .captures(text)
@@ -92,12 +109,18 @@ pub fn extract(ex: &mut Extractor) {
             }
             // `[send(x) for x in xs]`: `x` is only bound in this statement; no indentation is deeper than its marker
             let statement = &ex.lx.mask[at..logical_line_end(ex, at, start + raw.len())];
-            let bound: Vec<String> = re!(r"[^\s:]\s+for\s+([\w\s,()]+?)\s+in\b")
-                .captures_iter(statement)
-                .flat_map(|c| param_names(&c[1], Lang::Python))
-                .collect();
+            let mut bound: Vec<String> = Vec::new();
+            let mut lists: Vec<(String, LocalVar)> = Vec::new();
+            for c in re!(r"[^\s:]\s+for\s+([\w\s,()]+?)\s+in\b").captures_iter(statement) {
+                let names = param_names(&c[1], Lang::Python);
+                lists.extend(loop_values(ex, &names, at + c.get(0).unwrap().end()));
+                bound.extend(names);
+            }
             if !bound.is_empty() {
                 ex.vars.push(usize::MAX, bound);
+                for (name, values) in lists {
+                    ex.vars.declare(&name, values);
+                }
             }
             if settings.as_ref().is_some_and(|(i, _)| indent <= *i) {
                 settings = None;
@@ -126,6 +149,15 @@ pub fn extract(ex: &mut Extractor) {
                 .or(named_arg(&args, "rule"))
                 .or(args.first().map(|a| a.as_str()));
             if let Some(path) = path.filter(|_| !matches!(object, "mock" | "mocker")) {
+                ex.verbs = match &caps[2] {
+                    // Bottle: `@route("/lamps", ["GET", "POST"])`
+                    "route" | "api_route" => match (methods_arg(&args), args.get(1)) {
+                        (None, Some(a)) if !re!(r"^\s*\w+\s*=[^=]").is_match(a) => verbs_of(a),
+                        (None, _) if !args.iter().any(|a| a.starts_with("**")) => verbs_of("GET"),
+                        (methods, _) => methods.unwrap_or_default(),
+                    },
+                    verb => verbs_of(verb),
+                };
                 let snippet = ex.snippet(idx, close);
                 let sym = find_next_method_name(&ex.lines, ex.lx.line_of(close), Lang::Python);
                 let router = mounts.receiver(object, at);
@@ -137,12 +169,17 @@ pub fn extract(ex: &mut Extractor) {
                     };
                     ex.serve(path, &[prefix], line, &shown, sym.clone());
                 }
+                ex.verbs.clear();
             }
         }
         if !text.starts_with('@') {
             route_tables(ex, idx, at, &mounts, &urls);
-            http_calls(ex, idx, at, &clients);
+            let known = own.as_ref().map_or(Vec::new(), |own| own.calls(ex, idx, at));
+            http_calls(ex, idx, at, &clients, &known);
             messaging(ex, idx, at);
+            if let Some(declared) = &mut queues {
+                queue_calls(ex, idx, at, declared);
+            }
         }
 
         if let Some(caps) = re!(r"^topics\s*=\s*\[([^\]]+)\]").captures(text) {
@@ -201,6 +238,11 @@ pub fn extract(ex: &mut Extractor) {
     }
 }
 
+/// `methods=["GET", "POST"]` of a route
+fn methods_arg(args: &[String]) -> Option<Vec<String>> {
+    named_arg(args, "methods").or(named_arg(args, "method")).map(verbs_of)
+}
+
 /// `text`, plus the next line when a call's first argument starts there.
 fn join_open_call<'a>(ex: &Extractor<'a>, idx: usize, text: &'a str) -> std::borrow::Cow<'a, str> {
     match ex.lines.get(idx + 1) {
@@ -226,19 +268,49 @@ fn class_schema(lines: &[&str], idx: usize) -> Option<String> {
 
 /// `if x:`, `for a, b in c:`, `with f() as g:`: what the block binds is visible after it, but not certain.
 fn open_block(ex: &mut Extractor, at: usize, end: usize, indent: usize) {
+    // The `:` after a bracket that closes on a later line
+    let end = ex.lx.mask[end..].find('\n').map_or(ex.lx.mask.len(), |p| end + p);
     let header = ex.lx.mask[at..end].trim_end();
     let keyword = re!(r"^(?:async\s+)?(?:if|elif|else|for|while|try|except|finally|with|match|case)\b");
     if !header.ends_with(':') || !keyword.is_match(header) {
         return;
     }
     let mut names = Vec::new();
+    let mut list = None;
     if let Some(c) = re!(r"^(?:async\s+)?for\s+([\w\s,()*]+?)\s+in\b").captures(header) {
         names = param_names(&c[1], Lang::Python);
+        list = loop_values(ex, &names, at + c[0].len());
     }
     for c in re!(r"\bas\s+\(?(\w+)").captures_iter(header) {
         names.push(c[1].to_string());
     }
     ex.vars.push_soft(indent, names);
+    if let Some((name, values)) = list {
+        ex.vars.declare(&name, values);
+    }
+}
+
+/// The one loop variable of `names` with the items of the literal list, tuple or set at `from`, right after `in`.
+fn loop_values(ex: &Extractor, names: &[String], from: usize) -> Option<(String, LocalVar)> {
+    let [name] = names else { return None };
+    let mask = &ex.lx.mask;
+    let open = from + mask[from..].len() - mask[from..].trim_start().len();
+    if !mask[open..].starts_with(['(', '[', '{']) {
+        return None;
+    }
+    let (items, close) = ex.args(open + 1);
+    // `in ("/a")` is a string, `in ("/a",) + more` has other items too
+    let is_tuple = items.len() > 1 || !mask[open..].starts_with('(') || mask[..close].trim_end().ends_with(',');
+    let after = mask.get(close + 1..)?.trim_start();
+    if !is_tuple || items.len() > 16 || !after.starts_with([':', ')', ']', '}']) && !after.starts_with("if ") {
+        return None;
+    }
+    let values: Vec<LocalVar> = items.iter().map(|item| ex.value_of("", item)).collect();
+    let values = match values.len() {
+        1 => LocalVar::OneOf(values),
+        _ => one_of(values),
+    };
+    Some((name.clone(), values))
 }
 
 /// End of the statement whose right side starts at `from`: the line's end, or the close of a bracket left open on it.
@@ -535,8 +607,12 @@ fn route_tables(ex: &mut Extractor, idx: usize, at: usize, mounts: &Mounts, urls
         let router = caps.get(1).map_or("", |r| r.as_str());
         let prefixes = ex.prefixes(&mounts.receiver(router, at), mounts.own(router));
         let snippet = ex.snippet(idx, close);
+        // `router.add_get("/x", h)`, `web.get("/x", h)`; what `Route("/x", h)` answers depends on `h`
+        let name = leaf(caps[0].trim_end_matches('(').trim_end()).trim_start_matches("add_");
+        ex.verbs = methods_arg(&args).unwrap_or_else(|| verbs_of(name));
         ex.serve(path, &prefixes, idx + 1, &snippet, None);
     }
+    ex.verbs.clear();
 }
 
 /// `^lamps/(?P<id>[0-9]+)/$` -> `lamps/*/`
@@ -564,7 +640,8 @@ fn regex_route(pattern: &str) -> String {
     out
 }
 
-fn http_calls(ex: &mut Extractor, idx: usize, at: usize, clients: &[Client]) {
+/// `known`: calls that are reported already, by the offset of their first argument
+fn http_calls(ex: &mut Extractor, idx: usize, at: usize, clients: &[Client], known: &[usize]) {
     let text = ex.lines[idx].trim();
     let line = idx + 1;
     // `Request("http://...", data=b)`; a later `urlopen(req)` is the same call
@@ -572,12 +649,14 @@ fn http_calls(ex: &mut Extractor, idx: usize, at: usize, clients: &[Client]) {
         let (args, close) = ex.args(at + m.end());
         if let Some(url) = named_arg(&args, "url").or(args.first().map(|a| a.as_str())) {
             let snippet = ex.snippet(idx, close);
+            ex.verbs = methods_arg(&args).unwrap_or_default();
             ex.http_call(url, line, &snippet, None);
         }
     }
     for caps in
         re!(r"\b([A-Za-z_][\w.]*)\.(get|post|put|delete|patch|head|request|stream|urlopen)\s*\(")
             .captures_iter(text)
+            .filter(|c| !known.contains(&(at + c.get(0).unwrap().end())))
     {
         let (args, close) = ex.args(at + caps.get(0).unwrap().end());
         let receiver = leaf(&caps[1]);
@@ -589,6 +668,11 @@ fn http_calls(ex: &mut Extractor, idx: usize, at: usize, clients: &[Client]) {
         };
         let Some(url) = named_arg(&args, "url").or(args.get(positional).map(|a| a.as_str())) else {
             continue;
+        };
+        ex.verbs = match (methods_arg(&args), positional) {
+            (Some(method), _) => method,
+            (None, 1) => verbs_of(&args[0]),
+            _ => verbs_of(&caps[2]),
         };
         let snippet = ex.snippet(idx, close);
         let base = client_base(clients, receiver, at);
@@ -609,6 +693,170 @@ fn http_calls(ex: &mut Extractor, idx: usize, at: usize, clients: &[Client]) {
             ex.http_call_if_url(url, line, &snippet);
         }
     }
+    ex.verbs.clear();
+}
+
+/// Class whose body is being read, in a file that may use a client class of the repo.
+#[derive(Default)]
+struct OwnClass {
+    /// `(indentation, name)`
+    class: Option<(usize, String)>,
+    /// `self.api` -> its class
+    attributes: HashMap<String, PyClass>,
+}
+
+/// `api: LampApi`, `api: Annotated[LampApi, Depends(make_api)]`
+fn annotated_client(ex: &Extractor, param: &str) -> Option<(String, PyClass)> {
+    let c = re!(r#"^\s*(\w+)\s*:\s*['"]?(?:(?:\w+\.)?(?:Optional|Annotated)\[\s*['"]?)?([\w.]+)"#).captures(param)?;
+    Some((c[1].to_string(), ex.ix.py_class(&ex.sf.display_path, &c[2])?))
+}
+
+impl OwnClass {
+    /// Follows `class X:`, `self.api = LampApi()`, `api: LampApi` and `with LampApi() as api:` at `at..end`.
+    fn statement(&mut self, ex: &mut Extractor, at: usize, indent: usize, end: usize) {
+        let text = &ex.lx.code[at..end];
+        if self.class.as_ref().is_some_and(|(i, _)| indent <= *i) {
+            *self = Self::default();
+        }
+        if let Some(c) = re!(r"^class\s+(\w+)").captures(text) {
+            self.class = Some((indent, c[1].to_string()));
+            self.attributes.clear();
+        } else if let Some(c) = re!(r"^self\.(\w+)\s*(?::[^=]+)?=([^=])").captures(text) {
+            match self.class_of(ex, &text[c.get(2).unwrap().start()..]) {
+                Some(class) => self.attributes.insert(c[1].to_string(), class),
+                None => self.attributes.remove(&c[1]),
+            };
+        } else if let Some(c) = re!(r"(?s)^(?:async\s+)?with\s+(.+)\s+as\s+(\w+)\s*:").captures(text) {
+            if let Some(class) = self.class_of(ex, &c[1]) {
+                ex.vars.declare(&c[2], LocalVar::PyClient(class));
+            }
+        } else if self.class.is_some() {
+            self.attributes.extend(annotated_client(ex, text)); // a dataclass field
+        }
+    }
+
+    /// The client class of an instance: `LampApi(url)`, `await make_api()`, `api`, `self.api`, `api or LampApi()`.
+    fn class_of(&self, ex: &Extractor, expr: &str) -> Option<PyClass> {
+        let expr = expr.trim();
+        let expr = expr.strip_prefix("await ").unwrap_or(expr);
+        if let Some(name) = expr.strip_prefix("self.").filter(|_| self.class.is_some()) {
+            return self.attributes.get(name).cloned();
+        }
+        if let Some(LocalVar::PyClient(class)) = ex.vars.get(expr) {
+            return Some(class.clone());
+        }
+        let c = re!(r"^(?:\w+\s+or\s+)?([\w.]+)\s*\(").captures(expr)?;
+        let args = &expr[c[0].len()..];
+        let is_whole = strip_outer_call_args(args).len() + 1 == args.len();
+        ex.ix.py_class(&ex.sf.display_path, &c[1]).filter(|_| is_whole)
+    }
+
+    /// Reports the requests made through client classes on one line; returns the offsets of their arguments.
+    fn calls(&self, ex: &mut Extractor, idx: usize, at: usize) -> Vec<usize> {
+        let text = ex.lines[idx].trim();
+        let mut found: Vec<(PyClass, String, usize)> = Vec::new();
+        for c in re!(r"\b((?:self\.)?[A-Za-z_]\w*|super\(\))\.(\w+)\s*\(").captures_iter(text) {
+            if text[..c.get(0).unwrap().start()].ends_with('.') {
+                continue;
+            }
+            let class = match (&c[1], &self.class) {
+                ("self" | "cls", Some((_, name))) => Some((ex.sf.display_path.clone(), name.clone())),
+                ("super()", Some((_, name))) => {
+                    let bases = ex.ix.py_bases(&(ex.sf.display_path.clone(), name.clone()));
+                    bases.into_iter().find(|base| ex.ix.py_method(base, &c[2]).is_some())
+                }
+                (object, _) => self.class_of(ex, object),
+            };
+            found.extend(class.map(|class| (class, c[2].to_string(), at + c.get(0).unwrap().end())));
+        }
+        // `make_api().get("/lamps")`
+        let chained = if text.contains(").") { text } else { "" };
+        for c in re!(r"\b([A-Za-z_][\w.]*)\s*\(").captures_iter(chained) {
+            let Some(class) = ex.ix.py_class(&ex.sf.display_path, &c[1]) else { continue };
+            let close = ex.arg_spans(at + c.get(0).unwrap().end()).1 + 1;
+            let method = re!(r"^\s*\.\s*(\w+)\s*\(").captures(ex.lx.code.get(close..).unwrap_or(""));
+            found.extend(method.map(|m| (class, m[1].to_string(), close + m[0].len())));
+        }
+        let ix = ex.ix;
+        found.retain(|(class, name, open)| {
+            let Some(method) = ix.py_method(class, name) else { return false };
+            let (args, close) = ex.args(*open);
+            let Some(url) = method.path_arg(&args) else { return false };
+            // The method that hands on its own path is a part of the client.
+            let name = url.split('.').next().unwrap_or(url);
+            let is_passed_on = text.contains("self.") && matches!(ex.vars.get(name), Some(LocalVar::Opaque));
+            // `base + "lamps"`: not how this class is called
+            let is_other = matches!(ex.resolve(url, true), ResolvedExpr::Exact { value, .. }
+                if !value.starts_with('/') && !is_absolute_url(&value) && !method.base.ends_with('/'));
+            if !is_passed_on && !is_other {
+                ex.verbs = method.verb_arg(&args).map_or(Vec::new(), verbs_of);
+                let snippet = ex.snippet(idx, close);
+                ex.http_call(url, idx + 1, &snippet, Some(&method.base));
+                ex.verbs.clear();
+            }
+            true
+        });
+        found.into_iter().map(|(_, _, open)| open).collect()
+    }
+}
+
+/// Queues declared by aio-pika, by variable: the end of its scope, and what was reported for the declaration.
+type Queues = HashMap<String, (usize, FileExtractions)>;
+
+/// `q = await channel.declare_queue(NAME)`, `q.consume(f)`, `ch.queue_declare(queue=NAME)`, `ch.basic_get(NAME)`
+fn queue_calls(ex: &mut Extractor, idx: usize, at: usize, queues: &mut Queues) {
+    let text = ex.lines[idx].trim();
+    let line = idx + 1;
+    let assigned = re!(r"^(self\.)?(\w+)\s*(?::[^=]+)?=\s*([^=\s].*)$").captures(text);
+    if let Some(c) = assigned.as_ref().filter(|c| &c[3] != "None") {
+        queues.remove(&c[2]);
+    }
+    for c in re!(r"\.(queue_declare|queue_bind|declare_queue|basic_get)\s*\(").captures_iter(text) {
+        let (args, _) = ex.args(at + c.get(0).unwrap().end());
+        let named = named_arg(&args, "queue").or(named_arg(&args, "name"));
+        let positional = args.first().map(|a| a.as_str()).filter(|a| !a.contains('='));
+        // without a name the broker makes one up, `declared.method.queue`
+        let is_name = |n: &&str| !matches!(*n, "\"\"" | "''" | "None") && !n.ends_with(".method.queue");
+        let Some(name) = named.or(positional).filter(is_name) else {
+            continue;
+        };
+        let role = if &c[1] == "basic_get" { Role::Consume } else { Role::Declare };
+        let (hits, unresolved) = (ex.out.hits.len(), ex.out.unresolved.len());
+        ex.topic(name, role, line, text);
+        if let Some(a) = assigned.as_ref().filter(|_| &c[1] == "declare_queue") {
+            let end = if a.get(1).is_some() { usize::MAX } else { function_end(ex, idx) };
+            let sites = FileExtractions {
+                hits: ex.out.hits[hits..].to_vec(),
+                unresolved: ex.out.unresolved[unresolved..].to_vec(),
+            };
+            queues.insert(a[2].to_string(), (end, sites));
+        }
+    }
+    if queues.is_empty() {
+        return;
+    }
+    for c in re!(r"\b(\w+)\.(?:consume|iterator)\s*\(").captures_iter(text) {
+        let Some((_, sites)) = queues.get(&c[1]).filter(|(end, _)| at < *end) else { continue };
+        for h in &sites.hits {
+            let snippet = clean_snippet(text);
+            ex.out.hits.push(Hit { role: Role::Consume, line, snippet, ..h.clone() });
+        }
+        for u in &sites.unresolved {
+            let snippet = clean_snippet(text);
+            ex.out.unresolved.push(UnresolvedHit { role_hint: Role::Consume, line, snippet, ..u.clone() });
+        }
+    }
+}
+
+/// End of the function around line `idx`; `usize::MAX` at module level.
+fn function_end(ex: &Extractor, idx: usize) -> usize {
+    let indent = |i: usize| ex.lines[i].len() - ex.lines[i].trim_start().len();
+    let is_def = |i: &usize| indent(*i) < indent(idx) && re!(r"^\s*(?:async\s+)?def\s").is_match(ex.lines[*i]);
+    let Some(def) = (0..idx).rev().find(is_def) else { return usize::MAX };
+    let is_out = |i: &usize| {
+        !ex.lines[*i].trim().is_empty() && indent(*i) <= indent(def) && !ex.lx.in_string(ex.lx.line_start(*i))
+    };
+    (idx + 1..ex.lines.len()).find(is_out).map_or(usize::MAX, |i| ex.lx.line_start(i))
 }
 
 fn messaging(ex: &mut Extractor, idx: usize, at: usize) {

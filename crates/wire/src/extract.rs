@@ -1,9 +1,9 @@
 use crate::expr::{
-    env_name, matching_brace, named_arg, param_names, parse_template, re, split_array_or_single,
-    split_commas, strip_outer_call_args, LocalVar, Piece, Scopes, Style,
+    env_name, matching_brace, named_arg, object_prop, param_names, parse_template, re,
+    split_array_or_single, split_commas, strip_outer_call_args, LocalVar, Piece, Scopes, Style,
 };
-use crate::format::mask_secret_value;
-use crate::indirection::{is_compose_path, IndirectionIndex};
+use crate::format::{is_secret, mask_secret_value};
+use crate::indirection::{is_block_scalar, is_compose_path, strip_yaml_comment, IndirectionIndex};
 use crate::lex::{Lexed, Lit};
 use crate::model::{ContractKind, Hit, Lang, Role, UnresolvedHit};
 use crate::mounts::{join_prefix, Mount, Mounts, Prefix};
@@ -35,6 +35,29 @@ pub struct FileExtractions {
 
 /// Start of `raw_anchor` for `import.meta.env.DEV` and `env!("OUT_DIR")`.
 pub const BUILT_IN_ENV: &str = "built-in ";
+
+const HTTP_VERBS: &[&str] = &["GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS"];
+
+/// `"get"`, `["GET", "POST"]`, `RequestMethod.PUT`, `http.MethodGet`; empty when some part of it is no known verb.
+fn verbs_of(expr: &str) -> Vec<String> {
+    let expr = expr.trim();
+    let tuple = expr.strip_prefix('(').and_then(|e| e.strip_suffix(')'));
+    let verbs = split_array_or_single(tuple.unwrap_or(expr)).into_iter().map(|item| {
+        let name = leaf(&item).trim_matches(['"', '\'', '`']);
+        let name = name.strip_prefix("Method").unwrap_or(name);
+        Some(name.to_ascii_uppercase()).filter(|v| HTTP_VERBS.contains(&v.as_str()))
+    });
+    verbs.collect::<Option<Vec<_>>>().unwrap_or_default()
+}
+
+/// `method` of the options `{ method: "POST" }` of a request; `None` when they do not name one.
+fn method_option(options: &str) -> Option<Vec<String>> {
+    match object_prop(options, "method").or_else(|| object_prop(options, "type")) {
+        Some(m) => Some(verbs_of(&m)),
+        None if options.starts_with('{') && !options.contains("...") => None,
+        None => Some(Vec::new()), // `fetch(url, options)`
+    }
+}
 
 enum ResolvedExpr {
     Exact {
@@ -207,7 +230,7 @@ pub(crate) fn mounts_of(sf: &SourceFile, content: &str, indirection: &Indirectio
 }
 
 /// Start of `s`, at most `max` bytes: enough for a snippet, however long the line is.
-fn head(s: &str, max: usize) -> &str {
+pub(crate) fn head(s: &str, max: usize) -> &str {
     let mut end = max.min(s.len());
     while !s.is_char_boundary(end) {
         end -= 1;
@@ -246,6 +269,7 @@ fn new_hit(
         snippet: clean_snippet(snippet),
         via: None,
         host: None,
+        verbs: Vec::new(),
     }
 }
 
@@ -268,6 +292,9 @@ struct Client {
     base: String,
 }
 
+/// Base of a client that is made more than once: its path is not simply below an unknown base.
+pub(crate) const SEVERAL_BASES: &str = "\u{1}\u{1}";
+
 /// Base URL of the client called `name` at `at`; `None` when the file has none of that name.
 fn client_base(clients: &[Client], name: &str, at: usize) -> Option<String> {
     let named = || clients.iter().filter(|c| c.name == name);
@@ -282,7 +309,7 @@ fn client_base(clients: &[Client], name: &str, at: usize) -> Option<String> {
     Some(if named().all(|c| c.base == first.base) {
         first.base.clone()
     } else {
-        HOLE.to_string()
+        SEVERAL_BASES.to_string()
     })
 }
 
@@ -304,6 +331,8 @@ struct Extractor<'a> {
     depth: Cell<usize>,
     /// The last answer of [`Extractor::chain_base`] and the `.` it was asked about.
     last_chain: Cell<Option<(usize, (&'a str, usize))>>,
+    /// HTTP verbs of the route site being read, for [`Hit::verbs`].
+    verbs: Vec<String>,
     out: FileExtractions,
 }
 
@@ -320,6 +349,7 @@ impl<'a> Extractor<'a> {
             reassigned: OnceCell::new(),
             depth: Cell::new(0),
             last_chain: Cell::new(None),
+            verbs: Vec::new(),
             out: FileExtractions::default(),
         }
     }
@@ -672,7 +702,9 @@ impl<'a> Extractor<'a> {
 
     /// Record `name = rhs` when the value is a string; otherwise the name becomes opaque.
     fn bind(&mut self, name: &str, rhs: &str, declares: bool) {
-        let value = self.value_of(name, rhs);
+        let mut values = Vec::new();
+        self.each_value(rhs, &mut |ex| values.push(ex.value_of(name, rhs)));
+        let value = one_of(values);
         if declares {
             self.vars.declare(name, value);
         } else {
@@ -712,6 +744,24 @@ impl<'a> Extractor<'a> {
             }
         }
         false
+    }
+
+    /// `.get(list).post(auth, add)` from `at` on; empty when another verb may be answered too.
+    fn chained_verbs(&self, mut at: usize) -> Vec<String> {
+        let mask = self.lx.mask.as_str();
+        let mut verbs = Vec::new();
+        while let Some(c) = re!(r"^\s*(\.?)\s*(?:\w+::)*(\w+)\s*(?:::<[^()]*>\s*)?\(").captures(mask.get(at..).unwrap_or("")) {
+            if c[1].is_empty() && mask[..at].ends_with(')') {
+                break; // the next statement
+            }
+            let found = verbs_of(c[2].trim_end_matches("_service"));
+            if found.is_empty() && !matches!(&c[2], "to" | "to_async" | "layer" | "route_layer" | "with_state" | "wrap") {
+                return found;
+            }
+            verbs.extend(found);
+            at = self.arg_spans(at + c[0].len()).1 + 1;
+        }
+        verbs
     }
 
     /// Hides outer names behind the parameters of `x => f(x)` and `(x) -> f(x)` on this line: they have no block.
@@ -768,7 +818,7 @@ impl<'a> Extractor<'a> {
             match self.resolve(rhs, false) {
                 ResolvedExpr::Exact { value, .. } if value.len() > MAX_VALUE => LocalVar::Opaque,
                 ResolvedExpr::Exact { value, via, .. } => LocalVar::Exact { value, via },
-                ResolvedExpr::Dynamic { .. } => match self.resolve(rhs, true) {
+                ResolvedExpr::Dynamic { partial_route: known, reason: why } => match self.resolve(rhs, true) {
                     ResolvedExpr::Exact { value, via, .. }
                         if value.starts_with('/') || is_absolute_url(&value) =>
                     {
@@ -780,6 +830,7 @@ impl<'a> Extractor<'a> {
                     } => LocalVar::DynamicRoute {
                         partial_route,
                         reason,
+                        topic: known.map(|k| (k, why)),
                     },
                     // `"lamps." + env`: known in part, whatever it is used for
                     _ => match parse_template(rhs, self.sf.lang) {
@@ -794,12 +845,45 @@ impl<'a> Extractor<'a> {
         } else {
             match self.reference(rhs) {
                 Some((value, via)) if rhs != name => LocalVar::Exact { value, via },
-                _ => LocalVar::Opaque,
+                _ => self
+                    .env_default(rhs)
+                    .map_or(LocalVar::Opaque, |(value, via)| LocalVar::Default { value, via }),
             }
         }
     }
 
     // --- expressions -------------------------------------------------------
+
+    /// Python `os.getenv("QUEUE", "lamps")`, `os.environ.get("QUEUE") or "lamps"`: the literal, unless it is a secret.
+    fn env_default(&self, expr: &str) -> Option<(String, String)> {
+        if self.sf.lang != Lang::Python || !expr.contains("env") {
+            return None;
+        }
+        let caps = re!(r#"^(?:os\.)?(?:environ\.get|getenv)\(\s*['"]?([\w.]+)['"]?\s*(?:,\s*['"]([^'"]*)['"]\s*)?,?\s*\)(?:\s*or\s+['"]([^'"]*)['"])?$"#).captures(expr)?;
+        let value = caps.get(2).or(caps.get(3)).map_or("", |m| m.as_str());
+        // several settings that differ: the default is not the likely one either
+        let is_set = self.ix.config_by_key.get(&caps[1]).is_some_and(|e| e.iter().any(|e| !e.value.is_empty()));
+        let is_secret = is_secret(&caps[1], value) || redact::is_secret_key(&caps[1]);
+        let is_name = !value.is_empty() && !is_set && !is_secret;
+        is_name.then(|| (value.to_string(), format!("env {} (default)", &caps[1])))
+    }
+
+    /// Runs `f` once, or once per value of a loop variable that `expr` mentions.
+    fn each_value(&mut self, expr: &str, f: &mut dyn FnMut(&mut Self)) {
+        self.each_value_within(expr, 2, f);
+    }
+
+    fn each_value_within(&mut self, expr: &str, depth: usize, f: &mut dyn FnMut(&mut Self)) {
+        let Some((name, values)) = self.vars.list_in(expr).filter(|_| depth > 0) else {
+            return f(self);
+        };
+        for value in values {
+            self.vars.push(usize::MAX, Vec::new());
+            self.vars.declare(&name, value);
+            self.each_value_within(expr, depth - 1, f);
+            self.vars.pop();
+        }
+    }
 
     /// Value of a plain reference: local variable, constant, or environment variable with a definition in the repo.
     fn reference(&self, expr: &str) -> Option<(String, Option<String>)> {
@@ -879,11 +963,14 @@ impl<'a> Extractor<'a> {
         if let Some(LocalVar::DynamicRoute {
             partial_route,
             reason,
+            topic,
         }) = self.vars.get(expr)
         {
-            if is_route {
+            let known = topic.as_ref().map(|(known, why)| (Some(known), why));
+            let known = if is_route { Some((partial_route.as_ref(), reason)) } else { known };
+            if let Some((partial, reason)) = known {
                 return ResolvedExpr::Dynamic {
-                    partial_route: partial_route.clone(),
+                    partial_route: partial.cloned(),
                     reason: format!("{} (via `{}`)", reason, expr),
                 };
             }
@@ -903,10 +990,23 @@ impl<'a> Extractor<'a> {
                 raw: expr.to_string(),
                 via,
             },
-            None => ResolvedExpr::Dynamic {
-                partial_route: None,
-                reason: format!("unresolved dynamic expression `{}`", clean_snippet(expr)),
-            },
+            None => {
+                let default = match self.vars.get(expr) {
+                    Some(LocalVar::Default { value, via }) => Some((value.clone(), via.clone())),
+                    _ => self.env_default(expr),
+                };
+                match default.filter(|_| !is_route) {
+                    Some((value, via)) => ResolvedExpr::Exact {
+                        value,
+                        raw: expr.to_string(),
+                        via: Some(via),
+                    },
+                    None => ResolvedExpr::Dynamic {
+                        partial_route: None,
+                        reason: format!("unresolved dynamic expression `{}`", clean_snippet(expr)),
+                    },
+                }
+            }
         }
     }
 
@@ -980,7 +1080,15 @@ impl<'a> Extractor<'a> {
                     after_value = false;
                     continue;
                 }
-                Piece::Expr(e) => self.reference_text(e),
+                Piece::Expr(e) => self.reference_text(e).or_else(|| match self.vars.get(strip_reference_noise(e)) {
+                    // `const api = `${BASE}/v1`; fetch(`${api}/lamps`)`
+                    Some(LocalVar::DynamicRoute { partial_route: Some(p), reason, .. })
+                        if is_route && i == 0 && has_whole_base(reason) =>
+                    {
+                        Some((format!("{}{}", HOLE, p), None))
+                    }
+                    _ => None,
+                }),
                 Piece::Placeholder(p) => self
                     .ix
                     .resolve_placeholder(&format!("${{{}}}", p), &self.sf.display_path)
@@ -1049,22 +1157,29 @@ impl<'a> Extractor<'a> {
                 via,
             };
         };
-        let suffix = text
+        let rest = &text[HOLE.len_utf8()..];
+        // `${scheme}://${host}/lamps`, `location.protocol + "//" + location.host + "/lamps"`: the path comes after the host
+        let has_host = |r: &&str| r.split('/').next().is_some_and(|host| host.contains([HOLE, '@']));
+        let authority = rest.strip_prefix("://").or(rest.strip_prefix("//").filter(has_host));
+        let path = authority.map_or(rest, |a| a.find('/').map_or("", |p| &a[p..]));
+        let suffix = path
             .find('/')
-            .map(|p| normalize_route(&fill_route_holes(&text[p..], style)))
+            .map(|p| normalize_route(&fill_route_holes(&path[p..], style)))
             .filter(|s| route_has_literal_segment(s));
-        let base_is_whole = text[HOLE.len_utf8()..].starts_with('/');
+        // `${base}/lamps`, but not `${x}lamps/new` or `${base}${path}/new`: the path has to start after the base
+        let base_is_whole = path.starts_with('/');
         let named = if lead.is_empty() {
             String::new()
         } else {
             format!(" (`{}`)", clean_snippet(&lead))
         };
         let reason = match style {
+            _ if !base_is_whole => format!("dynamic URL interpolation `{}`", raw),
             Style::Concat => format!("dynamic URL concatenation{}", named),
             Style::Format => {
                 if let Some(s) = suffix
                     .as_deref()
-                    .filter(|s| base_is_whole && is_qualified_api_route(s))
+                    .filter(|s| is_qualified_api_route(s))
                 {
                     let via = (!lead.is_empty()).then(|| format!("format base `{}`", lead));
                     return ResolvedExpr::Exact {
@@ -1075,8 +1190,7 @@ impl<'a> Extractor<'a> {
                 }
                 format!("dynamic format URL{}", named)
             }
-            Style::Literal if base_is_whole => format!("dynamic base URL interpolation{}", named),
-            Style::Literal => format!("dynamic URL interpolation `{}`", raw),
+            Style::Literal => format!("dynamic base URL interpolation{}", named),
         };
         ResolvedExpr::Dynamic {
             partial_route: suffix,
@@ -1094,9 +1208,11 @@ impl<'a> Extractor<'a> {
         line: usize,
         snippet: &str,
     ) -> &mut Hit {
-        self.out
-            .hits
-            .push(new_hit(self.sf, role, kind, anchor, line, snippet));
+        let mut hit = new_hit(self.sf, role, kind, anchor, line, snippet);
+        if kind == ContractKind::Route {
+            hit.verbs = self.verbs.clone();
+        }
+        self.out.hits.push(hit);
         self.out.hits.last_mut().unwrap()
     }
 
@@ -1118,6 +1234,10 @@ impl<'a> Extractor<'a> {
             line,
             reason,
             snippet: clean_snippet(snippet),
+            verbs: match kind {
+                ContractKind::Route => self.verbs.clone(),
+                _ => Vec::new(),
+            },
         });
     }
 
@@ -1178,6 +1298,9 @@ impl<'a> Extractor<'a> {
     ) {
         match self.resolve(expr, true) {
             ResolvedExpr::Exact { value, raw, via } => {
+                // Go 1.22: `mux.HandleFunc("GET /lamps", h)`
+                let in_path = split_http_verb(&value).0.filter(|_| self.verbs.is_empty());
+                self.verbs.extend(in_path.map(str::to_ascii_uppercase));
                 for prefix in prefixes {
                     if !is_valid_server_route_arg(&value, !prefix.path.is_empty()) {
                         continue;
@@ -1201,6 +1324,9 @@ impl<'a> Extractor<'a> {
                     h.symbol = symbol.clone();
                     h.via = join_vias(via.clone(), prefix.via());
                 }
+                if in_path.is_some() {
+                    self.verbs.clear();
+                }
             }
             ResolvedExpr::Dynamic {
                 partial_route,
@@ -1219,7 +1345,7 @@ impl<'a> Extractor<'a> {
     }
 
     fn http_call(&mut self, url_arg: &str, line: usize, snippet: &str, base: Option<&str>) {
-        self.http_call_impl(url_arg, line, snippet, base, false, false);
+        self.http_call_impl(url_arg, line, snippet, base, true, false);
     }
 
     /// For call shapes that are only sometimes HTTP: report nothing unless the URL is known.
@@ -1228,6 +1354,20 @@ impl<'a> Extractor<'a> {
     }
 
     fn http_call_impl(
+        &mut self,
+        url_arg: &str,
+        line: usize,
+        snippet: &str,
+        base: Option<&str>,
+        promote_dynamic_base: bool,
+        only_known: bool,
+    ) {
+        self.each_value(url_arg, &mut |ex| {
+            ex.http_call_one(url_arg, line, snippet, base, promote_dynamic_base, only_known);
+        });
+    }
+
+    fn http_call_one(
         &mut self,
         url_arg: &str,
         line: usize,
@@ -1250,6 +1390,14 @@ impl<'a> Extractor<'a> {
                     }
                     _ => value,
                 };
+                // `axios.create({ baseURL: import.meta.env.VITE_KITES })`: an unknown base, then a path
+                let below = full.trim_start_matches('/').strip_prefix(HOLE).filter(|p| p.starts_with('/') && !p.contains(HOLE));
+                if let Some(path) = below.map(normalize_route).filter(|p| route_has_literal_segment(p)) {
+                    let h = self.hit(Role::Call, ROUTE, &path, line, snippet);
+                    h.raw_anchor = raw;
+                    h.via = Some("base URL of the client, not a known string".to_string());
+                    return;
+                }
                 if self.unknown_prefix(Role::Call, &full, line, snippet) {
                     return;
                 }
@@ -1283,12 +1431,12 @@ impl<'a> Extractor<'a> {
                     return;
                 }
                 if let (true, Some(suffix)) = (
-                    promote_dynamic_base && reason.starts_with("dynamic URL concatenation"),
+                    promote_dynamic_base && has_whole_base(&reason),
                     &partial_route,
                 ) {
                     let h = self.hit(Role::Call, ROUTE, suffix, line, snippet);
                     h.raw_anchor = url_arg.to_string();
-                    h.via = reason.split('`').nth(1).map(|b| format!("base `{}`", b));
+                    h.via = Some(format!("base `{}`", reason.split('`').nth(1).unwrap_or("?")));
                     return;
                 }
                 self.unresolved(Role::Call, ROUTE, partial_route, line, reason, snippet);
@@ -1297,6 +1445,10 @@ impl<'a> Extractor<'a> {
     }
 
     fn topic(&mut self, arg: &str, role: Role, line: usize, snippet: &str) {
+        self.each_value(arg, &mut |ex| ex.topic_one(arg, role, line, snippet));
+    }
+
+    fn topic_one(&mut self, arg: &str, role: Role, line: usize, snippet: &str) {
         match self.resolve(arg, false) {
             ResolvedExpr::Exact { value, raw, via } => {
                 let h = self.hit(role, ContractKind::Topic, &value, line, snippet);
@@ -1438,6 +1590,15 @@ impl<'a> Extractor<'a> {
             in_hole = c == HOLE;
         }
         out
+    }
+}
+
+/// One value as it is, several as a [`LocalVar::OneOf`] when something is known of them.
+fn one_of(mut values: Vec<LocalVar>) -> LocalVar {
+    match values.len() {
+        1 => values.remove(0),
+        2..=64 if values.iter().any(|v| !matches!(v, LocalVar::Opaque)) => LocalVar::OneOf(values),
+        _ => LocalVar::Opaque,
     }
 }
 
@@ -1649,6 +1810,13 @@ fn join_vias(a: Option<String>, b: Option<String>) -> Option<String> {
         (Some(a), Some(b)) => Some(format!("{}, {}", a, b)),
         (a, b) => a.or(b),
     }
+}
+
+/// Does this reason of [`Extractor::resolve_text`] stand for `unknown base + "/a/path"`?
+fn has_whole_base(reason: &str) -> bool {
+    ["dynamic URL concatenation", "dynamic base URL", "dynamic format URL"]
+        .iter()
+        .any(|r| reason.starts_with(r))
 }
 
 /// `a.b.c` -> `c`
@@ -1921,6 +2089,7 @@ fn extract_json(sf: &SourceFile, content: &str, out: &mut FileExtractions) {
                         line,
                         reason: format!("regex table include `{}`", raw_tbl),
                         snippet,
+                        verbs: Vec::new(),
                     });
                     continue;
                 }
@@ -1972,6 +2141,7 @@ fn extract_json(sf: &SourceFile, content: &str, out: &mut FileExtractions) {
                 snippet: format!("topics: {}", t),
                 via: None,
                 host: None,
+                verbs: Vec::new(),
             });
         }
     }
@@ -1987,6 +2157,7 @@ fn extract_json(sf: &SourceFile, content: &str, out: &mut FileExtractions) {
             line,
             reason: format!("regex topic subscription `{}`", topics_regex),
             snippet: format!("topics.regex: {}", topics_regex),
+            verbs: Vec::new(),
         });
     }
 }
@@ -2034,6 +2205,7 @@ fn extract_sql(sf: &SourceFile, content: &str, out: &mut FileExtractions) {
                 line,
                 reason: "interpolated table name".to_string(),
                 snippet: clean_snippet(snippet),
+                verbs: Vec::new(),
             });
             continue;
         }
@@ -2130,6 +2302,23 @@ fn extract_config_file(sf: &SourceFile, content: &str, out: &mut FileExtractions
         }
     }
 
+    if sf.lang == Lang::Yaml && content.contains("run:") {
+        let defined: HashSet<&str> = entries.iter().map(|e| e.key.as_str()).collect();
+        let reads = script_reads(content, &defined);
+        // A secret in a script may be named on the line above
+        let mask = (!reads.is_empty()).then(|| redact::FileMask::new(&sf.display_path, content));
+        let lines: Vec<&str> = content.lines().collect();
+        let mut last = (usize::MAX, String::new()); // a line may have many reads
+        for (idx, key, raw) in reads {
+            if last.0 != idx {
+                last = (idx, mask.as_ref().map_or(String::new(), |m| m.line(idx, lines[idx])));
+            }
+            let mut h = new_hit(sf, Role::ConfigRead, ContractKind::Env, &key, idx + 1, &last.1);
+            h.raw_anchor = raw;
+            out.hits.push(h);
+        }
+    }
+
     for (line, snippet, text) in texts {
         for (key, raw) in placeholder_keys(&text) {
             let mut h = new_hit(
@@ -2144,6 +2333,70 @@ fn extract_config_file(sf: &SourceFile, content: &str, out: &mut FileExtractions
             out.hits.push(h);
         }
     }
+}
+
+/// Variables read by the scripts of workflow steps, `run: |` and `- run: x`: line index, key, raw form.
+/// A name that a script sets itself is not read from outside.
+fn script_reads(content: &str, defined: &HashSet<&str>) -> Vec<(usize, String, String)> {
+    let lines: Vec<&str> = content.lines().collect();
+    let mut scripts: Vec<Vec<(usize, &str)>> = Vec::new();
+    let mut next = 0;
+    while next < lines.len() {
+        let at = next;
+        next += 1;
+        let Some(caps) = re!(r"^( *(?:- +)*)run:\s+(.+)$").captures(lines[at]) else {
+            continue;
+        };
+        let lead = &caps[1];
+        let value = strip_yaml_comment(caps.get(2).unwrap().as_str()).trim();
+        if is_block_scalar(value) {
+            let is_inside = |l: &&&str| l.trim().is_empty() || l.len() - l.trim_start_matches(' ').len() > lead.len();
+            next += lines[next..].iter().take_while(is_inside).count();
+            scripts.push((at + 1..next).map(|i| (i, lines[i].trim())).collect());
+        } else if lead.contains('-') {
+            scripts.push(vec![(at, value)]);
+        }
+    }
+
+    // `echo "LAMP_TAG=1" >> $GITHUB_ENV` sets it for the steps that follow
+    let exported: HashSet<&str> = scripts
+        .iter()
+        .filter(|s| s.iter().any(|(_, l)| l.contains("GITHUB_ENV")))
+        .flatten()
+        .flat_map(|(_, l)| re!(r"\b([A-Za-z_]\w*)(?:=|<<)").captures_iter(l))
+        .map(|c| c.get(1).unwrap().as_str())
+        .collect();
+    let mut out = Vec::new();
+    for script in &scripts {
+        let mut own: HashSet<&str> = HashSet::new();
+        for (idx, l) in script.iter().filter(|(_, l)| !l.starts_with('#')) {
+            let expressions = placeholder_keys(l).into_iter().filter(|(_, raw)| raw.starts_with("${{"));
+            out.extend(expressions.map(|(key, raw)| (*idx, key, raw)));
+            for part in l.split([';', '&', '|']) {
+                // not `${env:X}` of PowerShell, not `${list[0]}`
+                for c in re!(r"\$\{([A-Za-z_]\w*)(?:\}|:[-=?+\d ]|[-=?+#%/^,@])").captures_iter(part) {
+                    let key = &c[1];
+                    // `\${X}`, and `$${X}` of a Makefile: plain text
+                    let is_escaped = part[..c.get(0).unwrap().start()].ends_with(['\\', '$']);
+                    if !is_escaped && !own.contains(key) && (!exported.contains(key) || defined.contains(key)) {
+                        out.push((*idx, key.to_string(), key.to_string()));
+                    }
+                }
+                let set = re!(
+                    r#"^[\s({!]*(?:[^\s()]+\)\s*)?(?:(?:export|local|readonly|declare|typeset|then|do|else|if|while|until|!)\s+(?:-\w+\s+)*)*(?:(?:\w+=\S*\s+)?(?:read|mapfile|readarray)\s+(?:-\w+\s+(?:"[^"]*"\s+|'[^']*'\s+)?)*([\w ]+)|for\s+(?:\(\(\s*)?(\w+)|([A-Za-z_]\w*)\+?=)"#
+                );
+                // `export A=1 B=2`
+                if re!(r"^[\s({!]*(?:export|local|readonly|declare|typeset)\s").is_match(part) {
+                    let names = re!(r"\s([A-Za-z_]\w*)=").captures_iter(part);
+                    own.extend(names.map(|c| c.get(1).unwrap().as_str()));
+                }
+                if let Some(c) = set.captures(part) {
+                    own.extend(c.iter().skip(1).flatten().flat_map(|m| m.as_str().split_whitespace()));
+                }
+            }
+        }
+    }
+    out
 }
 
 /// Keys read by `${KEY}`, `${KEY:-default}`, `${spring.key:default}` and `${{ secrets.KEY }}`, with their raw form.

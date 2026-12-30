@@ -385,7 +385,7 @@ class A {
 }
 "#,
         )],
-        &["CALL /api/x 4", "CALL /api/orders/* 5", "? /api/y 10", "? /api/z 11"],
+        &["CALL /api/x 4", "CALL /api/orders/* 5", "CALL /api/y 10", "CALL /api/z 11"],
     );
 }
 

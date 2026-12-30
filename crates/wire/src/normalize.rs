@@ -513,41 +513,44 @@ pub fn route_domain_segments(route: &str) -> Vec<String> {
         .collect()
 }
 
-/// Check if a partial unresolved route (like `/orders/*`) matches or overlaps the domain segments
-/// of a full route (like `/api/v1/orders/*` or `/api/v1/orders/*/cancel`).
+/// Does `full_route` end with a route whose start is not known: `/orders/*` in `/api/v1/orders/*`?
 pub fn partial_route_matches(full_route: &str, partial_route: &str) -> bool {
-    if routes_match(full_route, partial_route) {
-        return true;
-    }
-    let full_segs: Vec<&str> = full_route.split('/').filter(|s| !s.is_empty()).collect();
-    let part_segs: Vec<&str> = partial_route.split('/').filter(|s| !s.is_empty()).collect();
-    if part_segs.is_empty() {
+    // Most pairs differ in a word near the end: seen without a copy of either
+    let ends = full_route.rsplit('/').zip(partial_route.rsplit('/'));
+    let is_word = |s: &str| !s.is_empty() && !s.contains('*');
+    let mut ends = ends.take_while(|(f, p)| *f != "**" && *p != "**");
+    if ends.any(|(f, p)| is_word(f) && is_word(p) && !f.eq_ignore_ascii_case(p)) {
         return false;
     }
-    // Check if `part_segs` matches a suffix of `full_segs` with at least one literal non-generic match
-    if part_segs.len() <= full_segs.len() {
-        let offset = full_segs.len() - part_segs.len();
-        let all_compat = full_segs[offset..]
-            .iter()
-            .zip(part_segs.iter())
-            .all(|(fs, ps)| {
-                fs.eq_ignore_ascii_case(ps) || fs.starts_with('*') || ps.starts_with('*')
-            });
-        let has_domain_match = full_segs[offset..]
-            .iter()
-            .zip(part_segs.iter())
-            .any(|(fs, ps)| fs.eq_ignore_ascii_case(ps) && !is_generic_route_segment(ps));
-        if all_compat && has_domain_match {
-            return true;
+    let (full, partial) = (full_route.to_ascii_lowercase(), partial_route.to_ascii_lowercase());
+    let mut starts = full.match_indices('/');
+    starts.any(|(i, _)| routes_match(&full[i..], &partial))
+}
+
+/// Words of an identifier or a path segment, in lower case: `ordersUrl`, `ORDERS_URL`, `orders-url`.
+fn words(text: &str) -> Vec<String> {
+    let mut words = vec![String::new()];
+    let mut last = ' ';
+    for c in text.chars() {
+        if !c.is_alphanumeric() || c.is_uppercase() && last.is_lowercase() {
+            words.push(String::new());
         }
+        if c.is_alphanumeric() {
+            words.last_mut().unwrap().extend(c.to_lowercase());
+        }
+        last = c;
     }
-    // Otherwise check non-generic domain segment overlap (e.g. `/orders/*` overlaps `/api/v1/orders/*/cancel`)
-    let full_domain = route_domain_segments(full_route);
-    let part_domain = route_domain_segments(partial_route);
-    if full_domain.is_empty() || part_domain.is_empty() {
-        return false;
-    }
-    part_domain.iter().any(|pd| full_domain.contains(pd))
+    words.retain(|w| !w.is_empty());
+    words
+}
+
+/// Is a segment of `route` that says something written in `text` as whole words?
+pub fn mentions_segment(text: &str, route: &str) -> bool {
+    let text = words(text);
+    route_domain_segments(route).iter().any(|seg| {
+        let seg = words(seg);
+        !seg.is_empty() && text.windows(seg.len()).any(|w| w == seg)
+    })
 }
 
 /// Check whether two normalized table names match: the shorter one is a dotted suffix of the longer

@@ -7,5 +7,6 @@ pub mod lex;
 pub mod model;
 mod mounts;
 pub mod normalize;
+mod pyclients;
 pub mod sql;
 pub mod walker;

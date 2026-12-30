@@ -3,13 +3,14 @@ use crate::expr::{
     named_arg, parse_template, re, split_array_or_single, split_commas, strip_outer_call_args, Piece,
     Style, Template,
 };
-use crate::extract::{fill_route_holes, new_clients};
+use crate::extract::{fill_route_holes, new_clients, SEVERAL_BASES};
 use crate::format::{is_secret, mask_secret_value};
 use redact::{is_secret_key, MASK};
 use crate::lex::Lexed;
 use crate::model::Lang;
 use crate::mounts::{has_mounts, MountTable};
 use crate::normalize::relaxed_config_key;
+use crate::pyclients::PyClients;
 use crate::sql::HOLE;
 use crate::walker::{read_text_file, SourceFile};
 use regex::Regex;
@@ -77,6 +78,8 @@ pub struct IndirectionIndex {
     pending_tables: Vec<(String, String, Option<String>, String, Lang)>,
     /// JS/TS file -> HTTP clients it creates; the base URL is an expression until every file is read
     clients: HashMap<String, Vec<(String, String)>>,
+    /// Python classes that send requests
+    pub(crate) py: PyClients,
 }
 
 impl IndirectionIndex {
@@ -130,6 +133,7 @@ impl IndirectionIndex {
         idx.resolve_pending_consts();
         idx.resolve_tables();
         idx.resolve_clients();
+        idx.resolve_py_clients(files);
         let candidates = std::mem::take(&mut idx.mount_files);
         let receivers = std::mem::take(&mut idx.route_receivers);
         if !candidates.is_empty() || !receivers.is_empty() {
@@ -155,6 +159,7 @@ impl IndirectionIndex {
         self.pending_consts.extend(other.pending_consts);
         self.pending_tables.extend(other.pending_tables);
         self.clients.extend(other.clients);
+        self.py.merge(other.py);
     }
 
     fn index_clients(&mut self, sf: &SourceFile, content: &str) {
@@ -220,7 +225,7 @@ impl IndirectionIndex {
             Some(if bases.iter().all(|b| *b == first) {
                 first.clone()
             } else {
-                HOLE.to_string()
+                SEVERAL_BASES.to_string()
             })
         };
         if name == "axios" {
@@ -289,7 +294,7 @@ impl IndirectionIndex {
     }
 
     /// The text of `pieces`, with a `HOLE` for each unknown one, and whether all are known.
-    fn text_of(
+    pub(crate) fn text_of(
         &self,
         pieces: &[Piece],
         file: &str,
@@ -352,9 +357,11 @@ impl IndirectionIndex {
                 self.index_js_objects(sf, content);
                 self.index_clients(sf, content);
             }
-            Lang::Java | Lang::Kotlin | Lang::Python | Lang::Go | Lang::Rust => {
-                self.index_consts(sf, content)
+            Lang::Python => {
+                self.index_consts(sf, content);
+                self.py.index_file(&sf.display_path, content);
             }
+            Lang::Java | Lang::Kotlin | Lang::Go | Lang::Rust => self.index_consts(sf, content),
             Lang::Sql | Lang::Json => {}
         }
     }
@@ -1077,9 +1084,10 @@ impl IndirectionIndex {
                 match split_yaml_kv(item) {
                     Some(("env", v)) if v.trim().is_empty() => (item, indent + 2),
                     _ => {
-                        let opens_scalar =
-                            split_yaml_kv(item).is_some_and(|(_, v)| is_block_scalar(v.trim()));
-                        scalar = opens_scalar.then_some(indent);
+                        let opens_scalar = split_yaml_kv(item)
+                            .is_some_and(|(_, v)| is_block_scalar(strip_yaml_comment(v).trim()));
+                        // The keys beside `- run: |` stand deeper than its dash
+                        scalar = opens_scalar.then(|| column(raw_line));
                         continue;
                     }
                 }
@@ -1556,7 +1564,7 @@ fn kind_of(line: &str) -> Option<&str> {
 }
 
 /// `|`, `>`, `|-`, `>+`, `|2`
-fn is_block_scalar(value: &str) -> bool {
+pub(crate) fn is_block_scalar(value: &str) -> bool {
     re!(r"^[|>][+\-\d]*$").is_match(value)
 }
 
@@ -1582,7 +1590,7 @@ fn split_yaml_kv(trimmed: &str) -> Option<(&str, &str)> {
 }
 
 /// Strip an unquoted trailing `# comment` from a YAML/env/TOML value.
-fn strip_yaml_comment(val: &str) -> &str {
+pub(crate) fn strip_yaml_comment(val: &str) -> &str {
     let mut in_single = false;
     let mut in_double = false;
     let bytes = val.as_bytes();
