@@ -18,6 +18,7 @@ use regex::{Regex, RegexBuilder};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::OnceLock;
 
 /// Stage 1 + Stage 2: Trace a contract anchor across all roots.
@@ -96,6 +97,33 @@ fn trace_verbs(
     }
 
     res
+}
+
+/// What `scan` returns for each small group of files, in the order of `files`. Threads take the next group when they
+/// are done with one: a few big files do not hold up the rest.
+fn scan_groups<T: Send>(files: &[SourceFile], scan: impl Fn(&[SourceFile]) -> T + Sync) -> Vec<T> {
+    const GROUP: usize = 4;
+    if files.len() <= 32 {
+        return vec![scan(files)];
+    }
+    let threads = std::thread::available_parallelism().map_or(4, |n| n.get().min(8));
+    let next = AtomicUsize::new(0);
+    let work = || {
+        let mut done = Vec::new();
+        loop {
+            let n = next.fetch_add(1, Ordering::Relaxed);
+            match files.chunks(GROUP).nth(n) {
+                Some(group) => done.push((n, scan(group))),
+                None => return done,
+            }
+        }
+    };
+    let mut done: Vec<(usize, T)> = std::thread::scope(|s| {
+        let handles: Vec<_> = (0..threads).map(|_| s.spawn(work)).collect();
+        handles.into_iter().flat_map(|h| h.join().unwrap_or_default()).collect()
+    });
+    done.sort_unstable_by_key(|(n, _)| *n);
+    done.into_iter().map(|(_, found)| found).collect()
 }
 
 fn trace_single_pass(
@@ -183,29 +211,11 @@ fn trace_single_pass(
         (hits, unresolved)
     };
 
-    let (mut matched_hits, mut matched_unresolved) = if files.len() <= 32 {
-        scan_chunk(files)
-    } else {
-        let threads = std::thread::available_parallelism()
-            .map(|n| n.get().min(8))
-            .unwrap_or(4);
-        let chunk_size = files.len().div_ceil(threads);
-        std::thread::scope(|s| {
-            let handles: Vec<_> = files
-                .chunks(chunk_size)
-                .map(|chunk| s.spawn(move || scan_chunk(chunk)))
-                .collect();
-            let mut all_hits = Vec::new();
-            let mut all_unres = Vec::new();
-            for h in handles {
-                if let Ok((hits, unres)) = h.join() {
-                    all_hits.extend(hits);
-                    all_unres.extend(unres);
-                }
-            }
-            (all_hits, all_unres)
-        })
-    };
+    let (mut matched_hits, mut matched_unresolved) = (Vec::new(), Vec::new());
+    for (hits, unres) in scan_groups(files, scan_chunk) {
+        matched_hits.extend(hits);
+        matched_unresolved.extend(unres);
+    }
 
     let mut other_verbs = 0;
     if !verbs.is_empty() {
@@ -730,31 +740,12 @@ pub fn run_ls(kind_filter: Option<ContractKind>, roots: &[PathBuf]) -> LsResult 
         (hits, unresolved, named)
     };
 
-    let (mut all_hits, mut all_unresolved, named) = if files.len() <= 32 {
-        scan_chunk(&files)
-    } else {
-        let threads = std::thread::available_parallelism()
-            .map(|n| n.get().min(8))
-            .unwrap_or(4);
-        let chunk_size = files.len().div_ceil(threads);
-        std::thread::scope(|s| {
-            let handles: Vec<_> = files
-                .chunks(chunk_size)
-                .map(|chunk| s.spawn(move || scan_chunk(chunk)))
-                .collect();
-            let mut hits = Vec::new();
-            let mut unres = Vec::new();
-            let mut named = HashSet::new();
-            for h in handles {
-                if let Ok((ch_hits, ch_unres, ch_named)) = h.join() {
-                    hits.extend(ch_hits);
-                    unres.extend(ch_unres);
-                    named.extend(ch_named);
-                }
-            }
-            (hits, unres, named)
-        })
-    };
+    let (mut all_hits, mut all_unresolved, mut named) = (Vec::new(), Vec::new(), HashSet::new());
+    for (hits, unres, names) in scan_groups(&files, scan_chunk) {
+        all_hits.extend(hits);
+        all_unresolved.extend(unres);
+        named.extend(names);
+    }
 
     dedup_and_sort_hits(&mut all_hits);
     dedup_and_sort_unresolved(&mut all_unresolved);
@@ -1449,5 +1440,24 @@ fn merge_verbs(kept: &mut Vec<String>, other: &[String]) {
         kept.clear();
     } else if !kept.is_empty() {
         kept.extend(other.iter().filter(|v| !kept.contains(v)).cloned().collect::<Vec<_>>());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn groups_come_back_in_file_order() {
+        for n in [0, 1, 32, 33, 131] {
+            let file = |i: usize| SourceFile {
+                abs_path: PathBuf::new(),
+                display_path: i.to_string(),
+                lang: Lang::Go,
+            };
+            let files: Vec<SourceFile> = (0..n).map(file).collect();
+            let names = |group: &[SourceFile]| group.iter().map(|f| f.display_path.clone()).collect::<Vec<_>>();
+            assert_eq!(scan_groups(&files, names).concat(), names(&files));
+        }
     }
 }
