@@ -848,6 +848,7 @@ fn add_hints(contracts: &mut [ContractSummary], unresolved: &[UnresolvedHit]) {
             calls.push((path.clone(), last(path), site, is_test_path(&u.file), None));
         }
     }
+    let near = CallIndex::new(calls.iter().map(|c| c.0.as_str()));
     for i in (0..contracts.len()).filter(|_| !calls.is_empty()) {
         let c = &contracts[i];
         let mut serves = c.hits.iter().filter(|h| h.role == Role::Serve).peekable();
@@ -864,7 +865,7 @@ fn add_hints(contracts: &mut [ContractSummary], unresolved: &[UnresolvedHit]) {
                 && segment_matches(&end, &call.1)
                 && partial_route_matches(&c.anchor, &call.0)
         };
-        let found: Vec<_> = calls.iter().filter(is_same).collect();
+        let found: Vec<_> = near.candidates(&c.anchor).into_iter().map(|i| &calls[i]).filter(is_same).collect();
         let Some(first) = found.first() else { continue };
         let more = match found.len() {
             1 => String::new(),
@@ -878,6 +879,35 @@ fn add_hints(contracts: &mut [ContractSummary], unresolved: &[UnresolvedHit]) {
             }
         }
         contracts[i].hint = Some(hint);
+    }
+}
+
+/// Paths by their segments from the end, for [`partial_route_matches`].
+struct CallIndex(RouteIndex, usize);
+
+impl CallIndex {
+    fn segments(route: &str) -> Vec<String> {
+        let route = route.to_ascii_lowercase();
+        route.rsplit('/').filter(|s| !s.is_empty()).map(str::to_string).collect()
+    }
+
+    fn new<'a>(paths: impl Iterator<Item = &'a str>) -> Self {
+        let paths: Vec<Vec<String>> = paths.map(Self::segments).collect();
+        let index = RouteIndex::new(&paths.iter().map(|p| p.as_slice()).collect::<Vec<_>>());
+        CallIndex(index, paths.len())
+    }
+
+    /// The paths, in order, that may match some end of `route`: all that do, and some that do not.
+    fn candidates(&self, route: &str) -> Vec<usize> {
+        let own = Self::segments(route);
+        if own.iter().any(|s| s == "**") {
+            // shortcut: a catch-all server is compared with every call; index the first segments too when a repo has thousands
+            return (0..self.1).collect();
+        }
+        let mut out: Vec<usize> = (0..=own.len()).flat_map(|n| self.0.candidates(&own[..n])).collect();
+        out.sort_unstable();
+        out.dedup();
+        out
     }
 }
 
@@ -1459,5 +1489,30 @@ mod tests {
             let names = |group: &[SourceFile]| group.iter().map(|f| f.display_path.clone()).collect::<Vec<_>>();
             assert_eq!(scan_groups(&files, names).concat(), names(&files));
         }
+    }
+
+    #[test]
+    fn a_call_index_leaves_out_no_match() {
+        // every path of up to three of these, as a server and as a call
+        let words = ["*", "**", "v*", "v1", "Lamps", "lamps", "list"];
+        let mut routes = vec![String::new()];
+        for _ in 0..3 {
+            let longer = |r: &String| words.iter().map(|w| format!("{r}/{w}")).collect::<Vec<_>>();
+            routes.extend(routes.clone().iter().flat_map(longer));
+        }
+        routes.sort();
+        routes.dedup();
+        let index = CallIndex::new(routes.iter().map(|r| r.as_str()));
+        let mut skipped = 0;
+        for route in routes.iter().chain(&["/a//b/lamps/*/list/".to_string(), "x/lamps".to_string()]) {
+            let near = index.candidates(route);
+            assert!(near.is_sorted_by(|a, b| a < b));
+            skipped += routes.len() - near.len();
+            let found = |all: &mut dyn Iterator<Item = usize>| {
+                all.filter(|&i| partial_route_matches(route, &routes[i])).collect::<Vec<_>>()
+            };
+            assert_eq!(found(&mut near.into_iter()), found(&mut (0..routes.len())), "{route}");
+        }
+        assert!(skipped > routes.len());
     }
 }
