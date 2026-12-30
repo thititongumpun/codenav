@@ -12,7 +12,7 @@ use std::process::ExitCode;
 use clap::{Parser, Subcommand};
 use serde::Serialize;
 
-use crate::scanner::{scan_repo, ScanResult};
+use crate::scanner::{scan, scan_repo, ScanResult};
 use crate::slots::{build_slots, Slot};
 use crate::variants::{expand_feature, VariantPattern};
 
@@ -585,7 +585,8 @@ fn run_cli(cli: Cli) -> Result<String, AppError> {
         } => {
             validate_root(&root)?;
             let patterns = validate_and_collect_patterns(&refs, &target, 2)?;
-            let mut scan = scan_repo(&root, &patterns).map_err(AppError::runtime)?;
+            // Markdown prints no snippets
+            let mut scan = scan(&root, &patterns, json).map_err(AppError::runtime)?;
             let total_hits = scan.hits.len();
             let all_slots = build_slots(std::mem::take(&mut scan.hits), &refs, &target, &patterns);
             let notes = scan_notes(&scan, total_hits, &all_slots);

@@ -121,6 +121,11 @@ impl Drop for WorkerState {
 /// Comments are masked to spaces (preserving byte offsets and line numbers) before matching,
 /// while hit snippets are pulled from the original unmasked lines.
 pub fn scan_repo(root: &Path, patterns: &[VariantPattern]) -> Result<ScanResult, String> {
+    scan(root, patterns, true)
+}
+
+/// Without `snippets` every hit has an empty snippet, never the unmasked line.
+pub fn scan(root: &Path, patterns: &[VariantPattern], snippets: bool) -> Result<ScanResult, String> {
     let start = Instant::now();
 
     if !root.exists() {
@@ -222,7 +227,7 @@ pub fn scan_repo(root: &Path, patterns: &[VariantPattern]) -> Result<ScanResult,
             let rel_path = relative(path, &root_arc);
             let (_, owners) = feature_path(&rel_path, &matcher);
             let first_hit = state.hits.len();
-            scan_content(&mut state, &entry, &rel_path, &ext, &matcher);
+            scan_content(&mut state, &entry, &rel_path, &ext, &matcher, snippets);
             for m in owners {
                 if state.hits[first_hit..].iter().all(|h| h.feature != m.variant.feature) {
                     state.hits.push(Hit {
@@ -283,6 +288,7 @@ fn scan_content(
     rel_path: &str,
     ext: &str,
     matcher: &Matcher,
+    snippets: bool,
 ) {
     let path = entry.path();
     let content = match entry.metadata() {
@@ -340,12 +346,15 @@ fn scan_content(
             continue;
         }
 
-        // Mask before cutting: half a secret is harder to recognise
-        let mask = mask.get_or_insert_with(|| {
-            redact::FileMask::new(rel_path, &String::from_utf8_lossy(&content))
-        });
-        let line = mask.line(idx, &String::from_utf8_lossy(raw_trimmed));
-        let snippet = truncate_snippet(&line, 120);
+        let snippet = if snippets {
+            // Mask before cutting: half a secret is harder to recognise
+            let mask = mask.get_or_insert_with(|| {
+                redact::FileMask::new(rel_path, &String::from_utf8_lossy(&content))
+            });
+            truncate_snippet(&mask.line(idx, &String::from_utf8_lossy(raw_trimmed)), 120)
+        } else {
+            String::new()
+        };
         for m in best_by_feature.into_values() {
             state.hits.push(Hit {
                 file: rel_path.to_string(),

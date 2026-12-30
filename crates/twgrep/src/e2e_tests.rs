@@ -6,7 +6,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use clap::Parser;
 use serde_json::Value;
 
-use crate::{run_cli, AppError, Cli};
+use crate::scanner::scan;
+use crate::slots::build_slots;
+use crate::{run_cli, validate_and_collect_patterns, AppError, Cli};
 
 struct Repo(PathBuf);
 
@@ -650,4 +652,27 @@ fn secrets_in_rows_of_short_and_noun_names_are_masked() {
             assert!(out.contains("<redacted>") && out.contains("port=8080"), "{out}");
         }
     }
+}
+
+#[test]
+fn compare_keeps_no_line_without_json_and_masks_it_with_json() {
+    let secret = "q7Rz0fKe1WbX9z";
+    let line = |f: &str| format!("{f}Client.connect({{ password: \"{secret}\", port: 8080 }});\n");
+    let repo = Repo::new(&[("src/a.ts", &(line("order") + &line("invoice") + &line("refund")))]);
+
+    let refs = ["Order", "Invoice"].map(String::from);
+    let patterns = validate_and_collect_patterns(&refs, "Refund", 2).unwrap();
+    let hits = scan(&repo.0, &patterns, false).unwrap().hits;
+    assert_eq!(hits.iter().map(|h| (h.line, h.snippet.as_str())).collect::<Vec<_>>(), [(1, ""), (2, ""), (3, "")]);
+    let slots = format!("{:?}", build_slots(hits, &refs, "Refund", &patterns));
+    assert!(!slots.contains(&secret[..6]) && !slots.contains("8080"), "{slots}");
+
+    let args = ["compare", "Order", "Invoice", "--target", "Refund"];
+    for extra in [&[][..], &["--full"]] {
+        let md = repo.run(&[&args[..], extra].concat()).unwrap();
+        assert!(md.contains("✓ :3") && !md.contains(&secret[..6]) && !md.contains("8080"), "{md}");
+    }
+    let json = repo.run(&[&args[..], &["--json"]].concat()).unwrap();
+    assert!(!json.contains(&secret[..6]), "{json}");
+    assert!(json.contains("<redacted>") && json.contains("port: 8080"), "{json}");
 }
