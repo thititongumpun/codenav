@@ -4,6 +4,7 @@ mod loader;
 
 use std::collections::{BTreeSet, HashMap};
 use std::io::{self, Write};
+use std::mem::ManuallyDrop;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -22,7 +23,7 @@ use crate::loader::{load_workspace, split_release, LoadedClass, Staleness, Works
     name = "cw",
     version,
     about = "classwise: zero-JVM pure-Rust bytecode navigator for .class and .jar files",
-    long_about = "classwise: zero-JVM pure-Rust bytecode navigator for .class and .jar files.\n\nReads compiled .class, .jar and .war files directly (RuntimeVisibleAnnotations and direct invokevirtual/invokespecial/invokestatic/invokeinterface calls; invokedynamic lambdas and method references are only named in a note). Skips *-sources.jar, *-javadoc.jar, and gradle-wrapper.jar by default. Jars nested in other archives are not read; the output says when some were found."
+    long_about = "classwise: zero-JVM pure-Rust bytecode navigator for .class and .jar files.\n\nReads compiled .class, .jar and .war files directly (RuntimeVisibleAnnotations, parameter annotations and direct invokevirtual/invokespecial/invokestatic/invokeinterface calls; invokedynamic lambdas and method references are only named in a note). Skips *-sources.jar, *-javadoc.jar, and gradle-wrapper.jar by default. Jars nested in other archives are not read; the output says when some were found."
 )]
 struct Cli {
     #[command(subcommand)]
@@ -74,7 +75,7 @@ enum Command {
         #[command(flatten)]
         common: CommonArgs,
     },
-    /// List all classes, methods, and fields carrying an annotation with constant-folded values
+    /// List all classes, methods, parameters, and fields carrying an annotation with constant-folded values
     Annotations {
         /// Annotation name (e.g. Table, @Table, javax.persistence.Table)
         annotation: String,
@@ -125,9 +126,26 @@ fn class_list<'a>(names: impl IntoIterator<Item = &'a str>) -> String {
     name_list(dotted.iter().map(String::as_str))
 }
 
+/// Never freed: the process ends after the output, and freeing every class takes longer than
+/// reading the parameter annotations.
+fn load(common: &CommonArgs, mode: ParseMode<'_>) -> Result<ManuallyDrop<WorkspaceIndex>, String> {
+    load_workspace(&common.root, !common.no_jars, mode).map(ManuallyDrop::new)
+}
+
 fn scan_notes(idx: &WorkspaceIndex) -> Vec<String> {
     let kinds: BTreeSet<&str> = idx.not_scanned.iter().map(|(kind, _)| *kind).collect();
-    kinds
+    // Unread symlinks, nested jars and broken files are another reason than a missing build.
+    let empty = nothing_read(idx).then(|| {
+        let hint = if idx.jars_left_out {
+            "; --no-jars left archives out"
+        } else if kinds.iter().all(|k| k.starts_with("node_modules")) {
+            "; not built yet?"
+        } else {
+            ""
+        };
+        format!("no .class files were read under --root{hint}")
+    });
+    let not_scanned = kinds
         .into_iter()
         .map(|kind| {
             let paths = idx.not_scanned.iter().filter(|(k, _)| *k == kind);
@@ -136,8 +154,12 @@ fn scan_notes(idx: &WorkspaceIndex) -> Vec<String> {
                 paths.clone().count(),
                 name_list(paths.map(|(_, path)| path.as_str()))
             )
-        })
-        .collect()
+        });
+    empty.into_iter().chain(not_scanned).collect()
+}
+
+fn nothing_read(idx: &WorkspaceIndex) -> bool {
+    idx.classes.is_empty() && idx.parse_errors == 0
 }
 
 fn find_targets<'a>(idx: &'a WorkspaceIndex, query: &ClassQuery) -> Vec<&'a LoadedClass> {
@@ -147,8 +169,10 @@ fn find_targets<'a>(idx: &'a WorkspaceIndex, query: &ClassQuery) -> Vec<&'a Load
         .collect()
 }
 
-fn unknown_class_note(query: &str) -> String {
-    format!("`{query}` is not in the loaded classes; check the name or --root")
+/// None when no class was read at all: `scan_notes` says so, and the name is not the problem.
+fn unknown_class_note(idx: &WorkspaceIndex, query: &str) -> Option<String> {
+    (!nothing_read(idx))
+        .then(|| format!("`{query}` is not in the loaded classes; check the name or --root"))
 }
 
 /// Classes whose own name is the query come before nested classes of that name.
@@ -383,7 +407,7 @@ fn find_callers(idx: &WorkspaceIndex, target: &str, desc: Option<&str>) -> Resul
             name_list(other_descs)
         ));
     } else if callers.is_empty() && targets.is_empty() {
-        notes.push(unknown_class_note(class_q));
+        notes.extend(unknown_class_note(idx, class_q));
     } else if callers.is_empty() {
         notes.extend(undeclared_method_note(&hierarchy, &targets, method_q));
     }
@@ -535,9 +559,10 @@ fn find_impls(idx: &WorkspaceIndex, iface_query: &str) -> ImplOutput {
 
     let mut notes = scan_notes(idx);
     notes.extend(ambiguity_note(iface_query, &targets));
+    let is_class = !targets.is_empty() && !targets.iter().any(|t| t.class.is_interface());
     if targets.is_empty() && !named {
-        notes.push(unknown_class_note(iface_query));
-    } else if !targets.is_empty() && !targets.iter().any(|t| t.class.is_interface()) {
+        notes.extend(unknown_class_note(idx, iface_query));
+    } else if is_class {
         notes.push(format!(
             "`{iface_query}` is a class, not an interface; subclasses are not listed"
         ));
@@ -549,7 +574,8 @@ fn find_impls(idx: &WorkspaceIndex, iface_query: &str) -> ImplOutput {
             class_list(lambdas)
         ));
     }
-    if undecided > 0 {
+    // `named`: an interface of that name exists beside the class, outside the root.
+    if undecided > 0 && (!is_class || named) {
         notes.push(format!(
             "{undecided} more concrete class(es) may implement it: their supertypes are not loaded ({})",
             class_list(unloaded)
@@ -573,6 +599,23 @@ struct MethodSig {
     name: String,
     descriptor: String,
     annotations: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    param_annotations: Vec<ParamSig>,
+}
+
+#[derive(Serialize)]
+struct ParamSig {
+    /// 1-based place in the descriptor, when the class file tells it
+    param: Option<usize>,
+    annotations: Vec<String>,
+}
+
+/// `param 2/3`, or `param` when the place is not known.
+fn param_label(param: Option<usize>, descriptor: &str) -> String {
+    match param {
+        Some(n) => format!("param {n}/{}", method_arity(descriptor)),
+        None => "param".to_string(),
+    }
 }
 
 #[derive(Serialize)]
@@ -655,6 +698,14 @@ fn find_sigs(idx: &WorkspaceIndex, query: &str) -> SigOutput {
                     name: m.name.clone(),
                     descriptor: m.descriptor.clone(),
                     annotations: m.annotations.iter().map(ToString::to_string).collect(),
+                    param_annotations: m
+                        .param_annotations
+                        .iter()
+                        .map(|p| ParamSig {
+                            param: p.position(&m.descriptor),
+                            annotations: p.annotations.iter().map(ToString::to_string).collect(),
+                        })
+                        .collect(),
                 })
                 .collect(),
         })
@@ -684,6 +735,8 @@ struct AnnotationHit {
     target_kind: String,
     class_name: String,
     member: Option<String>,
+    /// 1-based place in the descriptor of an annotated parameter, when the class file tells it
+    param: Option<usize>,
     annotation: String,
     values: Vec<(String, String)>,
     /// The annotation this one is written inside, e.g. the container javac adds for repeats.
@@ -728,18 +781,25 @@ fn find_annotations(idx: &WorkspaceIndex, query: &str) -> AnnotationsOutput {
     let mut hits = Vec::new();
 
     for lc in &idx.classes {
-        let fields = lc.class.fields.iter().map(|f| {
+        let fields = lc.class.fields.iter().filter(|f| !f.annotations.is_empty()).map(|f| {
             let member = format!("{} : {}", f.name, f.descriptor);
-            ("field", Some(member), &f.annotations)
+            ("field", Some(member), None, &f.annotations)
         });
-        let methods = lc.class.methods.iter().map(|m| {
+        let methods = lc.class.methods.iter().filter(|m| !m.annotations.is_empty()).map(|m| {
             let member = format!("{}{}", m.name, m.descriptor);
-            ("method", Some(member), &m.annotations)
+            ("method", Some(member), None, &m.annotations)
         });
-        let elements = std::iter::once(("class", None, &lc.class.annotations))
+        let params = lc.class.methods.iter().flat_map(|m| {
+            m.param_annotations.iter().map(move |p| {
+                let member = format!("{}{}", m.name, m.descriptor);
+                ("param", Some(member), p.position(&m.descriptor), &p.annotations)
+            })
+        });
+        let elements = std::iter::once(("class", None, None, &lc.class.annotations))
             .chain(fields)
-            .chain(methods);
-        for (target_kind, member, annotations) in elements {
+            .chain(methods)
+            .chain(params);
+        for (target_kind, member, param, annotations) in elements {
             for (ann, container) in with_nested(annotations) {
                 if !class_query.matches(&ann.type_name) {
                     continue;
@@ -748,6 +808,7 @@ fn find_annotations(idx: &WorkspaceIndex, query: &str) -> AnnotationsOutput {
                     target_kind: target_kind.to_string(),
                     class_name: lc.class.dotted_name(),
                     member: member.clone(),
+                    param,
                     annotation: ann.to_string(),
                     values: ann.shown_values().into_iter().collect(),
                     container: container.map(|c| c.type_name.clone()),
@@ -760,12 +821,12 @@ fn find_annotations(idx: &WorkspaceIndex, query: &str) -> AnnotationsOutput {
     keep_newest_release(
         &mut hits,
         |h| &h.location,
-        |h| format!("{:?} {}", h.member, h.annotation),
+        |h| format!("{} {:?} {:?} {}", h.target_kind, h.param, h.member, h.annotation),
     );
 
     let mut notes = scan_notes(idx);
     if hits.is_empty() && find_targets(idx, &class_query).is_empty() {
-        notes.push(unknown_class_note(query));
+        notes.extend(unknown_class_note(idx, query));
     }
 
     AnnotationsOutput {
@@ -1014,7 +1075,12 @@ fn format_sigs(out: &SigOutput, budget_bytes: usize, full: bool) -> String {
             } else {
                 format!("{} ", m.flags)
             };
-            lines.push(format!("  {ann_prefix}{flags}{}{}", m.name, m.descriptor));
+            let mut line = format!("  {ann_prefix}{flags}{}{}", m.name, m.descriptor);
+            for p in &m.param_annotations {
+                let label = param_label(p.param, &m.descriptor);
+                line.push_str(&format!(" [{label}: {}]", p.annotations.join(" ")));
+            }
+            lines.push(line);
         }
     }
 
@@ -1056,14 +1122,18 @@ fn format_annotations(out: &AnnotationsOutput, budget_bytes: usize, full: bool) 
                 Some(c) => format!(" in @{}", simple_class_name(c)),
                 None => String::new(),
             };
+            let kind = match (&h.member, h.target_kind.as_str()) {
+                (Some(m), "param") => param_label(h.param, m),
+                (_, kind) => kind.to_string(),
+            };
             match &h.member {
                 Some(m) => format!(
-                    "- [{}] `{}.{}` -> `{}`{inside}{stale_tag} ({})",
-                    h.target_kind, h.class_name, m, h.annotation, h.location
+                    "- [{kind}] `{}.{}` -> `{}`{inside}{stale_tag} ({})",
+                    h.class_name, m, h.annotation, h.location
                 ),
                 None => format!(
-                    "- [{}] `{}` -> `{}`{inside}{stale_tag} ({})",
-                    h.target_kind, h.class_name, h.annotation, h.location
+                    "- [{kind}] `{}` -> `{}`{inside}{stale_tag} ({})",
+                    h.class_name, h.annotation, h.location
                 ),
             }
         })
@@ -1072,7 +1142,7 @@ fn format_annotations(out: &AnnotationsOutput, budget_bytes: usize, full: bool) 
         &header,
         &lines,
         empty_message(
-            "No matching annotations found. Only runtime-retained annotations on classes, fields and methods are read.",
+            "No matching annotations found. Only runtime-retained annotations on classes, fields and methods, and annotations on method parameters, are read.",
             &out.notes,
         ),
         budget_bytes,
@@ -1106,13 +1176,7 @@ fn run() -> Result<(), RunError> {
         } => {
             validate_root(&common.root)?;
             let (_, method_q) = split_target(&target)?;
-            let idx = load_workspace(
-                &common.root,
-                !common.no_jars,
-                ParseMode::Callers {
-                    method_name: method_q,
-                },
-            )?;
+            let idx = load(&common, ParseMode::Callers { method_name: method_q })?;
             let out = find_callers(&idx, &target, desc.as_deref())?;
             let rendered = if common.json {
                 format!(
@@ -1127,7 +1191,7 @@ fn run() -> Result<(), RunError> {
         }
         Command::Impl { interface, common } => {
             validate_root(&common.root)?;
-            let idx = load_workspace(&common.root, !common.no_jars, ParseMode::MetadataOnly)?;
+            let idx = load(&common, ParseMode::Impl)?;
             let out = find_impls(&idx, &interface);
             let rendered = if common.json {
                 format!(
@@ -1142,7 +1206,7 @@ fn run() -> Result<(), RunError> {
         }
         Command::Sig { class, common } => {
             validate_root(&common.root)?;
-            let idx = load_workspace(&common.root, !common.no_jars, ParseMode::MetadataOnly)?;
+            let idx = load(&common, ParseMode::MetadataOnly)?;
             let out = find_sigs(&idx, &class);
             let rendered = if common.json {
                 format!(
@@ -1157,7 +1221,7 @@ fn run() -> Result<(), RunError> {
         }
         Command::Annotations { annotation, common } => {
             validate_root(&common.root)?;
-            let idx = load_workspace(&common.root, !common.no_jars, ParseMode::MetadataOnly)?;
+            let idx = load(&common, ParseMode::MetadataOnly)?;
             let out = find_annotations(&idx, &annotation);
             let rendered = if common.json {
                 format!(

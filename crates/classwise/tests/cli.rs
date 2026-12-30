@@ -435,7 +435,7 @@ fn symlinks_that_may_hold_classes_are_reported() {
     fs::create_dir_all(&root).unwrap();
     std::os::unix::fs::symlink(dir.join("out"), root.join("bin")).unwrap();
     let text = cw(&root, &["sig", "Repo"]);
-    assert!(text.contains("symlink") && text.contains("(bin)"), "{text}");
+    assert!(text.contains("symlink") && text.contains("(bin)") && !text.contains("not built yet?"), "{text}");
     fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -584,6 +584,139 @@ fn secrets_in_annotations_are_masked() {
         let out = cw(&dir, args);
         assert!(!out.contains("q7Rz0f") && !out.contains("857392"), "{out}");
         assert!(out.contains("<redacted>") && out.contains("port=8080") && out.contains("${db.password}"), "{out}");
+    }
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn parameter_annotations_are_listed_and_shown_in_sig() {
+    let dir = temp_dir("param");
+    compile(
+        &dir,
+        &[
+            ("p/Slot.java", "package p; import java.lang.annotation.*; @Retention(RetentionPolicy.RUNTIME) public @interface Slot { String value(); }"),
+            ("p/Slots.java", "package p; import java.lang.annotation.*; @Retention(RetentionPolicy.RUNTIME) public @interface Slots { Slot[] value(); }"),
+            ("p/Quiet.java", "package p; public @interface Quiet {}"),
+            ("p/Garden.java", "package p; public class Garden {\n @Slot(\"field\") String f;\n Garden(@Slot(\"ctor\") String s){}\n void plant(long n, @Quiet @Slot(\"second\") String s){}\n void water(@Slots({@Slot(\"in\")}) int n){}\n void rest(int n){}\n}"),
+            // javac leaves the hidden constructor parameters out of the attribute.
+            ("p/Season.java", "package p; public enum Season { WET(\"w\"); Season(@Slot(\"season\") String s){} }"),
+        ],
+    );
+
+    let text = cw(&dir, &["annotations", "Slot"]);
+    assert!(text.contains("(5 hit(s)"), "{text}");
+    assert!(text.contains("- [field] `p.Garden.f : Ljava/lang/String;` -> `@Slot(value=\"field\")`"), "{text}");
+    assert!(text.contains("- [param 1/1] `p.Garden.<init>(Ljava/lang/String;)V` -> `@Slot(value=\"ctor\")`"), "{text}");
+    assert!(text.contains("- [param 2/2] `p.Garden.plant(JLjava/lang/String;)V` -> `@Slot(value=\"second\")`"), "{text}");
+    assert!(text.contains("- [param 1/1] `p.Garden.water(I)V` -> `@Slot(value=\"in\")` in @Slots"), "{text}");
+    assert!(text.contains("- [param] `p.Season.<init>(Ljava/lang/String;ILjava/lang/String;)V` -> `@Slot(value=\"season\")`"), "{text}");
+    let json = cw_json(&dir, &["annotations", "Slot"]);
+    let second = json["hits"].as_array().unwrap().iter().find(|h| h["values"][0][1] == "\"second\"").unwrap();
+    assert_eq!((&second["target_kind"], &second["param"]), (&"param".into(), &2.into()), "{json}");
+    // Class-retained annotations are in the invisible attribute of the same parameter.
+    assert!(cw(&dir, &["annotations", "Quiet"]).contains("- [param 2/2] `p.Garden.plant("));
+
+    let sig = cw(&dir, &["sig", "Garden"]);
+    assert!(sig.contains("  plant(JLjava/lang/String;)V [param 2/2: @Slot(value=\"second\") @Quiet]\n"), "{sig}");
+    assert!(sig.contains("  rest(I)V\n"), "{sig}");
+    let json = cw_json(&dir, &["sig", "Garden"]);
+    let methods = json["classes"][0]["methods"].as_array().unwrap();
+    let method = |name: &str| methods.iter().find(|m| m["name"] == name).unwrap();
+    assert_eq!(method("plant")["param_annotations"][0]["param"], 2, "{json}");
+    assert!(method("rest").get("param_annotations").is_none(), "{json}");
+
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn multi_release_copies_keep_different_parameters_apart() {
+    let dir = temp_dir("paramrelease");
+    let (base, newer) = (dir.join("base"), dir.join("newer"));
+    let ann = ("p/Tag.java", "package p; import java.lang.annotation.*; @Retention(RetentionPolicy.RUNTIME) public @interface Tag {}");
+    compile(&base, &[ann, ("p/Use.java", "package p; public class Use { void go(@Tag int a, @Tag int b){} }")]);
+    compile(&newer, &[ann, ("p/Use.java", "package p; public class Use { void go(@Tag int a, int b){} }")]);
+    let versioned = base.join("out/META-INF/versions/9/p");
+    fs::create_dir_all(&versioned).unwrap();
+    fs::rename(newer.join("out/p/Use.class"), versioned.join("Use.class")).unwrap();
+    let root = dir.join("lib");
+    jar(&root.join("orders.jar"), &base.join("out"));
+
+    let tags = cw(&root, &["annotations", "Tag"]);
+    assert!(tags.contains("(2 hit(s)") && tags.contains("[param 1/2]") && tags.contains("[param 2/2]"), "{tags}");
+
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn secrets_in_parameter_annotations_are_masked() {
+    let dir = temp_dir("paramsecret");
+    compile(
+        &dir,
+        &[
+            ("p/Prop.java", "package p; import java.lang.annotation.*; @Retention(RetentionPolicy.RUNTIME) public @interface Prop { String name() default \"\"; String value() default \"\"; String password() default \"\"; }"),
+            ("p/Password.java", "package p; import java.lang.annotation.*; @Retention(RetentionPolicy.RUNTIME) public @interface Password { String value(); }"),
+            ("p/A.java", "package p; public class A {\n A(@Prop(password=\"q7Rz0fKe1\") String s){}\n void b(int n, @Prop(name=\"db.password\", value=\"q7Rz0fKe1\") String s){}\n void c(@Password(\"q7Rz0fKe1\") String s){}\n void d(@Prop(\"${db.password}\") String s){}\n}"),
+        ],
+    );
+    for args in [&["annotations", "Prop"][..], &["annotations", "Prop", "--json"], &["sig", "A"], &["sig", "A", "--json"]] {
+        let out = cw(&dir, args);
+        assert!(!out.contains("q7Rz0f"), "{out}");
+        assert!(out.contains("<redacted>") && out.contains("${db.password}"), "{out}");
+    }
+    let password = cw(&dir, &["annotations", "Password"]);
+    assert!(password.contains("[param 1/1]") && password.contains("<redacted>") && !password.contains("q7Rz0f"), "{password}");
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn a_root_without_class_files_is_named_as_the_reason() {
+    let dir = temp_dir("unbuilt");
+    fs::create_dir_all(dir.join("src/p")).unwrap();
+    fs::create_dir_all(dir.join("node_modules")).unwrap();
+    fs::write(dir.join("src/p/Barn.java"), "package p; class Barn {}").unwrap();
+    for args in [["callers", "Barn.open"], ["impl", "Barn"], ["sig", "Barn"], ["annotations", "Barn"]] {
+        let text = cw(&dir, &args);
+        assert!(text.contains("note: no .class files were read under --root; not built yet?"), "{text}");
+        assert!(!text.contains("check the name"), "{text}");
+        assert!(cw_json(&dir, &args)["notes"].to_string().contains("not built yet?"));
+    }
+    fs::write(dir.join("barn.jar"), "x").unwrap();
+    let no_jars = cw(&dir, &["sig", "Barn", "--no-jars"]);
+    assert!(no_jars.contains("under --root; --no-jars left archives out") && !no_jars.contains("not built"), "{no_jars}");
+    fs::remove_file(dir.join("barn.jar")).unwrap();
+    // A broken class file is a build that could not be read, and the header counts it.
+    fs::write(dir.join("Barn.class"), "x").unwrap();
+    let broken = cw(&dir, &["impl", "Barn"]);
+    assert!(broken.contains("1 parse error(s)") && !broken.contains("not built yet?"), "{broken}");
+    fs::remove_dir_all(&dir).unwrap();
+
+    let dir = temp_dir("built");
+    compile(&dir, &[("p/Barn.java", "package p; class Barn {}")]);
+    let built = cw(&dir, &["callers", "Shed.open"]);
+    assert!(built.contains("`Shed` is not in the loaded classes; check the name") && !built.contains("not built"), "{built}");
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn a_class_is_never_said_to_have_possible_implementations() {
+    let dir = temp_dir("notiface");
+    compile(
+        &dir,
+        &[
+            ("p/Lamp.java", "package p; public class Lamp {}"),
+            ("p/Shape.java", "package p; public interface Shape {}"),
+            ("q/Lamp.java", "package q; public class Lamp {}"),
+            ("lib/Gone.java", "package lib; public class Gone {}"),
+            ("p/Uses.java", "package p; public class Uses extends lib.Gone {}"),
+        ],
+    );
+    fs::remove_file(dir.join("out/lib/Gone.class")).unwrap();
+    let lamp = cw(&dir, &["impl", "Lamp"]);
+    assert!(lamp.contains("`Lamp` is a class, not an interface") && !lamp.contains("may implement it"), "{lamp}");
+    // For an interface, loaded or not, the open question stays.
+    for name in ["Shape", "Unseen"] {
+        let text = cw(&dir, &["impl", name]);
+        assert!(text.contains("1 more concrete class(es) may implement it") && !text.contains("is a class"), "{text}");
     }
     fs::remove_dir_all(&dir).unwrap();
 }

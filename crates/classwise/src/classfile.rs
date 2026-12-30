@@ -22,8 +22,10 @@ pub const MAX_ANNOTATION_DEPTH: usize = 32;
 /// Controls whether `Code` attributes are disassembled during class parsing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ParseMode<'a> {
-    /// Skip `Code` attributes completely (for `impl`, `sig`, `annotations`).
+    /// Skip `Code` attributes completely and read parameter annotations (for `sig`, `annotations`).
     MetadataOnly,
+    /// Skip `Code` attributes completely and read `lambda_types` (for `impl`).
+    Impl,
     /// Disassemble `Code` attributes only when the constant pool contains a
     /// `Utf8` entry matching `method_name`.
     Callers { method_name: &'a str },
@@ -216,12 +218,30 @@ pub struct InvokeCall {
     pub descriptor: String,
 }
 
+/// The annotations on one method parameter.
+#[derive(Debug, Clone)]
+pub struct ParamAnnotations {
+    slot: usize,
+    slots: usize,
+    pub annotations: Vec<Annotation>,
+}
+
+impl ParamAnnotations {
+    /// 1-based place in the descriptor. None when the attribute covers another number of
+    /// parameters: javac leaves the hidden ones of enum and inner class constructors out.
+    pub fn position(&self, descriptor: &str) -> Option<usize> {
+        (self.slots == method_arity(descriptor)).then_some(self.slot + 1)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct MethodInfo {
     pub access_flags: u16,
     pub name: String,
     pub descriptor: String,
     pub annotations: Vec<Annotation>,
+    /// Only the parameters that carry annotations; read in `ParseMode::MetadataOnly`
+    pub param_annotations: Vec<ParamAnnotations>,
     pub calls: Vec<InvokeCall>,
 }
 
@@ -248,7 +268,8 @@ pub struct ClassFile {
     pub methods: Vec<MethodInfo>,
     /// `(owner, name, descriptor)` of `Foo::bar` targets with the searched method name
     pub method_refs: Vec<(String, String, String)>,
-    /// Types that `invokedynamic` sites return, i.e. the interfaces of lambdas (and `String`)
+    /// Types that `invokedynamic` sites return, i.e. the interfaces of lambdas (and `String`);
+    /// read in `ParseMode::Impl`
     pub lambda_types: Vec<String>,
 }
 
@@ -391,11 +412,15 @@ fn decode_mutf8(bytes: &[u8]) -> Result<String, String> {
     Ok(String::from_utf16_lossy(&out))
 }
 
-fn cp_utf8(cp: &[CpEntry], idx: u16) -> Result<String, String> {
+fn cp_str(cp: &[CpEntry], idx: u16) -> Result<&str, String> {
     match cp.get(idx as usize) {
-        Some(CpEntry::Utf8(s)) => Ok(s.clone()),
+        Some(CpEntry::Utf8(s)) => Ok(s),
         _ => Err(format!("constant pool index {idx} is not Utf8")),
     }
+}
+
+fn cp_utf8(cp: &[CpEntry], idx: u16) -> Result<String, String> {
+    cp_str(cp, idx).map(str::to_string)
 }
 
 fn cp_class_name(cp: &[CpEntry], idx: u16) -> Result<String, String> {
@@ -592,8 +617,7 @@ fn parse_annotation(
         ));
     }
     let type_idx = r.read_u16()?;
-    let desc = cp_utf8(cp, type_idx)?;
-    let type_name = descriptor_to_dotted(&desc);
+    let type_name = descriptor_to_dotted(cp_str(cp, type_idx)?);
     let num_pairs = r.read_u16()?;
     let mut values = Vec::with_capacity((num_pairs as usize).min(1024));
     for _ in 0..num_pairs {
@@ -606,13 +630,38 @@ fn parse_annotation(
 }
 
 fn parse_runtime_visible_annotations(data: &[u8], cp: &[CpEntry]) -> Result<Vec<Annotation>, String> {
-    let mut r = Reader::new(data);
+    parse_annotation_list(&mut Reader::new(data), cp)
+}
+
+fn parse_annotation_list(r: &mut Reader<'_>, cp: &[CpEntry]) -> Result<Vec<Annotation>, String> {
     let num = r.read_u16()?;
     let mut anns = Vec::with_capacity((num as usize).min(1024));
     for _ in 0..num {
-        anns.push(parse_annotation(&mut r, cp, 0)?);
+        anns.push(parse_annotation(r, cp, 0)?);
     }
     Ok(anns)
+}
+
+/// Adds one `Runtime(In)VisibleParameterAnnotations` attribute to `params`.
+fn parse_parameter_annotations(
+    data: &[u8],
+    cp: &[CpEntry],
+    params: &mut Vec<ParamAnnotations>,
+) -> Result<(), String> {
+    let mut r = Reader::new(data);
+    let slots = r.read_u8()? as usize;
+    for slot in 0..slots {
+        let annotations = parse_annotation_list(&mut r, cp)?;
+        if annotations.is_empty() {
+            continue;
+        }
+        match params.iter_mut().find(|p| (p.slot, p.slots) == (slot, slots)) {
+            Some(p) => p.annotations.extend(annotations),
+            None => params.push(ParamAnnotations { slot, slots, annotations }),
+        }
+    }
+    params.sort_by_key(|p| p.slot);
+    Ok(())
 }
 
 fn parse_line_number_table(data: &[u8]) -> Result<Vec<(u16, u16)>, String> {
@@ -672,7 +721,7 @@ fn parse_code_attribute(data: &[u8], cp: &[CpEntry]) -> Result<Vec<InvokeCall>, 
         let name_idx = r.read_u16()?;
         let len = r.read_u32()? as usize;
         let payload = r.read_bytes(len)?;
-        if let Ok(name) = cp_utf8(cp, name_idx) {
+        if let Ok(name) = cp_str(cp, name_idx) {
             if name == "LineNumberTable" {
                 if let Ok(t) = parse_line_number_table(payload) {
                     line_table = t;
@@ -860,7 +909,7 @@ pub fn parse_class_with_mode(bytes: &[u8], mode: ParseMode<'_>) -> Result<ClassF
         let f_attr_count = r.read_u16()? as usize;
         let mut f_anns = Vec::new();
         for _ in 0..f_attr_count {
-            let a_name = cp_utf8(&cp, r.read_u16()?)?;
+            let a_name = cp_str(&cp, r.read_u16()?)?;
             let a_len = r.read_u32()? as usize;
             let payload = r.read_bytes(a_len)?;
             if a_name == "RuntimeVisibleAnnotations" {
@@ -876,7 +925,7 @@ pub fn parse_class_with_mode(bytes: &[u8], mode: ParseMode<'_>) -> Result<ClassF
     }
 
     let should_parse_code = match mode {
-        ParseMode::MetadataOnly => false,
+        ParseMode::MetadataOnly | ParseMode::Impl => false,
         ParseMode::Callers { method_name } => cp
             .iter()
             .any(|e| matches!(e, CpEntry::Utf8(s) if s == method_name)),
@@ -892,7 +941,7 @@ pub fn parse_class_with_mode(bytes: &[u8], mode: ParseMode<'_>) -> Result<ClassF
         }
     }
     let mut lambda_types: Vec<String> = Vec::new();
-    for e in cp.iter().filter(|_| mode == ParseMode::MetadataOnly) {
+    for e in cp.iter().filter(|_| mode == ParseMode::Impl) {
         let CpEntry::InvokeDynamic(nat) = e else { continue };
         let Some(CpEntry::NameAndType(_, desc)) = cp.get(*nat as usize) else { continue };
         let Some(CpEntry::Utf8(desc)) = cp.get(*desc as usize) else { continue };
@@ -910,17 +959,23 @@ pub fn parse_class_with_mode(bytes: &[u8], mode: ParseMode<'_>) -> Result<ClassF
         let m_desc = cp_utf8(&cp, r.read_u16()?)?;
         let m_attr_count = r.read_u16()? as usize;
         let mut m_anns = Vec::new();
+        let mut m_param_anns = Vec::new();
         let mut m_calls = Vec::new();
         for _ in 0..m_attr_count {
-            let a_name = cp_utf8(&cp, r.read_u16()?)?;
+            let a_name = cp_str(&cp, r.read_u16()?)?;
             let a_len = r.read_u32()? as usize;
             let payload = r.read_bytes(a_len)?;
-            match a_name.as_str() {
+            match a_name {
                 "Code" if should_parse_code => {
                     m_calls = parse_code_attribute(payload, &cp)?;
                 }
                 "RuntimeVisibleAnnotations" => {
                     m_anns.extend(parse_runtime_visible_annotations(payload, &cp)?);
+                }
+                "RuntimeVisibleParameterAnnotations" | "RuntimeInvisibleParameterAnnotations"
+                    if mode == ParseMode::MetadataOnly =>
+                {
+                    parse_parameter_annotations(payload, &cp, &mut m_param_anns)?;
                 }
                 _ => {}
             }
@@ -930,6 +985,7 @@ pub fn parse_class_with_mode(bytes: &[u8], mode: ParseMode<'_>) -> Result<ClassF
             name: m_name,
             descriptor: m_desc,
             annotations: m_anns,
+            param_annotations: m_param_anns,
             calls: m_calls,
         });
     }
@@ -938,10 +994,10 @@ pub fn parse_class_with_mode(bytes: &[u8], mode: ParseMode<'_>) -> Result<ClassF
     let mut source_file = None;
     let mut annotations = Vec::new();
     for _ in 0..class_attr_count {
-        let a_name = cp_utf8(&cp, r.read_u16()?)?;
+        let a_name = cp_str(&cp, r.read_u16()?)?;
         let a_len = r.read_u32()? as usize;
         let payload = r.read_bytes(a_len)?;
-        match a_name.as_str() {
+        match a_name {
             "SourceFile" if payload.len() == 2 => {
                 let sf_idx = u16::from_be_bytes([payload[0], payload[1]]);
                 source_file = cp_utf8(&cp, sf_idx).ok();
@@ -1094,6 +1150,34 @@ mod tests {
             err.contains("nesting depth"),
             "unexpected error for nested arrays: {err}"
         );
+    }
+
+    #[test]
+    fn numbers_a_parameter_only_when_the_attribute_covers_the_descriptor() {
+        let cp = vec![
+            CpEntry::Empty,
+            CpEntry::Utf8("Lcom/example/A;".to_string()),
+            CpEntry::Utf8("Lcom/example/B;".to_string()),
+        ];
+        // u1 num_parameters, then per parameter a u2 count of (u2 type, u2 pairs)
+        let visible = [2, 0, 0, 0, 1, 0, 1, 0, 0];
+        let invisible = [2, 0, 1, 0, 2, 0, 0, 0, 1, 0, 2, 0, 0];
+        let mut params = Vec::new();
+        parse_parameter_annotations(&visible, &cp, &mut params).unwrap();
+        parse_parameter_annotations(&invisible, &cp, &mut params).unwrap();
+        let shown = |desc: &str| {
+            let one = |p: &ParamAnnotations| {
+                let names: Vec<_> = p.annotations.iter().map(ToString::to_string).collect();
+                (p.position(desc), names.join(" "))
+            };
+            params.iter().map(one).collect::<Vec<_>>()
+        };
+        let named = |first, second| vec![(first, "@B".to_string()), (second, "@A @B".to_string())];
+        assert_eq!(shown("(J[Ljava/lang/String;)V"), named(Some(1), Some(2)));
+        assert_eq!(shown("(Ljava/lang/String;IJI)V"), named(None, None));
+        assert_eq!(shown("(I)V"), named(None, None));
+
+        assert!(parse_parameter_annotations(&visible[..8], &cp, &mut Vec::new()).is_err());
     }
 
     #[test]

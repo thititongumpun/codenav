@@ -46,6 +46,8 @@ pub struct WorkspaceIndex {
     pub parse_errors: usize,
     /// (what it is, path) for input that may hold classes but was not read.
     pub not_scanned: Vec<(&'static str, String)>,
+    /// There are archives, and the caller asked not to read them.
+    pub jars_left_out: bool,
 }
 
 /// Splits `x.jar!/META-INF/versions/9/p/A.class` into the base entry's location and release 9.
@@ -141,7 +143,7 @@ pub fn load_workspace(
                 let mtime = entry.metadata().ok().and_then(|m| m.modified().ok());
                 class_entries.push((path.to_path_buf(), mtime));
             }
-            "jar" | "war" | "ear" if include_jars && !should_skip_jar(path) => {
+            "jar" | "war" | "ear" if !should_skip_jar(path) => {
                 jar_paths.push(path.to_path_buf());
             }
             "java" => {
@@ -260,6 +262,7 @@ pub fn load_workspace(
         jar_files_scanned,
         parse_errors,
         not_scanned,
+        jars_left_out: !include_jars && !jar_paths.is_empty(),
     })
 }
 
