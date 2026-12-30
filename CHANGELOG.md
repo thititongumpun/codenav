@@ -4,6 +4,19 @@ All notable changes to `wire`, `twgrep`, `cw` and `lognav`. The four tools share
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-30
+
+The output is the same as in 0.2.2, byte for byte, except for the two fixes below and the time
+`twgrep` prints.
+
+### Changed
+
+- `wire`: about half the time on a large repo (6,641 files: `trace` 244 to 111 ms, `ls` 379 to
+  175 ms) and a fifth less on a small one. On the large repo it uses 6 to 8 MB more memory.
+- `twgrep`: about half the time on a large repo (34 to 17 ms), with less than half the memory.
+- `lognav`: JSON logs take about 35 to 40% less time, CI logs 26% less, a mixed set of 334 MB
+  about 19% less.
+
 ### Fixed
 
 - `wire`: a Rust file with a letter outside ASCII right after `=` (`n=été;`) ended the run with no
@@ -302,7 +315,8 @@ Added
 - Installer with prebuilt, checksum-verified binaries for Linux x86_64 and macOS arm64 and x86_64.
 - A benchmark with 20 tasks against other code navigation tools.
 
-[Unreleased]: https://github.com/thititongumpun/codenav/compare/v0.2.2...main
+[Unreleased]: https://github.com/thititongumpun/codenav/compare/v0.3.0...main
+[0.3.0]: https://github.com/thititongumpun/codenav/compare/v0.2.2...v0.3.0
 [0.2.2]: https://github.com/thititongumpun/codenav/compare/v0.2.1...v0.2.2
 [0.2.1]: https://github.com/thititongumpun/codenav/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/thititongumpun/codenav/compare/v0.1.0...v0.2.0

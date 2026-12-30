@@ -146,7 +146,7 @@ checksum = "e0921b3876b3a1df8a1c9f912e7f94342458022c2e84288015893d83c4d62a79"
 
 [[package]]
 name = "classwise"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "clap",
  "ignore",
@@ -333,7 +333,7 @@ checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 
 [[package]]
 name = "lognav"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "clap",
  "flate2",
@@ -401,7 +401,7 @@ checksum = "985ede7b27e96936c369ba18787c9178af0ef38d130792fc88e936242a7071c4"
 
 [[package]]
 name = "redact"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "aho-corasick",
  "regex",
@@ -539,7 +539,7 @@ dependencies = [
 
 [[package]]
 name = "twgrep"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "aho-corasick",
  "clap",
@@ -612,7 +612,7 @@ dependencies = [
 
 [[package]]
 name = "wire"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "aho-corasick",
  "clap",
