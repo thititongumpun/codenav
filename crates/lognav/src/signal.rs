@@ -26,6 +26,7 @@ struct SignalRegexes {
     trailing_attrs: Regex,
     attr: Regex,
     rails_done: Regex,
+    error_counter: Regex,
 }
 
 fn regexes() -> &'static SignalRegexes {
@@ -84,6 +85,11 @@ fn regexes() -> &'static SignalRegexes {
         )
         .unwrap(),
         rails_done: Regex::new(r"\bCompleted (\d{3}) [A-Z][a-z]").unwrap(),
+        // A closed list of names: `max_5xx=50` is a limit, and `x=DOWN` is also a pressed key
+        error_counter: Regex::new(
+            r#"(?:^|[\s,;|(])((?:http_?|hrsp_|status_?)?5xx=)[1-9]\d*(?:[\s,;|)]|$)|(\bstate: "error", count: )[1-9]"#,
+        )
+        .unwrap(),
         attr: Regex::new(r#"([A-Za-z_][\w.\-]*)=("(?:[^"\\]|\\.)*"|[^\s"]+)"#).unwrap(),
     })
 }
@@ -696,6 +702,12 @@ pub fn detect_text_signal(text: &str, known_level: Level) -> (Level, Option<Sign
         };
         let sig = format!("{}: {}", level.as_name(), normalize_signature(&head));
         return signal(level, kind, sig);
+    }
+    if level == Level::Unknown && (first.contains("5xx=") || first.contains("\"error\", count: ")) {
+        if let Some(c) = regexes().error_counter.captures(first) {
+            let name = c.get(1).or(c.get(2)).map_or("", |m| m.as_str());
+            return signal(Level::Warn, "counter", format!("{name}<n>"));
+        }
     }
     (level, None)
 }

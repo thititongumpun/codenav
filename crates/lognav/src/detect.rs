@@ -1,5 +1,6 @@
 use crate::model::Format;
 use regex::Regex;
+use std::path::Path;
 use std::sync::OnceLock;
 
 /// Extensions that are always skipped before inflating/reading.
@@ -36,6 +37,44 @@ const KNOWN_TEXT_EXTENSIONS: &[&str] = &[
     "trace",
     "logcat",
 ];
+
+/// Code and documents: a folder of logs has none, a repository is full of them.
+const SOURCE_EXTENSIONS: &[&str] = &[
+    "py", "pyi", "pyx", "ipynb", "js", "mjs", "cjs", "jsx", "ts", "mts", "cts", "tsx", "map",
+    "vue", "svelte", "astro", "css", "scss", "sass", "less", "html", "htm", "svg", "java", "kt",
+    "kts", "scala", "groovy", "gradle", "go", "rs", "c", "h", "cc", "cpp", "cxx", "hh", "hpp", "m",
+    "mm", "cs", "vb", "fs", "swift", "dart", "rb", "erb", "php", "pl", "pm", "lua", "ex", "exs",
+    "erl", "hs", "clj", "sh", "bash", "zsh", "ps1", "bat", "sql", "proto", "graphql", "tf", "md",
+    "mdx", "rst", "adoc", "tex",
+];
+
+/// Folders of version control, installed packages and tool caches. `build`, `out`, `dist` and
+/// other hidden folders can hold real logs, so they are not here.
+const SKIPPED_FOLDERS: &[&str] = &[
+    ".git",
+    ".hg",
+    ".svn",
+    "node_modules",
+    "bower_components",
+    ".venv",
+    "venv",
+    "__pycache__",
+    ".mypy_cache",
+    ".pytest_cache",
+    ".ruff_cache",
+];
+
+pub fn is_source_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| SOURCE_EXTENSIONS.contains(&e.to_ascii_lowercase().as_str()))
+}
+
+pub fn is_skipped_folder(path: &Path) -> bool {
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    // Maven keeps test reports in `target`; Cargo's own one has this file
+    SKIPPED_FOLDERS.contains(&name) || (name == "target" && path.join(".rustc_info.json").exists())
+}
 
 pub fn is_binary_path(name: &str) -> bool {
     let base = name.rsplit(['/', '\\']).next().unwrap_or(name);

@@ -1,5 +1,6 @@
 use crate::detect::{
-    has_gz_magic, has_zip_magic, is_binary_path, is_gz_path, is_zip_path, sniff_is_binary,
+    has_gz_magic, has_zip_magic, is_binary_path, is_gz_path, is_skipped_folder, is_source_path,
+    is_zip_path, sniff_is_binary,
 };
 use crate::framer::{stream_records, PrefixReader, StreamOutcome};
 use crate::model::{Record, SkippedCounts};
@@ -224,7 +225,8 @@ pub fn validate_input_paths(paths: &[String]) -> Result<(), String> {
 
 /// Discover files deterministically. Within each directory, loose files come BEFORE archives
 /// so loose-file CRC32s are registered first and duplicate ZIP entries are skipped without inflating!
-fn collect_input_files(paths: &[String]) -> Vec<InputItem> {
+/// Only what a walk finds is filtered; a path given by name is always read.
+fn collect_input_files(paths: &[String], skipped: &mut SkippedCounts) -> Vec<InputItem> {
     let mut items = Vec::new();
     for raw in paths {
         if raw == "-" {
@@ -237,13 +239,24 @@ fn collect_input_files(paths: &[String]) -> Vec<InputItem> {
         } else if path.is_dir() {
             let mut loose = Vec::new();
             let mut archives = Vec::new();
+            let mut sources = 0;
             for entry in WalkDir::new(&path)
                 .follow_links(false)
                 .sort_by_file_name()
                 .into_iter()
+                .filter_entry(|e| {
+                    let skip =
+                        e.depth() > 0 && e.file_type().is_dir() && is_skipped_folder(e.path());
+                    skipped.folders += usize::from(skip);
+                    !skip
+                })
                 .filter_map(Result::ok)
             {
                 if !entry.file_type().is_file() {
+                    continue;
+                }
+                if is_source_path(entry.path()) {
+                    sources += 1;
                     continue;
                 }
                 let p = entry.into_path();
@@ -254,6 +267,7 @@ fn collect_input_files(paths: &[String]) -> Vec<InputItem> {
                     loose.push(InputItem::File(p));
                 }
             }
+            skipped.source += sources;
             items.extend(loose);
             items.extend(archives);
         }
@@ -276,8 +290,8 @@ pub fn walk_streams<F>(
 where
     F: FnMut(Record) -> ControlFlow<()>,
 {
-    let items = collect_input_files(paths);
     let mut summary = WalkSummary::default();
+    let items = collect_input_files(paths, &mut summary.skipped);
     let mut dedupe = DedupeState::new(dedupe_enabled);
     let run_guard = RunGuard::default();
 

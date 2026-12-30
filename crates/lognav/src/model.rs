@@ -322,6 +322,10 @@ pub struct SkippedCounts {
     pub secret: usize,
     pub corrupt: usize,
     pub partial: usize,
+    /// Code and documents found by a folder walk
+    pub source: usize,
+    /// Dependency, version control and cache folders that a walk did not enter
+    pub folders: usize,
 }
 
 /// Formats stream names and handles so long absolute paths aren't repeated on every line

@@ -545,3 +545,343 @@ fn changes_of_a_secret_are_counted_without_showing_it() {
     assert!(out.contains("transitions=2 unique=2"), "{out}");
     assert!(!out.contains("q7Rz") && !out.contains("SkyWire"), "{out}");
 }
+
+fn write_all(files: &[(&str, &str)]) -> TempDir {
+    let tmp = TempDir::new().unwrap();
+    for (name, text) in files {
+        let path = tmp.path().join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    }
+    tmp
+}
+
+#[test]
+fn first_word_that_names_a_folder_is_the_pattern() {
+    let tmp = write_all(&[
+        ("a.log", "depot open\nshelf full\n"),
+        ("b.log", "INFO b\n"),
+        ("depot/c.log", "r1\nr2\nr3\n"),
+        ("shed/d.log", "ERROR roof fell\nr5\n"),
+        ("runs/r1/e.log", "e1\n"),
+        ("runs/r2/f.log", "f1\nf2\n"),
+    ]);
+    let q = |args: &[&str]| run(tmp.path(), &[&["q"], args].concat());
+    let count = |args: &[&str]| q(&[args, &["--count"]].concat());
+    let dot = count(&[".", "a.log"]);
+    assert!(dot.starts_with("matches=2 "), "{dot}");
+    assert!(
+        dot.contains("note: '.' read as the pattern; for the folder write './'"),
+        "{dot}"
+    );
+    let word = count(&["depot", "a.log"]);
+    assert!(word.starts_with("matches=1 "), "{word}");
+    assert!(word.contains("for the folder write 'depot/'"), "{word}");
+    let json: Value = serde_json::from_str(&q(&["depot", "a.log", "--json"])).unwrap();
+    assert!(
+        json["notes"][0].as_str().unwrap().contains("'depot' read"),
+        "{json}"
+    );
+
+    // As before: a folder written as one, one path alone, files, `-e`, a word that is no path
+    for (want, args) in [
+        ("matches=5 ", &["depot/", "a.log"][..]),
+        ("matches=5 ", &["./depot", "a.log"]),
+        ("matches=5 ", &["depot/", "shed/"]),
+        ("matches=3 ", &["runs/r1", "runs/r2"]),
+        ("matches=3 ", &["depot"]),
+        ("matches=11 ", &["."]),
+        ("matches=3 ", &["a.log", "b.log"]),
+        ("matches=2 ", &["-e", ".", "a.log"]),
+        ("matches=1 ", &["shelf", "a.log"]),
+    ] {
+        let out = count(args);
+        assert!(
+            out.starts_with(want) && !out.contains("note"),
+            "{args:?}: {out}"
+        );
+    }
+    let absolute = tmp.path().join("depot").to_str().unwrap().to_string();
+    let out = count(&[&absolute, "a.log"]);
+    assert!(out.starts_with("matches=5 "), "{out}");
+
+    // Another filter already selects the records: two folders are two folders, and it is said
+    let out = count(&["depot", "shed", "--min-level", "E"]);
+    assert!(out.starts_with("matches=1 "), "{out}");
+    assert!(
+        out.contains("note: 'depot' read as a folder; for a pattern use -e"),
+        "{out}"
+    );
+    // A word in front of a file is a pattern, also next to a filter
+    let out = count(&["depot", "a.log", "--around", "a.log:1", "--window", "5r"]);
+    assert!(out.starts_with("matches=1 in 1 of 1 "), "{out}");
+    assert!(out.contains("'depot' read as the pattern"), "{out}");
+
+    // The commands that `map` suggests still open the folders
+    for paths in [["depot", "shed"], ["shed", "a.log"], ["depot", "b.log"]] {
+        let map = run(tmp.path(), &["map", paths[0], paths[1]]);
+        let next = map.split("NEXT: ").nth(1).unwrap().trim();
+        let q = next.split("lognav q ").nth(1).unwrap();
+        let args: Vec<&str> = q.split_whitespace().collect();
+        let out = run(tmp.path(), &[&["q"], &args[..]].concat());
+        assert!(
+            !out.contains("note") && !out.contains("matches=0"),
+            "{next}: {out}"
+        );
+        if map.contains("roof") {
+            assert!(out.contains("roof fell"), "{next}: {out}");
+        }
+    }
+}
+
+#[test]
+fn note_about_the_first_word_is_masked() {
+    let name = "api_key=q7Rz0fKe1WbX9zq7Rz0fKe";
+    let tmp = write_all(&[("a.log", "one\n"), (&format!("{name}/b.log"), "two\n")]);
+    for args in [
+        vec!["q", name, "a.log"],
+        vec!["q", name, "a.log", "--json"],
+        vec!["q", name, "a.log", "--min-level", "E"],
+    ] {
+        let out = run(tmp.path(), &args);
+        assert!(out.contains("note"), "{out}");
+        assert!(!out.contains("q7Rz"), "{args:?}: {out}");
+    }
+}
+
+#[test]
+fn folder_walk_leaves_out_sources_docs_and_dependencies() {
+    let boom = "ERROR kiln overheated\n";
+    let logs = [
+        "logs/app.log",
+        "logs/app.log.1",
+        "logs/plain",
+        "logs/a.txt",
+        "logs/a.out",
+        "logs/a.err",
+        "logs/a.csv",
+        "logs/a.yaml",
+        "logs/worker.js.log",
+        // Real logs live in build output and in hidden folders
+        "build/b.log",
+        "out/o.log",
+        "dist/logs/d.log",
+        "target/surefire-reports/t.txt",
+        ".cache/c.log",
+    ];
+    let other = [
+        "README.md",
+        "docs/page.html",
+        "src/job.py",
+        "src/Main.java",
+        "web/App.TSX",
+        ".git/hooks/pre-push.sample",
+        "node_modules/kit/debug.log",
+        "web/node_modules/kit/index.js",
+        ".venv/lib/x.txt",
+        "job/__pycache__/x.txt",
+        "rust/target/debug/out.txt",
+    ];
+    let mut files: Vec<(&str, String)> = Vec::new();
+    for (i, name) in logs.iter().chain(&other).enumerate() {
+        files.push((name, format!("{boom}item {i}\n")));
+    }
+    let files: Vec<(&str, &str)> = files.iter().map(|(n, t)| (*n, t.as_str())).collect();
+    let tmp = write_all(&files);
+    fs::write(tmp.path().join("rust/target/.rustc_info.json"), "{}\n").unwrap();
+    let map = run(tmp.path(), &["map", "."]);
+    assert!(
+        map.starts_with(&format!("MAP streams={} ", logs.len())),
+        "{map}"
+    );
+    assert!(
+        map.contains("skipped: 5 source/doc files, 6 dependency/VCS/cache folders\n"),
+        "{map}"
+    );
+    let count = run(tmp.path(), &["q", "kiln", ".", "--count"]);
+    assert!(
+        count.starts_with(&format!("matches={} ", logs.len())),
+        "{count}"
+    );
+    assert!(
+        count.contains("not searched: 5 source/doc files"),
+        "{count}"
+    );
+    assert!(
+        count.contains("not searched: 6 dependency/VCS/cache folders"),
+        "{count}"
+    );
+    let v: Value = serde_json::from_str(&run(tmp.path(), &["map", ".", "--json"])).unwrap();
+    assert_eq!(v["skipped"]["source"], 5, "{v}");
+    assert_eq!(v["skipped"]["folders"], 6, "{v}");
+
+    // Named directly: always read
+    for path in [
+        "README.md",
+        "src/job.py",
+        ".git",
+        "node_modules",
+        "rust/target",
+    ] {
+        let out = run(tmp.path(), &["q", "kiln", path, "--count"]);
+        assert!(out.starts_with("matches=1 "), "{path}: {out}");
+    }
+    let both = run(tmp.path(), &["q", "kiln", "logs", "src/job.py", "--count"]);
+    assert!(both.starts_with("matches=10 "), "{both}");
+}
+
+#[test]
+fn changes_do_not_cross_from_one_file_to_the_next() {
+    let tmp = write_all(&[
+        ("runs/r1.log", "gate=OPEN lamp=ON\ngate=OPEN lamp=OFF\n"),
+        ("runs/r2.log", "gate=OPEN lamp=ON\ngate=OPEN  lamp=ON\n"),
+        // The first value of a file is the last one of the file before it
+        ("runs/r3.log", "lamp=ON gate=SHUT\nlamp=OFF gate=SHUT\n"),
+    ]);
+    let out = run(tmp.path(), &["q", "--changes", "lamp", "runs"]);
+    assert!(out.contains("transitions=2 unique=2"), "{out}");
+    assert!(out.contains("flaps: ON -> OFF (2x)\n"), "{out}");
+    for row in [
+        "runs/r1.log:1 [<init> -> ON]",
+        "runs/r1.log:2 [ON -> OFF]",
+        "runs/r2.log:1 [<init> -> ON]",
+        "runs/r3.log:1 [<init> -> ON]",
+        "runs/r3.log:2 [ON -> OFF]",
+    ] {
+        assert!(out.contains(row), "{row}: {out}");
+    }
+    assert!(!out.contains("r2.log:2"), "{out}");
+    // --no-noise takes another way to the same rows
+    let quiet = run(
+        tmp.path(),
+        &["q", "--changes", "lamp", "--no-noise", "runs"],
+    );
+    assert_eq!(quiet, out);
+    let v = run(tmp.path(), &["q", "--changes", "lamp", "runs", "--json"]);
+    let v: Value = serde_json::from_str(&v).unwrap();
+    assert_eq!(v["transitions"], 2, "{v}");
+    assert_eq!(v["changes"].as_array().unwrap().len(), 5, "{v}");
+    let none = run(tmp.path(), &["q", "--changes", "nothing", "runs"]);
+    assert!(none.contains("transitions=0 unique=0"), "{none}");
+}
+
+#[test]
+fn a_change_is_not_buried_under_files_that_never_change() {
+    let tmp = TempDir::new().unwrap();
+    for i in 0..300 {
+        let last = if i == 299 { "lamp=OFF n=0\n" } else { "" };
+        let text = format!("host h{i} lamp=ON n={i}\n{last}");
+        fs::write(tmp.path().join(format!("h{i:03}.log")), text).unwrap();
+    }
+    let out = run(tmp.path(), &["q", "--changes", "lamp", "."]);
+    assert!(out.contains("h299.log:2 [ON -> OFF]"), "{out}");
+    assert!(out.len() <= 4096 && out.contains("more changes"), "{out}");
+}
+
+#[test]
+fn changes_of_a_secret_in_two_files_stay_masked() {
+    let tmp = write_all(&[
+        ("t/a.jsonl", "{\"token\":\"q7Rz0fKe1\"}\n"),
+        (
+            "t/b.jsonl",
+            "{\"token\":\"SkyWire9\"}\n{\"token\":\"q7Rz0fKe1\"}\n",
+        ),
+    ]);
+    for extra in [&[][..], &["--json"]] {
+        let args = [&["q", "t", "--changes", "token"], extra].concat();
+        let out = run(tmp.path(), &args);
+        assert!(!out.contains("q7Rz") && !out.contains("SkyWire"), "{out}");
+    }
+    let out = run(tmp.path(), &["q", "t", "--changes", "token"]);
+    assert!(out.contains("transitions=1 unique=2"), "{out}");
+}
+
+#[test]
+fn count_says_how_many_files_match() {
+    let tmp = write_all(&[
+        ("d/a.log", "kiln hot\nkiln hot again\n"),
+        ("d/b.log", "quiet b\n"),
+        ("d/c.log", "kiln cold\n"),
+    ]);
+    let count = |pat: &str| run(tmp.path(), &["q", pat, "d", "--count"]);
+    assert_eq!(count("kiln"), "matches=3 in 2 of 3 streams\n");
+    assert_eq!(count("absent"), "matches=0 in 0 of 3 streams\n");
+    assert_eq!(count("a|e|i|o"), "matches=4 in 3 of 3 streams\n");
+    let v = run(tmp.path(), &["q", "kiln", "d", "--count", "--json"]);
+    let v: Value = serde_json::from_str(&v).unwrap();
+    assert_eq!(
+        (&v["streams"], &v["matching_streams"]),
+        (&3.into(), &2.into())
+    );
+}
+
+#[test]
+fn span_says_when_few_records_have_a_time() {
+    let stamped = "2026-12-29T10:00:00Z start\n2026-12-29T10:00:05Z stop\n";
+    let span = "span: 2026-12-29T10:00:00.000Z .. 2026-12-29T10:00:05.000Z (5s";
+    let all = on(stamped, &["map"]);
+    assert!(all.contains(&format!("{span})\n")), "{all}");
+    let log = stamped.to_string() + &"plain row\n".repeat(40);
+    let few = on(&log, &["map"]);
+    assert!(
+        few.contains(&format!("{span}, from 2 of 42 records)\n")),
+        "{few}"
+    );
+}
+
+#[test]
+fn banner_with_spaced_equals_signs_keeps_its_words() {
+    let map = on(
+        "== stage two (kiln = oven)\n=== heat ===\nready user=ann\nready user=bob\nlamp =q7Rz0fKe\n",
+        &["map"],
+    );
+    assert!(map.contains("text: == stage two (kiln ="), "{map}");
+    assert!(map.contains("text: === heat ==="), "{map}");
+    // A real pair still loses its value, also when it is written with a space
+    assert!(map.contains("2x avg=14B    text: ready user=<v>"), "{map}");
+    assert!(
+        map.contains("text: lamp =<v>") && !map.contains("q7Rz"),
+        "{map}"
+    );
+}
+
+#[test]
+fn padded_banners_of_any_width_are_one_shape() {
+    let log: String = [3, 14, 155, 2000]
+        .map(|n| format!("{:=^70}\n", format!(" {n} kilns fired ")))
+        .concat();
+    let map = on(&log, &["map"]);
+    assert!(
+        map.contains(" 4x avg=70B    text: === <n> kilns fired ===\n"),
+        "{map}"
+    );
+}
+
+#[test]
+fn error_counters_without_a_level_are_warnings() {
+    let secret = "q7Rz0fKe1WbX9zq7Rz0fKe1WbX9z";
+    let log = format!(
+        "gate total=50 busy=2 http5xx=7 OPEN api_key={secret}\n\
+         gate total=39 busy=1 http5xx=12 OPEN api_key={secret}\n\
+         tally: [ {{ state: \"ok\", count: 12 }}, {{ state: \"error\", count: 4 }} ]\n"
+    );
+    let map = on(&log, &["map"]);
+    assert!(map.contains("2x [W] http5xx=<n> @a.log:1..:2\n"), "{map}");
+    assert!(
+        map.contains("1x [W] state: \"error\", count: <n> @a.log:3\n"),
+        "{map}"
+    );
+    assert!(!map.contains("q7Rz"), "{map}");
+
+    let healthy = concat!(
+        "gate total=50 busy=2 http5xx=0 OPEN\n",
+        "tally: [ { state: \"ok\", count: 12 }, { state: \"error\", count: 0 } ]\n",
+        "INFO tally http5xx=9 since the start\n",
+        "limits retry_on_5xx=3 max_5xx=50 alert_http5xx=10 p5xx=7 http5xx=9ms http5xx=0.5\n",
+        "pointer action=DOWN lane-a=UP lane-b=DOWN\n",
+        "copied 5xx=errors http5xx= done\n",
+    );
+    assert_eq!(levels(healthy), "--I---");
+    let map = on(healthy, &["map"]);
+    assert!(map.contains("SIGNALS clusters=0 "), "{map}");
+}

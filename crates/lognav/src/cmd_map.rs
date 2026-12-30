@@ -380,7 +380,11 @@ pub fn run_map(args: &MapArgs, global: &GlobalOpts) -> Result<String, (i32, Stri
 }
 
 fn quote_paths(paths: &[String]) -> String {
-    let quoted: Vec<String> = paths.iter().map(|p| shell_quote(p)).collect();
+    let mut quoted: Vec<String> = paths.iter().map(|p| shell_quote(p)).collect();
+    // `q` would read a bare folder name in front of other paths as the pattern
+    if paths.len() > 1 && !paths[0].ends_with('/') && Path::new(&paths[0]).is_dir() {
+        quoted[0] = shell_quote(&format!("{}/", paths[0]));
+    }
     quoted.join(" ")
 }
 
@@ -640,6 +644,10 @@ fn mask_word(word: &str) -> String {
     if digits >= 3 && word.len() >= 16 && !word.contains('/') {
         return "<id>".to_string();
     }
+    // `==` and `=` between spaces are decoration, not a pair. Padding of any width is one shape
+    if word.bytes().all(|b| b == b'=') {
+        return word[..word.len().min(3)].to_string();
+    }
     if let Some((key, _)) = word.split_once('=') {
         return format!("{key}=<v>");
     }
@@ -701,10 +709,15 @@ fn render_map_text(
     let mut header = String::new();
     let span_str = match spans.first() {
         Some(s) => format!(
-            " | span: {} .. {} ({})",
+            " | span: {} .. {} ({}{})",
             format_ts((s.lo, s.kind)),
             format_ts((s.hi, s.kind)),
-            format_duration_ms(s.hi - s.lo)
+            format_duration_ms(s.hi - s.lo),
+            if s.count < total_records {
+                format!(", from {} of {total_records} records", s.count)
+            } else {
+                String::new()
+            }
         ),
         None => String::new(),
     };
@@ -733,6 +746,15 @@ fn render_map_text(
     }
     if walk.skipped.partial > 0 {
         skipped_parts.push(format!("{} partial", walk.skipped.partial));
+    }
+    if walk.skipped.source > 0 {
+        skipped_parts.push(format!("{} source/doc files", walk.skipped.source));
+    }
+    if walk.skipped.folders > 0 {
+        skipped_parts.push(format!(
+            "{} dependency/VCS/cache folders",
+            walk.skipped.folders
+        ));
     }
     if !skipped_parts.is_empty() {
         header.push_str(&format!("skipped: {}\n", skipped_parts.join(", ")));

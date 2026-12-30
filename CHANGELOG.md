@@ -8,6 +8,45 @@ All notable changes to `wire`, `twgrep`, `cw` and `lognav`. The four tools share
 
 - A line with a secret name and brackets that hold a no-break space, an ideographic space or another
   wide space (`password: [a　b]`) ended the run with no output. Such a space now counts as a space.
+- `twgrep`: a file that is named after only one feature and has no sibling file is no longer
+  compared as a shared file, so a passing mention of another feature in it is not reported as a gap.
+- `twgrep`: files that each feature has its own copy of come before shared files in the table.
+- `twgrep`: the table and the summary show the whole path of a slot outside `services/`, `apps/` and
+  `packages/`; the short form looked like a file that does not exist. `twgrep show` takes both
+  forms.
+- `twgrep`: feature names of 2 and 3 letters (`AI`, `PDF`, `Tax`) can be compared. They match whole
+  words only, never inside `Email` or `Syntax`, and not in hex numbers, file extensions or language
+  keywords.
+- `twgrep`: features that share their first word (`FetchTile`, `FetchBrush`) are paired when their
+  files are named after the noun (`tile.py`, `brush.py`).
+- `twgrep`: the layer of a file comes from its own folder (`models/`, `services/`, `controllers/`,
+  `handler/`, `routes/` and so on) when the file name says nothing, instead of `py-svc`, `go-svc`,
+  `rust-svc` or `code`.
+- `cw`: `annotations` and `sig` read annotations on method and constructor parameters
+  (`@PathVariable`, `@Value`), which were missed before. A hit is shown as `[param 2/3]`, or as
+  `[param]` when the class file does not tell the position, as javac does for enum and inner class
+  constructors. In JSON: `target_kind: "param"` and `param` on hits, `param_annotations` on methods.
+- `cw`: a root where no `.class` file was read says so (`not built yet?`) instead of telling you to
+  check the class name.
+- `cw`: `impl` on a class no longer says both that it is not an interface and that more classes may
+  implement it.
+- `lognav`: `q . app.log`, and `q error app.log` next to a folder named `error`, search for the word
+  instead of reading the whole folder, and a note says so. Write `error/` for the folder. With
+  another filter (`-w`, `--changes`, `--around`, `--min-level`, `--since`, `--until`) and only
+  folders after it, a folder name is still a folder, also with a note.
+- `lognav`: a folder argument no longer reads version control, dependency and cache folders, or
+  source and documentation files. They are counted in `skipped:`. A path named directly is always
+  read.
+- `lognav`: `--changes` no longer reports a change between the last line of one file and the first
+  line of the next. Every file starts with its own `<init>` row, and files with changes come first.
+- `lognav`: `q --count` prints how many files match (`matches=3 in 2 of 12 streams`, was `matches=3
+  streams=12`). JSON has a new key, `matching_streams`.
+- `lognav`: `map` says when its time span comes from only some of the records (`from 2 of 42
+  records`).
+- `lognav`: a banner such as `== stage two (a = b)` keeps its `=` signs in SHAPES; padding longer
+  than three is shown as `===`, so banners of any width stay one shape.
+- `lognav`: non-zero `5xx=` / `http5xx=` counters and `state: "error", count: N` on lines without a
+  level are warnings in `map`.
 
 ### Removed
 

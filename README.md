@@ -106,6 +106,8 @@ twgrep show OrderPermissionGuard.java --refs CreateOrder,CancelOrder,RefundOrder
 ```
 
 - Expands naming variants automatically (`PascalCase`, `camelCase`, `snake_case`, `kebab-case`, `SCREAMING_SNAKE`, dot-case + verb stems).
+- Names of 2 or 3 letters (`AI`, `PDF`, `Tax`) match whole words only. Features that share a first word (`FetchTile`, `FetchBrush`) are also paired through files named after the noun (`tile.py`, `brush.py`).
+- Lists the files that each feature has its own copy of (`<FEATURE>` in the path) before the shared files that name all of them.
 - Masks language comments (`//`, `/* */`, `#`, `--`, Python docstrings) so `// TODO: implement returnOrder` never counts as `✓` evidence.
 - Searches Java, Kotlin, Python, TS/JS (Vue, Svelte), Go, Rust, Ruby, PHP, C#, Swift, Scala, Dart, C/C++, Elixir, SQL, Prisma, GraphQL, Protobuf, shell and YAML/JSON/TOML. A note counts files of other types (`.xml`, `.html`, …) that name a feature.
 
@@ -126,6 +128,8 @@ cw sig com.commerce.order.OrderEntity --root benchmarks/fixtures/polyglot-commer
 ```
 
 - Reports `fresh` / `stale` / `unknown` staleness against `.java` mtimes, enforces bounded JAR reads, and skips `Code` disassembly unless needed (`callers` prefilters via the constant pool). Lambdas and method references (`invokedynamic`) are named in a `note:`, not listed as hits.
+- `cw annotations` finds annotations on classes, fields, methods and method parameters. `[param 2/3]` is the second of three parameters in the descriptor; plain `[param]` means the class file does not tell the position.
+- `no .class files were read under --root; not built yet?` means: build the project first, or point `--root` at its classes or jars.
 
 ### 4. `lognav` — Stream giant logs & nested archives in `<= 4 KB`
 
@@ -148,6 +152,8 @@ lognav show "api.log:42" /var/log/shop
 
 - Streams 0-newline JSON arrays, JSONL (resyncing past NUL corruption), plain text, Docker Compose, CI ANSI/CR build logs, Android logcat, `.zip`, and nested `.gz` with compression-ratio bomb guards.
 - Reads level, time and fields from logfmt, syslog, klog, CRI, access logs, pino, Serilog, ECS, GELF, MongoDB, PostgreSQL, Laravel, .NET and similar logs, in UTF-8 or UTF-16.
+- A folder argument skips `.git`, `node_modules`, virtual environments, tool caches and Cargo's `target`, and leaves out source and documentation files; the `skipped:` line counts them. Name a file directly to read it.
+- In `lognav q WORD path...`, `.` or a bare folder name in front of other paths is the pattern, and a note says so. Write `logs/` to read the folder.
 - Never guesses a time zone: times with no offset get their own span, and a `note:` says which records a time filter could not cover.
 - Caps output at `4,096 B` by default, also with `--json`. `--full` lifts the cap: send it to a file.
 

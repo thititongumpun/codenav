@@ -639,7 +639,7 @@ fn levenshtein(a: &str, b: &str) -> usize {
 }
 
 pub fn run_q(args: &QueryArgs, global: &GlobalOpts) -> Result<String, (i32, String)> {
-    let (pattern_str, paths) = disambiguate_pattern_and_paths(args);
+    let (pattern_str, paths, first_word) = disambiguate_pattern_and_paths(args);
     if paths.is_empty() {
         return Err((2, "no input paths provided".to_string()));
     }
@@ -727,7 +727,10 @@ pub fn run_q(args: &QueryArgs, global: &GlobalOpts) -> Result<String, (i32, Stri
     let mut clocks: HashMap<String, StreamClock> = HashMap::new();
     let mut untimed_dropped: u64 = 0;
     let mut naive_compared = false;
+    // Records come file by file: these belong to the file being read
     let mut last_change: Option<String> = None;
+    let mut last_matched = String::new();
+    let mut matching_streams: usize = 0;
 
     let max_store = if args.no_noise || args.changes.is_some() || around_resolved.is_some() {
         MAX_COLLECTED_MATCHES
@@ -808,6 +811,11 @@ pub fn run_q(args: &QueryArgs, global: &GlobalOpts) -> Result<String, (i32, Stri
         }
 
         total_matches += 1;
+        if matching_streams == 0 || last_matched != rec.stream {
+            last_matched.clone_from(&rec.stream);
+            matching_streams += 1;
+            last_change = None;
+        }
         if !args.count {
             // Only the records where the value changes are needed, however long the log is
             let same_value = match args.changes.as_deref().filter(|_| !args.no_noise) {
@@ -844,6 +852,7 @@ pub fn run_q(args: &QueryArgs, global: &GlobalOpts) -> Result<String, (i32, Stri
 
     // What this answer could not see, so a small count is not read as "nothing happened"
     let mut notes: Vec<String> = Vec::new();
+    notes.extend(first_word.map(|n| redact_str(&n, redact_cfg)));
     if untimed_dropped > 0 {
         notes.push(format!(
             "{untimed_dropped} records have no readable time and are not covered by --since/--until"
@@ -857,6 +866,8 @@ pub fn run_q(args: &QueryArgs, global: &GlobalOpts) -> Result<String, (i32, Stri
         (walk.skipped.binary, "binary files"),
         (walk.skipped.partial, "partly read files"),
         (walk.skipped.secret, "credential files (never printed)"),
+        (walk.skipped.source, "source/doc files"),
+        (walk.skipped.folders, "dependency/VCS/cache folders"),
     ];
     for (n, what) in skipped {
         if n > 0 && (args.count || total_matches == 0 || what == "partly read files") {
@@ -907,6 +918,7 @@ pub fn run_q(args: &QueryArgs, global: &GlobalOpts) -> Result<String, (i32, Stri
             let mut root = serde_json::Map::new();
             root.insert("matches".to_string(), json!(total_matches));
             root.insert("streams".to_string(), json!(walk.streams));
+            root.insert("matching_streams".to_string(), json!(matching_streams));
             root.insert("skipped".to_string(), json!(walk.skipped));
             return Ok(with_json_notes(fit_json_to_budget(
                 root,
@@ -915,8 +927,8 @@ pub fn run_q(args: &QueryArgs, global: &GlobalOpts) -> Result<String, (i32, Stri
             )));
         }
         return Ok(with_notes(format!(
-            "matches={} streams={}\n",
-            total_matches, walk.streams
+            "matches={total_matches} in {matching_streams} of {} streams\n",
+            walk.streams
         )));
     }
 
@@ -1039,27 +1051,53 @@ pub fn run_q(args: &QueryArgs, global: &GlobalOpts) -> Result<String, (i32, Stri
     )))
 }
 
-fn disambiguate_pattern_and_paths(args: &QueryArgs) -> (Option<String>, Vec<String>) {
+/// `(pattern, paths, note)`; the note says how a first word that is also a folder was read.
+fn disambiguate_pattern_and_paths(
+    args: &QueryArgs,
+) -> (Option<String>, Vec<String>, Option<String>) {
     if let Some(ref pat) = args.pattern {
-        return (Some(pat.clone()), args.args.clone());
+        return (Some(pat.clone()), args.args.clone(), None);
     }
     if args.args.len() <= 1 {
-        return (None, args.args.clone());
+        return (None, args.args.clone(), None);
     }
     let first = &args.args[0];
+    // `q . a.log`, `q error a.log` next to a folder `error`. With a slash it is written as a path.
+    let any = matches!(first.as_str(), "." | "/");
+    let bare = !first.contains('/') && first != "..";
+    if any || (bare && Path::new(first).is_dir()) {
+        // With another filter and only folders after it: `q --changes state run1 run2`
+        let filtered = !args.where_exprs.is_empty()
+            || [
+                &args.min_level,
+                &args.since,
+                &args.until,
+                &args.around,
+                &args.changes,
+            ]
+            .iter()
+            .any(|f| f.is_some());
+        let only_folders = args.args[1..].iter().all(|p| Path::new(p).is_dir());
+        if any || !filtered || !only_folders {
+            let note = format!("'{first}' read as the pattern; for the folder write '{first}/'");
+            return (Some(first.clone()), args.args[1..].to_vec(), Some(note));
+        }
+        let note = format!("'{first}' read as a folder; for a pattern use -e");
+        return (None, args.args.clone(), Some(note));
+    }
     if first == "-" || Path::new(first).exists() {
-        return (None, args.args.clone());
+        return (None, args.args.clone(), None);
     }
     if args.args[1..]
         .iter()
         .any(|p| p == "-" || Path::new(p).exists())
     {
-        return (Some(first.clone()), args.args[1..].to_vec());
+        return (Some(first.clone()), args.args[1..].to_vec(), None);
     }
     if looks_like_file_path(first) {
-        (None, args.args.clone())
+        (None, args.args.clone(), None)
     } else {
-        (Some(first.clone()), args.args[1..].to_vec())
+        (Some(first.clone()), args.args[1..].to_vec(), None)
     }
 }
 
@@ -2003,9 +2041,15 @@ fn render_changes_mode(
     let mut prev_compared: Option<&String> = None;
     let mut pair_counts: HashMap<String, usize> = HashMap::new();
     let mut unique_vals: HashSet<String> = HashSet::new();
+    let mut stream: Option<&str> = None;
+    let mut changed: HashSet<&str> = HashSet::new();
 
     for mr in records {
         let rec = &mr.rec;
+        // The last value of one file says nothing about the first one of the next
+        if stream.replace(&rec.stream) != Some(&rec.stream) {
+            (prev, prev_compared) = (None, None);
+        }
         let (Some(masked), Some(compared)) = (rec.get_field_str(field), &mr.compared) else {
             continue;
         };
@@ -2014,13 +2058,16 @@ fn render_changes_mode(
         if prev_compared.replace(compared) != Some(compared) {
             if let Some(ref p) = prev {
                 *pair_counts.entry(format!("{p} -> {cur}")).or_insert(0) += 1;
+                changed.insert(&rec.stream);
             }
             transitions.push((rec, prev.clone(), cur.clone()));
             prev = Some(cur);
         }
     }
 
-    let total_transitions = transitions.len().saturating_sub(1);
+    let total_transitions = transitions.iter().filter(|t| t.1.is_some()).count();
+    // Files where nothing changed must not push the changes out of the answer
+    transitions.sort_by_key(|t| !changed.contains(t.0.stream.as_str()));
     let mut top_flaps: Vec<(String, usize)> = pair_counts.into_iter().collect();
     top_flaps.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
 
