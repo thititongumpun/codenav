@@ -232,10 +232,13 @@ impl IndirectionIndex {
             return None;
         }
         let in_module = |f: &&String| f.as_str() != file && is_module_at(f, &module);
+        let stem = module.strip_suffix('/').unwrap_or(&module).rsplit('/').next().unwrap_or("");
         let mut found = self
             .py
-            .files
-            .keys()
+            .stems
+            .get(stem)
+            .into_iter()
+            .flatten()
             .filter(in_module)
             .filter_map(|f| self.py_class_within(f, real, depth - 1));
         let first = found.next()?;

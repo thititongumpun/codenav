@@ -592,3 +592,12 @@ fn a_guard_lets_every_spelling_its_regex_matches_through() {
         ],
     );
 }
+
+#[test]
+fn a_client_object_hides_a_constant_whatever_kind_is_asked_for() {
+    let python = "import os\nimport requests\napi = \"kites.lit\"\nclass KiteApi(Base):\n    def get(self, path):\n        return requests.get(os.environ[\"KITE_URL\"] + path)\nclass Tower:\n    def __init__(self):\n        self.api = KiteApi()\n    def run(self):\n        x = self.api\n        producer.send(x)\n";
+    let ws = mk(&[("a.py", python)]);
+    ws.check(Topic, &["PRODUCE? - a.py:12"]);
+    ws.check(Env, &["CONFIG_READ KITE_URL a.py:6"]);
+    ws.check(ContractKind::Di, &["DI_IMPL Base a.py:4"]);
+}

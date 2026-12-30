@@ -7,7 +7,7 @@ use crate::extract::{fill_route_holes, new_clients, SEVERAL_BASES};
 use crate::format::{is_secret, mask_secret_value};
 use redact::{is_secret_key, MASK};
 use crate::lex::Lexed;
-use crate::model::Lang;
+use crate::model::{ContractKind, Lang};
 use crate::mounts::{has_mounts, MountTable};
 use crate::normalize::relaxed_config_key;
 use crate::pyclients::PyClients;
@@ -80,17 +80,23 @@ pub struct IndirectionIndex {
     clients: HashMap<String, Vec<(String, String)>>,
     /// Python classes that send requests
     pub(crate) py: PyClients,
+    /// Leave `py` empty
+    no_py: bool,
 }
 
 impl IndirectionIndex {
-    pub fn build(files: &[SourceFile]) -> Self {
+    /// `kind`: the only kind that is asked for. The name of a setting or an interface is in the source as it stands;
+    /// a topic or a table may be a variable, and a client object hides a constant of the same name.
+    pub fn build(files: &[SourceFile], kind: Option<ContractKind>) -> Self {
+        let no_py = matches!(kind, Some(ContractKind::Env | ContractKind::Di));
+        let empty = || IndirectionIndex { no_py, ..Self::default() };
         let eligible: Vec<&SourceFile> = files
             .iter()
             .filter(|sf| !matches!(sf.lang, Lang::Sql | Lang::Json))
             .collect();
 
         let mut idx = if eligible.len() <= 32 {
-            let mut local = Self::default();
+            let mut local = empty();
             for sf in eligible {
                 if let Some(content) = read_text_file(&sf.abs_path) {
                     local.index_file(sf, &content);
@@ -107,7 +113,7 @@ impl IndirectionIndex {
                     .chunks(chunk_size)
                     .map(|chunk| {
                         s.spawn(move || {
-                            let mut part = IndirectionIndex::default();
+                            let mut part = empty();
                             for sf in chunk {
                                 if let Some(content) = read_text_file(&sf.abs_path) {
                                     part.index_file(sf, &content);
@@ -359,7 +365,9 @@ impl IndirectionIndex {
             }
             Lang::Python => {
                 self.index_consts(sf, content);
-                self.py.index_file(&sf.display_path, content);
+                if !self.no_py {
+                    self.py.index_file(&sf.display_path, content);
+                }
             }
             Lang::Java | Lang::Kotlin | Lang::Go | Lang::Rust => self.index_consts(sf, content),
             Lang::Sql | Lang::Json => {}

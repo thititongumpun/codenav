@@ -33,7 +33,7 @@ pub fn run_trace_with_kind(
     roots: &[PathBuf],
 ) -> TraceResult {
     let (files, skipped) = walk_roots(roots);
-    let indirection = IndirectionIndex::build(&files);
+    let indirection = IndirectionIndex::build(&files, explicit_kind);
     TraceResult {
         skipped,
         ..trace_with_index_kind(query, explicit_kind, &files, &indirection)
@@ -600,7 +600,7 @@ pub fn run_from(file_and_line: &str, roots: &[PathBuf]) -> Result<FromResult, St
         .ok_or_else(|| format!("not a text file: {}", target_path.display()))?;
 
     let (files, _) = walk_roots(roots);
-    let indirection = IndirectionIndex::build(&files);
+    let indirection = IndirectionIndex::build(&files, None);
 
     let display_path = files
         .iter()
@@ -713,7 +713,7 @@ fn resolve_target_path(file_part: &str, roots: &[PathBuf]) -> Result<PathBuf, St
 /// Discover all contracts across `roots`, optionally filtered by kind, and mark `[ORPHAN]` contracts.
 pub fn run_ls(kind_filter: Option<ContractKind>, roots: &[PathBuf]) -> LsResult {
     let (files, skipped) = walk_roots(roots);
-    let indirection = IndirectionIndex::build(&files);
+    let indirection = IndirectionIndex::build(&files, kind_filter);
     let wants_env = kind_filter.is_none_or(|k| k == ContractKind::Env);
     let dotted_keys: HashSet<String> = indirection
         .config_by_key
